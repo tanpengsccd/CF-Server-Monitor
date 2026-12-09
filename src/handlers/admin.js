@@ -24,6 +24,7 @@ import {
   syncDdnsTargets,
   testCloudflareDdnsConnection
 } from '../services/ddnsService.js';
+import { autoSetupCloudflareTurnstile } from '../services/turnstileService.js';
 import {
   createEmptyAssetMeta,
   createEmptyDdnsConfig,
@@ -935,6 +936,55 @@ async function handleDdnsTestAction({ sys, data }) {
   });
 }
 
+async function handleTurnstileAutoSetupAction({ request, sys, data }) {
+  let fallbackHost = '';
+  try {
+    fallbackHost = new URL(request.url).hostname;
+  } catch (_) {
+    fallbackHost = '';
+  }
+
+  const accountId = data && Object.prototype.hasOwnProperty.call(data, 'cloudflare_account_id')
+    ? data.cloudflare_account_id
+    : (sys?.cloudflare_account_id || '');
+  const token = data && Object.prototype.hasOwnProperty.call(data, 'cloudflare_token')
+    ? data.cloudflare_token
+    : (sys?.cloudflare_token || '');
+
+  const result = await autoSetupCloudflareTurnstile({
+    accountId,
+    token,
+    domains: data?.domains ?? data?.domain ?? '',
+    fallbackHost,
+    name: data?.name ?? '',
+    mode: data?.mode ?? 'managed'
+  });
+
+  if (!result.ok) {
+    // Always return HTTP 400 (never 401/403) for upstream Cloudflare API credential/permission errors
+    // so frontend http.js does not misinterpret them as local admin JWT expiry or local Turnstile challenge.
+    const httpStatus = (result.status === 401 || result.status === 403 || !result.status) ? 400 : result.status;
+    return new Response(JSON.stringify({
+      success: false,
+      error: result.error || 'turnstileAutoSetupFailed',
+      code: result.code || result.error || 'turnstile_auto_setup_failed',
+      upstream_status: result.status || 400,
+      message: result.message || result.error || 'Turnstile auto setup failed'
+    }), {
+      status: httpStatus,
+      headers: { 'Content-Type': 'application/json' }
+    });
+  }
+
+  return createSuccessResponse({
+    success: true,
+    action: result.action,
+    sitekey: result.sitekey,
+    secret: result.secret,
+    widget: result.widget
+  });
+}
+
 async function handleSaveAdminThemeAction({ env, data }) {
   const rawValue = data?.admin_theme ?? data?.settings?.admin_theme;
   const validated = validateAdminTheme(rawValue);
@@ -962,6 +1012,7 @@ const AUTHENTICATED_ADMIN_ACTION_HANDLERS = {
   ddns_save: handleDdnsSaveAction,
   ddns_sync: handleDdnsSyncAction,
   ddns_test: handleDdnsTestAction,
+  turnstile_auto_setup: handleTurnstileAutoSetupAction,
   get_settings: handleGetSettingsAction,
   start_theme_preview: handleStartThemePreviewAction,
   save_theme_options: handleSaveThemeOptionsAction,

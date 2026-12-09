@@ -626,42 +626,6 @@
 
         <div class="form-row">
           <div class="form-group flex-1">
-            <div class="checkbox-item">
-              <input type="checkbox" id="cfg_turnstile_enabled" v-model="settings.turnstile_enabled">
-              <label><b>{{ trans.enableTurnstile }}</b></label>
-            </div>
-            </div>
-          <div class="form-group flex-1">
-            <div class="checkbox-item">
-              <input type="checkbox" id="cfg_turnstile_login_enabled" v-model="settings.turnstile_login_enabled">
-              <label>{{ trans.enableTurnstileLogin }}</label>
-              <HelpTooltip :text="trans.turnstileLoginTip" />
-            </div>
-          </div>
-        </div>
-
-        <div class="form-row">
-          <div class="form-group flex-1">
-            <label class="form-label">
-              {{ trans.turnstileSiteKey }}
-              <HelpTooltip :text="trans.turnstileTip" />
-            </label>
-            <input type="text" name="turnstile_site_key" autocomplete="off" v-model="settings.turnstile_site_key" class="form-input" :placeholder="trans.turnstileSiteKeyPlaceholder">
-          </div>
-
-          <div class="form-group flex-1">
-            <label class="form-label">{{ trans.turnstileSecretKey }}</label>
-            <div class="password-input-wrapper">
-              <input type="text" name="turnstile_secret_key" autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" v-model="settings.turnstile_secret_key" :class="['form-input', { 'secret-input-masked': !passwordVisible.turnstileSecret }]" :placeholder="trans.turnstileSecretKeyPlaceholder">
-              <button type="button" class="password-toggle" @click="$emit('toggle-password', 'turnstileSecret')">
-                {{ passwordVisible.turnstileSecret ? '🙈' : '👁️' }}
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <div class="form-row">
-          <div class="form-group flex-1">
             <label class="form-label">
               {{ trans.jwtSecret }}
               <HelpTooltip :text="trans.jwtSecretTip" />
@@ -762,6 +726,104 @@
           </div>
         </div>
 
+        <div class="turnstile-subsection" style="margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border-color, #333);">
+          <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 10px;">
+            <strong style="font-size: 0.95em;">🛡️ {{ trans.turnstileSectionTitle }}</strong>
+            <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+              <a
+                :href="turnstileDashboardUrl"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="btn btn-sm"
+                style="text-decoration: none;"
+              >↗ {{ trans.turnstileConsoleBtn }}</a>
+              <button
+                type="button"
+                class="btn btn-sm btn-primary"
+                :disabled="turnstileAutoSetupLoading || !canAutoSetupTurnstile"
+                :title="!canAutoSetupTurnstile ? trans.turnstileNeedCfCredsTip : ''"
+                @click="autoSetupTurnstile"
+              >{{ turnstileAutoSetupLoading ? '⏳' : '✨' }} {{ turnstileAutoSetupLoading ? trans.turnstileSettingUp : trans.turnstileAutoSetupBtn }}</button>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div class="form-group flex-1">
+              <label class="form-label">{{ trans.turnstileDomainLabel }}</label>
+              <input
+                type="text"
+                v-model.trim="turnstileAutoDomain"
+                autocomplete="off"
+                class="form-input"
+                placeholder="monitor.example.com"
+              >
+            </div>
+            <div class="form-group flex-1">
+              <label class="form-label">{{ trans.turnstileModeLabel }}</label>
+              <select v-model="turnstileAutoMode" class="form-select">
+                <option value="managed">{{ trans.turnstileModeManaged }}</option>
+                <option value="non-interactive">{{ trans.turnstileModeNonInteractive }}</option>
+                <option value="invisible">{{ trans.turnstileModeInvisible }}</option>
+              </select>
+            </div>
+          </div>
+
+          <p
+            v-if="turnstileSetupNotice"
+            role="status"
+            style="margin: 0 0 12px; padding: 8px 12px; border-radius: 6px; font-size: 0.86em; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;"
+            :style="turnstileSetupNotice.ok
+              ? 'background: rgba(16, 185, 129, 0.12); border: 1px solid rgba(16, 185, 129, 0.35); color: #10b981;'
+              : 'background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.35); color: #f87171;'"
+          >
+            <span>{{ turnstileSetupNotice.text }}</span>
+            <a
+              v-if="turnstileSetupNotice.needPermission"
+              :href="cfTokenTemplateUrl"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="btn btn-sm"
+              style="text-decoration: none;"
+            >↗ {{ trans.turnstileFixTokenBtn }}</a>
+          </p>
+
+          <div class="form-row">
+            <div class="form-group flex-1">
+              <label class="form-label">
+                {{ trans.turnstileSiteKey }}
+                <HelpTooltip :text="trans.turnstileTip" />
+              </label>
+              <input type="text" name="turnstile_site_key" autocomplete="off" v-model="settings.turnstile_site_key" class="form-input" :placeholder="trans.turnstileSiteKeyPlaceholder">
+            </div>
+
+            <div class="form-group flex-1">
+              <label class="form-label">{{ trans.turnstileSecretKey }}</label>
+              <div class="password-input-wrapper">
+                <input type="text" name="turnstile_secret_key" autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-form-type="other" v-model="settings.turnstile_secret_key" :class="['form-input', { 'secret-input-masked': !passwordVisible.turnstileSecret }]" :placeholder="trans.turnstileSecretKeyPlaceholder">
+                <button type="button" class="password-toggle" @click="$emit('toggle-password', 'turnstileSecret')">
+                  {{ passwordVisible.turnstileSecret ? '🙈' : '👁️' }}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <div class="form-group flex-1">
+              <div class="checkbox-item">
+                <input type="checkbox" id="cfg_turnstile_login_enabled" v-model="settings.turnstile_login_enabled">
+                <label for="cfg_turnstile_login_enabled"><b>{{ trans.enableTurnstileLogin }}</b></label>
+                <HelpTooltip :text="trans.turnstileLoginTip" />
+              </div>
+            </div>
+            <div class="form-group flex-1">
+              <div class="checkbox-item">
+                <input type="checkbox" id="cfg_turnstile_enabled" v-model="settings.turnstile_enabled">
+                <label for="cfg_turnstile_enabled">{{ trans.enableTurnstile }}</label>
+              </div>
+            </div>
+          </div>
+        </div>
+
       </div>
 
       <CloudflareDdnsSection
@@ -848,7 +910,17 @@
       <PasskeyManager :trans="trans" :api-index="selectedApiIndex" :active="activeTab === 'settings'" :available="passkeyAvailable" />
 
       <div class="settings-section">
-        <div class="section-title"><span>▸</span> {{ trans.pingNodes }}</div>
+        <div class="section-title" style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
+          <span><span>▸</span> {{ trans.pingNodes }}</span>
+          <a
+            href="https://www.zstaticcdn.com/"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="btn btn-sm"
+            :title="trans.pingNodesLookupTip"
+            style="text-decoration: none;"
+          >🌐 {{ trans.pingNodesLookupBtn }} ↗</a>
+        </div>
 
         <div class="ping-node-grid">
           <div class="ping-node-item">
@@ -903,6 +975,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import HelpTooltip from '../../../components/HelpTooltip.vue'
 import PasskeyManager from './PasskeyManager.vue'
 import CloudflareDdnsSection from './CloudflareDdnsSection.vue'
+import { http } from '../../../utils/http.js'
 import { FRONTEND_WS_TIMEOUT_MINUTES_MAX, HISTORY } from '../../../utils/constants.js'
 import { PING_NODE_FIELDS, validatePingNode } from '../../../utils/pingNode.js'
 import { LANGUAGES, LANGUAGE_MAP } from '../../../locales'
@@ -940,6 +1013,80 @@ const emit = defineEmits([
   'send-test-notification', 'query-d1-usage',
   'alert-message'
 ])
+
+const turnstileAutoSetupLoading = ref(false)
+const turnstileSetupNotice = ref(null)
+const turnstileAutoDomain = ref(typeof window !== 'undefined' ? String(window.location?.hostname || '').trim() : '')
+const turnstileAutoMode = ref('managed')
+
+const canAutoSetupTurnstile = computed(() =>
+  Boolean(String(props.settings.cloudflare_account_id || '').trim() && String(props.settings.cloudflare_token || '').trim())
+)
+
+const turnstileDashboardUrl = computed(() => {
+  const acct = String(props.settings.cloudflare_account_id || '').trim()
+  return /^[a-f0-9]{32}$/i.test(acct)
+    ? `https://dash.cloudflare.com/${acct}/turnstile`
+    : 'https://dash.cloudflare.com/?to=/:account/turnstile'
+})
+
+const cfTokenTemplateUrl = computed(() => {
+  const acct = String(props.settings.cloudflare_account_id || '').trim()
+  const params = new URLSearchParams({
+    permissionGroupKeys: JSON.stringify([
+      { key: 'zone', type: 'read' },
+      { key: 'dns', type: 'edit' },
+      { key: 'account_analytics', type: 'read' },
+      { key: 'challenge_widgets', type: 'edit' }
+    ]),
+    accountId: /^[a-f0-9]{32}$/i.test(acct) ? acct : '*',
+    zoneId: 'all',
+    name: 'CFSM'
+  })
+  return `https://dash.cloudflare.com/profile/api-tokens?${params.toString()}`
+})
+
+const autoSetupTurnstile = async () => {
+  if (turnstileAutoSetupLoading.value || !canAutoSetupTurnstile.value) return
+  turnstileAutoSetupLoading.value = true
+  turnstileSetupNotice.value = null
+  try {
+    const res = await http.postByIndex('/admin/api', {
+      action: 'turnstile_auto_setup',
+      cloudflare_account_id: String(props.settings.cloudflare_account_id || '').trim(),
+      cloudflare_token: String(props.settings.cloudflare_token || '').trim(),
+      domains: turnstileAutoDomain.value.trim(),
+      mode: turnstileAutoMode.value
+    }, props.selectedApiIndex, { autoRedirect: false })
+
+    if (res.error || !res.data?.sitekey || !res.data?.secret) {
+      const isPermErr = res.code === 'turnstile_permission_denied' || res.error === 'turnstilePermissionDenied'
+      turnstileSetupNotice.value = {
+        ok: false,
+        needPermission: isPermErr,
+        text: isPermErr
+          ? props.trans.turnstilePermissionDenied
+          : (props.trans[res.error] || res.message || res.error || props.trans.turnstileAutoSetupFailed)
+      }
+      return
+    }
+
+    props.settings.turnstile_site_key = res.data.sitekey
+    props.settings.turnstile_secret_key = res.data.secret
+    if (!props.settings.turnstile_enabled && !props.settings.turnstile_login_enabled) {
+      props.settings.turnstile_login_enabled = true
+    }
+    const domainsLabel = Array.isArray(res.data.widget?.domains) ? res.data.widget.domains.join(', ') : ''
+    const verb = res.data.action === 'reused' ? props.trans.turnstileReusedSuccess : props.trans.turnstileCreatedSuccess
+    turnstileSetupNotice.value = {
+      ok: true,
+      needPermission: false,
+      text: `${verb}${domainsLabel ? ` (${domainsLabel})` : ''} · ${props.trans.turnstileSaveHint}`
+    }
+  } finally {
+    turnstileAutoSetupLoading.value = false
+  }
+}
 
 const isLocalHostname = (value) => {
   try {
