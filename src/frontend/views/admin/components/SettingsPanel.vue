@@ -759,12 +759,16 @@
               >
             </div>
             <div class="form-group flex-1">
-              <label class="form-label">{{ trans.turnstileModeLabel }}</label>
+              <label class="form-label">
+                {{ trans.turnstileModeLabel }}
+                <HelpTooltip :text="trans.turnstileModeTip" />
+              </label>
               <select v-model="turnstileAutoMode" class="form-select">
                 <option value="managed">{{ trans.turnstileModeManaged }}</option>
                 <option value="non-interactive">{{ trans.turnstileModeNonInteractive }}</option>
                 <option value="invisible">{{ trans.turnstileModeInvisible }}</option>
               </select>
+              <small style="display: block; margin-top: 4px; opacity: 0.78; line-height: 1.45;">{{ turnstileModeDesc }}</small>
             </div>
           </div>
 
@@ -1018,6 +1022,12 @@ const turnstileAutoSetupLoading = ref(false)
 const turnstileSetupNotice = ref(null)
 const turnstileAutoDomain = ref(typeof window !== 'undefined' ? String(window.location?.hostname || '').trim() : '')
 const turnstileAutoMode = ref('managed')
+
+const turnstileModeDesc = computed(() => {
+  if (turnstileAutoMode.value === 'non-interactive') return props.trans.turnstileModeNonInteractiveDesc
+  if (turnstileAutoMode.value === 'invisible') return props.trans.turnstileModeInvisibleDesc
+  return props.trans.turnstileModeManagedDesc
+})
 
 const canAutoSetupTurnstile = computed(() =>
   Boolean(String(props.settings.cloudflare_account_id || '').trim() && String(props.settings.cloudflare_token || '').trim())
