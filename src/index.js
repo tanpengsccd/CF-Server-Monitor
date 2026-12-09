@@ -273,9 +273,9 @@ export default {
       
       // 全局 Turnstile 验证：仅 turnstile_enabled 开启时拦截所有 API 请求
       // turnstile_login_enabled 仅在登录时验证，不在此处拦截
-      // 携带正确 App 访问口令的第三方客户端放行；登录处的 Turnstile 校验同样可由 App 口令绕过。
+      // 携带正确 App 访问口令的第三方客户端与已通过管理员登录鉴权的会话放行；登录处的 Turnstile 校验同样可由 App 口令绕过。
       if (turnstileEnabled && !hasAppPasswordAccess(request, sys)) {
-        const hasValidCookie = await isTurnstileVerified(request, env, sys);
+        const hasValidCookie = await isTurnstileVerified(request, env, sys) || await checkAuth(request, env, sys);
         
         if (!hasValidCookie) {
           const turnstileToken = request.headers.get('X-Turnstile-Token');
@@ -333,11 +333,12 @@ export default {
         const appearanceOptions = await loadAppearanceOptions(env.DB);
         const turnstileEnabled = sys.turnstile_enabled === 'true';
         const turnstileLoginEnabled = sys.turnstile_login_enabled === 'true';
+        const isLoggedIn = await checkAuth(request, env, sys);
         let verified = false;
         let turnstileVerified = null;
 
         if (turnstileEnabled) {
-          verified = await isTurnstileVerified(request, env, sys);
+          verified = isLoggedIn || await isTurnstileVerified(request, env, sys);
           if (setTurnstileVerified) {
             verified = true;
             const expires = Math.floor(Date.now() / 1000) + 3600;
@@ -346,7 +347,6 @@ export default {
           }
         }
 
-        const isLoggedIn = await checkAuth(request, env, sys);
         const remoteVersion = isLoggedIn ? await getRemoteVersion() : null;
 
         const normalizedAdminTheme = normalizeAdminTheme(appearanceOptions.admin_theme);

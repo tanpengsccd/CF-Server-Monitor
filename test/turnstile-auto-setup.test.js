@@ -3,6 +3,7 @@ import test, { after } from 'node:test';
 import { Miniflare } from 'miniflare';
 
 import worker from '../src/index.js';
+import { initDatabase } from '../src/database/schema.js';
 import { clearAllCaches } from '../src/utils/cache.js';
 import { saveSiteOptions } from '../src/utils/settings.js';
 import {
@@ -270,4 +271,61 @@ test('Admin /admin/api turnstile_auto_setup creates, reuses, and maps upstream 4
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('Global Turnstile blocks anonymous /api/servers (403) but exempts authenticated admin sessions and marks /api/config verified', async () => {
+  clearAllCaches(db);
+  await initDatabase(db);
+  await saveSiteOptions(db, {
+    is_public: 'true',
+    turnstile_enabled: 'true',
+    turnstile_login_enabled: 'true',
+    turnstile_site_key: '0x4AAAAAAA_demo_site',
+    turnstile_secret_key: '0x4AAAAAAA_demo_secret'
+  });
+
+  // 1. Anonymous visitor is blocked on /api/servers and sees verified=false on /api/config
+  const anonServers = await worker.fetch(new Request(`${ORIGIN}/api/servers`), env, { waitUntil() {} });
+  assert.equal(anonServers.status, 403);
+
+  const anonCfg = await (await worker.fetch(new Request(`${ORIGIN}/api/config`), env, { waitUntil() {} })).json();
+  assert.equal(anonCfg.authorization, false);
+  assert.equal(anonCfg.turnstile_enabled, true);
+  assert.equal(anonCfg.verified, false);
+
+  // 2. Mint an authenticated admin JWT (equivalent to having passed login + Turnstile)
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('challenges.cloudflare.com/turnstile/v0/siteverify')) {
+      return new Response(JSON.stringify({ success: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return originalFetch(url);
+  };
+  let adminJwt = '';
+  try {
+    const loginRes = await worker.fetch(new Request(`${ORIGIN}/admin/api`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Turnstile-Token': 'valid-turnstile-token'
+      },
+      body: JSON.stringify({ action: 'login', username: 'admin', password: env.API_SECRET })
+    }), env, { waitUntil() {} });
+    assert.equal(loginRes.status, 200);
+    adminJwt = (await loginRes.json()).token;
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // 3. Authenticated admin bypasses visitor global Turnstile on /api/servers and gets verified=true on /api/config
+  const adminCfg = await (await worker.fetch(new Request(`${ORIGIN}/api/config`, {
+    headers: { Authorization: `Bearer ${adminJwt}` }
+  }), env, { waitUntil() {} })).json();
+  assert.equal(adminCfg.authorization, true);
+  assert.equal(adminCfg.verified, true);
+
+  const adminServers = await worker.fetch(new Request(`${ORIGIN}/api/servers`, {
+    headers: { Authorization: `Bearer ${adminJwt}` }
+  }), env, { waitUntil() {} });
+  assert.equal(adminServers.status, 200);
 });

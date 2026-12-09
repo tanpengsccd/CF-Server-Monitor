@@ -7,7 +7,8 @@ import {
 import {
   DEFAULT_SITE_TITLE,
   THEME_ASSET_CACHE_TTL_SECONDS,
-  THEME_COMMIT_CACHE_TTL_SECONDS
+  THEME_COMMIT_CACHE_TTL_SECONDS,
+  THEME_HTML_BRANCH_CACHE_TTL_SECONDS
 } from '../utils/config.js';
 import {
   parseCspOrigins,
@@ -246,6 +247,27 @@ function getThemeWorkerCacheTtl(parsedTheme) {
   return isCommitRef(parsedTheme.ref) ? THEME_COMMIT_CACHE_TTL_SECONDS : THEME_ASSET_CACHE_TTL_SECONDS;
 }
 
+function getThemeHtmlWorkerCacheTtl(parsedTheme) {
+  return isCommitRef(parsedTheme.ref) ? THEME_COMMIT_CACHE_TTL_SECONDS : THEME_HTML_BRANCH_CACHE_TTL_SECONDS;
+}
+
+function getThemeHtmlCacheUrl(parsedTheme, filename) {
+  const ttl = getThemeHtmlWorkerCacheTtl(parsedTheme);
+  return `${parsedTheme.cacheBase}/${filename}?ttl=${ttl}`;
+}
+
+async function purgeThemeHtmlWorkerCache(parsedTheme) {
+  if (!parsedTheme || isCommitRef(parsedTheme.ref)) return;
+  const cache = typeof caches !== 'undefined' ? caches.default : null;
+  if (!cache || typeof cache.delete !== 'function') return;
+  await Promise.all([
+    cache.delete(new Request(getThemeHtmlCacheUrl(parsedTheme, 'index.html'), { method: 'GET' })).catch(() => {}),
+    cache.delete(new Request(getThemeHtmlCacheUrl(parsedTheme, 'admin.html'), { method: 'GET' })).catch(() => {}),
+    cache.delete(new Request(`${parsedTheme.cacheBase}/index.html`, { method: 'GET' })).catch(() => {}),
+    cache.delete(new Request(`${parsedTheme.cacheBase}/admin.html`, { method: 'GET' })).catch(() => {})
+  ]);
+}
+
 function getThemeAssetBrowserCacheControl(parsedTheme) {
   if (isCommitRef(parsedTheme.ref)) {
     return IMMUTABLE_ASSET_CACHE_CONTROL;
@@ -428,6 +450,11 @@ async function serveThemeAsset(request, themeUrl, prefix = '/assets/') {
     `${parsedTheme.cacheBase}/assets/${assetPath}`,
     getThemeWorkerCacheTtl(parsedTheme)
   );
+  if (response.status === 404 && !isCommitRef(parsedTheme.ref)) {
+    // A missing hashed chunk on a moving branch (e.g. tree/dist) usually means the branch
+    // was rebuilt while index.html/admin.html was still cached; evict cached HTML immediately.
+    await purgeThemeHtmlWorkerCache(parsedTheme);
+  }
   const headers = new Headers(response.headers);
   headers.set('X-CFSM-Theme-Asset', '1');
   if (response.ok) {
@@ -448,8 +475,8 @@ async function loadThemeIndex(themeUrl) {
   const response = await fetchWithCache(
     `${parsedTheme.rawBase}/index.html`,
     'text/html;charset=UTF-8',
-    `${parsedTheme.cacheBase}/index.html`,
-    getThemeWorkerCacheTtl(parsedTheme)
+    getThemeHtmlCacheUrl(parsedTheme, 'index.html'),
+    getThemeHtmlWorkerCacheTtl(parsedTheme)
   );
 
   if (!response.ok) return null;
@@ -460,11 +487,11 @@ async function loadAdminThemeHtml(themeUrl, { requireAdminHtml = true, assetPref
   const parsedTheme = parseThemeUrl(themeUrl);
   if (!parsedTheme) return null;
 
-  const ttl = getThemeWorkerCacheTtl(parsedTheme);
+  const ttl = getThemeHtmlWorkerCacheTtl(parsedTheme);
   const adminRes = await fetchWithCache(
     `${parsedTheme.rawBase}/admin.html`,
     'text/html;charset=UTF-8',
-    `${parsedTheme.cacheBase}/admin.html`,
+    getThemeHtmlCacheUrl(parsedTheme, 'admin.html'),
     ttl
   );
   if (adminRes.ok) {
@@ -478,7 +505,7 @@ async function loadAdminThemeHtml(themeUrl, { requireAdminHtml = true, assetPref
   const indexRes = await fetchWithCache(
     `${parsedTheme.rawBase}/index.html`,
     'text/html;charset=UTF-8',
-    `${parsedTheme.cacheBase}/index.html`,
+    getThemeHtmlCacheUrl(parsedTheme, 'index.html'),
     ttl
   );
   if (!indexRes.ok) return null;
@@ -497,6 +524,7 @@ function buildHtmlResponse(
   const rendered = injectAppearanceSettings(html, settings, env, { isAdmin });
   const headers = new Headers({
     'Content-Type': 'text/html;charset=UTF-8',
+    'Cache-Control': 'no-cache, must-revalidate',
     'X-Content-Type-Options': 'nosniff',
     'Content-Security-Policy': rendered.csp
   });

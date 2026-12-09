@@ -51,6 +51,7 @@ export const RESOURCE_ALERT_NOTIFICATION_SOFT_LIMIT = 3200;
 // 主题商店与远程主题资源缓存。
 export const THEME_STORE_URL = 'https://raw.githubusercontent.com/huilang-me/CFSM-Theme-Store/refs/heads/main/themes.json';
 export const THEME_STORE_CACHE_TTL_SECONDS = 300;
+export const THEME_HTML_BRANCH_CACHE_TTL_SECONDS = 60;
 export const THEME_ASSET_CACHE_TTL_SECONDS = 3600;
 export const THEME_COMMIT_CACHE_TTL_SECONDS = 86400;
 export const THEME_PREVIEW_AUTH_TTL_SECONDS = 600;

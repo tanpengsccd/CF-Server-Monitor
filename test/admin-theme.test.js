@@ -205,3 +205,80 @@ test('Gen-2 third-party admin theme protocol: follow, Gen-1 fallback, /admin/ass
     globalThis.fetch = originalFetch;
   }
 });
+
+test('Moving-branch theme HTML uses short Worker TTL, no-cache browser header, and self-heals on 404 hashed asset', async () => {
+  clearAllCaches(db);
+  await db.prepare('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)').run();
+  const branchTheme = 'https://github.com/acme/emerald-branch/tree/dist';
+  await saveSiteOptions(db, { theme_url: branchTheme });
+  await saveAppearanceOptions(db, { site_title: 'Branch Cache Test', admin_theme: 'follow' });
+
+  const cacheStore = new Map();
+  const originalCaches = globalThis.caches;
+  const originalFetch = globalThis.fetch;
+  let buildVersion = 1;
+
+  globalThis.caches = {
+    default: {
+      async match(req) {
+        const hit = cacheStore.get(req.url);
+        return hit ? hit.clone() : undefined;
+      },
+      async put(req, res) {
+        cacheStore.set(req.url, res.clone());
+      },
+      async delete(req) {
+        return cacheStore.delete(req.url);
+      }
+    }
+  };
+
+  globalThis.fetch = async (url) => {
+    const s = String(url);
+    if (s.endsWith('/index.html')) {
+      return new Response(`<!DOCTYPE html><html><head><script src="./assets/index-v${buildVersion}.js"></script></head><body>V${buildVersion}</body></html>`, {
+        status: 200,
+        headers: { 'Content-Type': 'text/html' }
+      });
+    }
+    if (s.endsWith('/admin.html')) {
+      return new Response(`<!DOCTYPE html><html><head><script src="./assets/index-v${buildVersion}.js"></script></head><body>ADMIN_V${buildVersion}</body></html>`, {
+        status: 200,
+        headers: { 'Content-Type': 'text/html' }
+      });
+    }
+    if (s.endsWith(`/assets/index-v${buildVersion}.js`)) {
+      return new Response(`console.log(${buildVersion})`, { status: 200 });
+    }
+    return new Response('Not Found', { status: 404 });
+  };
+
+  try {
+    // 1. Initial load caches v1 HTML with short TTL (60s) and sets browser no-cache header
+    const resV1 = await worker.fetch(new Request(`${ORIGIN}/`), env, { waitUntil() {} });
+    assert.equal(resV1.status, 200);
+    assert.equal(resV1.headers.get('Cache-Control'), 'no-cache, must-revalidate');
+    assert.match(await resV1.text(), /index-v1\.js/);
+
+    const cachedIndexEntry = [...cacheStore.entries()].find(([k]) => k.includes('/index.html'));
+    assert.ok(cachedIndexEntry, 'index.html should be stored in Worker cache');
+    assert.equal(cachedIndexEntry[1].headers.get('Cache-Control'), 'public, max-age=60');
+
+    // 2. Theme branch rebuilds to v2 (deleting v1 chunks); cached HTML is still v1 until healed
+    buildVersion = 2;
+    const stillV1 = await worker.fetch(new Request(`${ORIGIN}/`), env, { waitUntil() {} });
+    assert.match(await stillV1.text(), /index-v1\.js/);
+
+    // 3. Requesting missing v1 chunk returns 404 and immediately evicts stale branch HTML cache
+    const missingAsset = await worker.fetch(new Request(`${ORIGIN}/assets/AdminLoginView-v1.js`), env, { waitUntil() {} });
+    assert.equal(missingAsset.status, 404);
+
+    // 4. Immediate next HTML load self-heals to v2 without waiting for TTL expiry
+    const healedV2 = await worker.fetch(new Request(`${ORIGIN}/`), env, { waitUntil() {} });
+    assert.equal(healedV2.status, 200);
+    assert.match(await healedV2.text(), /index-v2\.js/);
+  } finally {
+    globalThis.fetch = originalFetch;
+    globalThis.caches = originalCaches;
+  }
+});
