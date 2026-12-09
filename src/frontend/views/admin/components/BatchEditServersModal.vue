@@ -68,6 +68,16 @@
           <BatchEditField :enabled="enabled.traffic_alert_percent" :label="`${trans.trafficAlertPercent} (%)`" @toggle="toggleField('traffic_alert_percent', $event)">
             <input type="number" v-model="form.traffic_alert_percent" class="form-input" :disabled="!enabled.traffic_alert_percent" min="0" max="100" step="1">
           </BatchEditField>
+          <BatchEditField :enabled="enabled.traffic_overage_action" :label="trans.trafficOveragePolicy" @toggle="toggleField('traffic_overage_action', $event)">
+            <select v-model="form.traffic_overage_action" class="form-select" :disabled="!enabled.traffic_overage_action">
+              <option value="none">{{ trans.trafficOverageNone }}</option>
+              <option value="throttle">{{ trans.trafficOverageThrottle }}</option>
+              <option value="shutdown">{{ trans.trafficOverageShutdown }}</option>
+            </select>
+          </BatchEditField>
+          <BatchEditField v-if="!enabled.traffic_overage_action || form.traffic_overage_action === 'throttle'" :enabled="enabled.traffic_throttle_kbps" :label="trans.trafficThrottleKbps" @toggle="toggleField('traffic_throttle_kbps', $event)">
+            <input type="number" v-model="form.traffic_throttle_kbps" class="form-input" :disabled="!enabled.traffic_throttle_kbps" :placeholder="trans.trafficThrottleKbpsPlaceholder" min="1" max="10000000" step="1">
+          </BatchEditField>
           <BatchEditField :enabled="enabled.rx_correction" :label="`${trans.rxCorrection} (GB)`" @toggle="toggleField('rx_correction', $event)">
             <input type="number" v-model="form.rx_correction" class="form-input" :disabled="!enabled.rx_correction" min="0" step="0.1">
           </BatchEditField>

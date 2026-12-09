@@ -94,6 +94,59 @@
         </div>
       </div>
 
+      <div class="form-row overage-policy-row">
+        <div class="form-group flex-1">
+          <label class="form-label">
+            {{ trans.trafficOveragePolicy }}
+            <HelpTooltip :text="trans.trafficOveragePolicyTip" />
+          </label>
+          <div
+            class="overage-segmented-wrap"
+            :class="{ 'is-locked': !hasTrafficLimit }"
+            :title="!hasTrafficLimit ? trans.trafficOverageLockedTip : ''"
+            @click="handleOverageWrapClick"
+          >
+            <div class="overage-segmented" role="radiogroup" :aria-label="trans.trafficOveragePolicy">
+              <button
+                v-for="opt in overagePolicyOptions"
+                :key="opt.value"
+                type="button"
+                role="radio"
+                :aria-checked="editForm.traffic_overage_action === opt.value"
+                :disabled="!hasTrafficLimit"
+                class="overage-seg-btn"
+                :class="{ active: editForm.traffic_overage_action === opt.value }"
+                @click.stop="selectOverageAction(opt.value)"
+              >
+                {{ opt.label }}
+              </button>
+            </div>
+            <span v-if="!hasTrafficLimit" class="overage-lock-badge" aria-hidden="true">🔒</span>
+          </div>
+          <p v-if="overageLockedNotice && !hasTrafficLimit" class="overage-hint overage-hint-warn">
+            {{ trans.trafficOverageLockedTip }}
+          </p>
+          <p v-else-if="hasTrafficLimit && editForm.traffic_overage_action === 'shutdown'" class="overage-hint">
+            {{ shutdownResetHint }}
+          </p>
+        </div>
+
+        <div v-if="hasTrafficLimit && editForm.traffic_overage_action === 'throttle'" class="form-group overage-throttle-group">
+          <label class="form-label">{{ trans.trafficThrottleKbps }}</label>
+          <input
+            type="number"
+            name="edit_traffic_throttle_kbps"
+            autocomplete="off"
+            v-model="editForm.traffic_throttle_kbps"
+            class="form-input"
+            :placeholder="trans.trafficThrottleKbpsPlaceholder"
+            min="1"
+            max="10000000"
+            step="1"
+          >
+        </div>
+      </div>
+
       <div class="form-row mobile-two-row">
         <div class="form-group flex-1">
           <label class="form-label">
@@ -340,6 +393,51 @@ const hasNodeNotificationOptions = computed(() => (
   !!props.settings.tg_bot_token &&
   isOfflineNotifyEnabled.value
 ))
+const hasTrafficLimit = computed(() => {
+  const n = Number.parseFloat(editForm.value.traffic_limit)
+  return Number.isFinite(n) && n > 0
+})
+const overageLockedNotice = ref(false)
+const overagePolicyOptions = computed(() => [
+  { value: 'none', label: props.trans.trafficOverageNone },
+  { value: 'throttle', label: props.trans.trafficOverageThrottle },
+  { value: 'shutdown', label: props.trans.trafficOverageShutdown }
+])
+const shutdownResetHint = computed(() => {
+  const day = Number.parseInt(editForm.value.reset_day, 10)
+  if (Number.isInteger(day) && day >= 1 && day <= 31) {
+    return String(props.trans.trafficOverageShutdownHint || '').replace('{day}', String(day))
+  }
+  return props.trans.trafficOverageShutdownHintNoDay
+})
+
+const selectOverageAction = (action) => {
+  if (!hasTrafficLimit.value) {
+    overageLockedNotice.value = true
+    return
+  }
+  overageLockedNotice.value = false
+  editForm.value.traffic_overage_action = action
+  if (action !== 'throttle') {
+    editForm.value.traffic_throttle_kbps = ''
+  }
+}
+
+const handleOverageWrapClick = () => {
+  if (!hasTrafficLimit.value) {
+    overageLockedNotice.value = true
+  }
+}
+
+watch(hasTrafficLimit, (enabled) => {
+  if (enabled) {
+    overageLockedNotice.value = false
+  } else {
+    editForm.value.traffic_overage_action = 'none'
+    editForm.value.traffic_throttle_kbps = ''
+  }
+})
+
 const isWssReportEnabled = computed(() => props.settings.wss_report_enabled === true)
 
 const normalizePriceInput = () => {
@@ -389,3 +487,65 @@ const handleAutoUpdateChange = (event) => {
   emit('toggle-auto-update', nextValue)
 }
 </script>
+
+<style scoped>
+.overage-policy-row {
+  align-items: flex-start;
+}
+.overage-segmented-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+.overage-segmented-wrap.is-locked {
+  cursor: not-allowed;
+  opacity: 0.62;
+}
+.overage-segmented {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 8px;
+  border: 1px solid var(--border-color, rgba(148, 163, 184, 0.35));
+  background: var(--bg-secondary, rgba(148, 163, 184, 0.08));
+}
+.overage-seg-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 5px 10px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+.overage-seg-btn:disabled {
+  cursor: not-allowed;
+  pointer-events: none;
+}
+.overage-seg-btn.active {
+  background: var(--accent-green, #059669);
+  color: #ffffff;
+}
+.overage-lock-badge {
+  font-size: 12px;
+  flex-shrink: 0;
+}
+.overage-throttle-group {
+  flex: 0 0 210px;
+}
+.overage-hint {
+  margin: 5px 0 0;
+  font-size: 12px;
+  opacity: 0.78;
+}
+.overage-hint-warn {
+  color: var(--accent-yellow, #d97706);
+  opacity: 1;
+}
+</style>

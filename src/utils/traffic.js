@@ -7,6 +7,33 @@
  */
 
 export const GB = 1024 * 1024 * 1024;
+export const TRAFFIC_OVERAGE_ACTIONS = Object.freeze(['none', 'throttle', 'shutdown']);
+export const MAX_TRAFFIC_THROTTLE_KBPS = 10_000_000;
+
+// 规范化流量用尽超量策略：仅接受 none / throttle / shutdown
+export function normalizeTrafficOverageAction(value) {
+  const raw = String(value ?? '').trim().toLowerCase();
+  return TRAFFIC_OVERAGE_ACTIONS.includes(raw) ? raw : 'none';
+}
+
+// 规范化流量用尽限速值（单位 kb/s）：空值返回 null，正整数夹取到 1..10_000_000
+export function normalizeTrafficThrottleKbps(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const n = typeof value === 'number' ? Math.round(value) : parseInt(String(value).trim(), 10);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return Math.min(MAX_TRAFFIC_THROTTLE_KBPS, n);
+}
+
+// 联动归一化：非 throttle 模式自动剥离残留的限速值，保证单源契约无脏数据
+export function normalizeTrafficOveragePolicy(action, throttleKbps) {
+  const normalizedAction = normalizeTrafficOverageAction(action);
+  return {
+    traffic_overage_action: normalizedAction,
+    traffic_throttle_kbps: normalizedAction === 'throttle'
+      ? normalizeTrafficThrottleKbps(throttleKbps)
+      : null
+  };
+}
 
 // 规范化 traffic_limit（单位 GB）：有限正数否则 0
 export function normalizeTrafficLimitGb(value) {

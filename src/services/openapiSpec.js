@@ -59,6 +59,8 @@ export function buildOpenApiSpec(origin = 'https://localhost:8787') {
             traffic_limit: { type: 'string', description: 'Monthly quota in GB' },
             traffic_calc_type: { type: 'string', enum: ['total', 'ul', 'dl', 'max'] },
             traffic_alert_percent: { type: ['integer', 'null'], minimum: 0, maximum: 100 },
+            traffic_overage_action: { type: 'string', enum: ['none', 'throttle', 'shutdown'], description: 'Provider policy when monthly quota is exhausted' },
+            traffic_throttle_kbps: { type: ['integer', 'null'], minimum: 1, maximum: 10000000, description: 'Optional throttle speed in kb/s when traffic_overage_action is throttle' },
             reset_day: { type: 'integer', minimum: 0, maximum: 31 },
             interface: { type: 'string' },
             collect_interval: { type: 'integer', enum: [0, 1, 2, 5, 10] },

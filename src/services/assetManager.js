@@ -9,7 +9,14 @@ import { HISTORY_PARTITION_PICK_SQL, insertServerWithPartition } from '../databa
 import { getAllServers, getServerDetail, clearServersListCache } from '../utils/cache.js';
 import { mergeMetricsIntoServer } from '../utils/metrics.js';
 import { parseFrameAncestorOrigins } from '../utils/csp.js';
-import { GB, getTrafficUsageBytes, normalizePct, normalizePctOrNull, normalizeTrafficLimitGb } from '../utils/traffic.js';
+import {
+  GB,
+  getTrafficUsageBytes,
+  normalizePct,
+  normalizePctOrNull,
+  normalizeTrafficLimitGb,
+  normalizeTrafficOveragePolicy
+} from '../utils/traffic.js';
 import {
   APPEARANCE_FIELDS,
   IMPORTABLE_APPEARANCE_FIELDS,
@@ -164,6 +171,118 @@ const INSTALL_TRANS_FALLBACK = Object.freeze({
   nonRootUninstallUserMissing: 'Dedicated user cfsm does not exist'
 });
 
+const PROBE_SLOT_DEFS = Object.freeze([
+  { key: 'ct', configField: 'custom_ct', nameKey: 'custom_ct_name', fallbackLabel: '电信', pingField: 'ping_ct', lossField: 'loss_ct', defaultEnabled: true },
+  { key: 'cu', configField: 'custom_cu', nameKey: 'custom_cu_name', fallbackLabel: '联通', pingField: 'ping_cu', lossField: 'loss_cu', defaultEnabled: true },
+  { key: 'cm', configField: 'custom_cm', nameKey: 'custom_cm_name', fallbackLabel: '移动', pingField: 'ping_cm', lossField: 'loss_cm', defaultEnabled: true },
+  { key: 'bd', configField: 'custom_bd', nameKey: 'custom_bd_name', fallbackLabel: 'BGP', pingField: 'ping_bd', lossField: 'loss_bd', defaultEnabled: true },
+  { key: 'node_1', configField: 'node_1', nameKey: 'node_1_name', fallbackLabel: 'Node 1', pingField: 'ping_node_1', lossField: 'loss_node_1', defaultEnabled: false },
+  { key: 'node_2', configField: 'node_2', nameKey: 'node_2_name', fallbackLabel: 'Node 2', pingField: 'ping_node_2', lossField: 'loss_node_2', defaultEnabled: false },
+  { key: 'node_3', configField: 'node_3', nameKey: 'node_3_name', fallbackLabel: 'Node 3', pingField: 'ping_node_3', lossField: 'loss_node_3', defaultEnabled: false },
+  { key: 'node_4', configField: 'node_4', nameKey: 'node_4_name', fallbackLabel: 'Node 4', pingField: 'ping_node_4', lossField: 'loss_node_4', defaultEnabled: false }
+]);
+
+function parseProbeMetricNumber(value) {
+  if (value === false || value === 'false' || value === null || value === undefined || value === '') {
+    return null;
+  }
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+export function evaluateServerProbeHealth(server, latestMetrics, sys = null, {
+  isOnline = false,
+  trafficExhausted = false,
+  trafficOverageAction = 'none',
+  trafficThrottleKbps = null,
+  resetDay = 1
+} = {}) {
+  const timedOutProbes = [];
+  const highLossProbes = [];
+  const degradedReasons = [];
+
+  if (trafficExhausted) {
+    if (trafficOverageAction === 'throttle') {
+      const detail = trafficThrottleKbps
+        ? `月流量已用尽，已限速 ${trafficThrottleKbps} kb/s`
+        : '月流量已用尽，已触发限速';
+      degradedReasons.push({
+        code: 'traffic_throttle',
+        label: trafficThrottleKbps ? `限速 ${trafficThrottleKbps} kb/s` : '流量用尽限速',
+        detail
+      });
+    } else if (trafficOverageAction === 'shutdown') {
+      const resetNote = Number(resetDay) > 0
+        ? `每月 ${Number(resetDay)} 日流量重置后自动开机`
+        : '流量重置日自动开机';
+      degradedReasons.push({
+        code: 'traffic_shutdown',
+        label: '流量用尽关机',
+        detail: `月流量已用尽（${resetNote}）`
+      });
+    }
+  }
+
+  if (isOnline && latestMetrics && typeof latestMetrics === 'object') {
+    for (const def of PROBE_SLOT_DEFS) {
+      const cfgVal = server?.[def.configField];
+      if (cfgVal === 0 || cfgVal === '0') continue;
+
+      const rawPing = latestMetrics[def.pingField];
+      const rawLoss = latestMetrics[def.lossField];
+      if (rawPing === false || rawPing === 'false' || rawLoss === false || rawLoss === 'false') {
+        continue;
+      }
+
+      const hasConfiguredTarget = Boolean(
+        String(cfgVal ?? '').trim() || String(sys?.[def.configField] ?? '').trim()
+      );
+      const numPing = parseProbeMetricNumber(rawPing);
+      const numLoss = parseProbeMetricNumber(rawLoss);
+
+      if (!def.defaultEnabled) {
+        // Optional node_1..4: skip unconfigured D1 default rows (ping=0, loss=null)
+        if (!hasConfiguredTarget && numLoss === null && !(numPing !== null && numPing > 0)) {
+          continue;
+        }
+      } else if (numPing === null && numLoss === null) {
+        continue;
+      }
+
+      const label = String(sys?.[def.nameKey] || '').trim() || def.fallbackLabel;
+      const isTimeout = (numPing !== null && numPing <= 0) || (numPing === null && numLoss !== null && numLoss >= 100);
+      const isHighLoss = numLoss !== null && numLoss > 50;
+
+      if (isTimeout) {
+        timedOutProbes.push({ key: def.key, label });
+        degradedReasons.push({
+          code: 'probe_timeout',
+          label: `${label}超时`,
+          detail: `监测点「${label}」检测延迟超时`
+        });
+      }
+      if (isHighLoss) {
+        const roundedLoss = Math.round(numLoss * 10) / 10;
+        highLossProbes.push({ key: def.key, label, loss: roundedLoss });
+        degradedReasons.push({
+          code: 'high_loss',
+          label: `${label}丢包 ${roundedLoss}%`,
+          detail: `监测点「${label}」丢包率 ${roundedLoss}%（> 50%）`
+        });
+      }
+    }
+  }
+
+  return {
+    has_timeout: timedOutProbes.length > 0,
+    has_high_loss: highLossProbes.length > 0,
+    timed_out_probes: timedOutProbes,
+    high_loss_probes: highLossProbes,
+    degraded: degradedReasons.length > 0,
+    degraded_reasons: degradedReasons
+  };
+}
+
 const IMPORT_SERVER_SQL = `
   WITH pref(p) AS (SELECT ?),
   next AS (
@@ -174,8 +293,9 @@ const IMPORT_SERVER_SQL = `
     currency, expire_date,
     traffic_limit, traffic_calc_type, "interface", reset_day, collect_interval, report_interval, wss_report_interval, connection_mode, ping_mode,
     auto_update, custom_ct, custom_cu, custom_cm, custom_bd, node_1, node_2, node_3, node_4, rx_correction, tx_correction,
-    offline_notify_disabled, is_hidden, sort_order, history_partition_id, timestamp, traffic_alert_percent)
-  SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, pid, ?, ?
+    offline_notify_disabled, is_hidden, sort_order, history_partition_id, timestamp, traffic_alert_percent,
+    traffic_overage_action, traffic_throttle_kbps)
+  SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, pid, ?, ?, ?, ?
   FROM next
   WHERE pid IS NOT NULL
 `;
@@ -319,7 +439,7 @@ async function auditMutation(db, principal, { action, targetType, targetId = '',
   });
 }
 
-function enrichServerItem(server, latestMetrics, assetMeta, globalTrafficThreshold = 0, now = Date.now()) {
+function enrichServerItem(server, latestMetrics, assetMeta, globalTrafficThreshold = 0, now = Date.now(), sys = null) {
   const item = { ...server, region_override: server.region || '' };
   let isOnline = false;
 
@@ -356,6 +476,10 @@ function enrichServerItem(server, latestMetrics, assetMeta, globalTrafficThresho
   item.traffic_used_bytes = usedBytes;
   item.traffic_limit_bytes = limitBytes;
   item.traffic_used_percent = usedPercent;
+  item.traffic_exhausted = Boolean(limitBytes > 0 && usedBytes >= limitBytes);
+  const overagePolicy = normalizeTrafficOveragePolicy(item.traffic_overage_action, item.traffic_throttle_kbps);
+  item.traffic_overage_action = overagePolicy.traffic_overage_action;
+  item.traffic_throttle_kbps = overagePolicy.traffic_throttle_kbps;
   item.days_until_expire = computeDaysUntilExpire(item.expire_date, now);
   item.asset_meta = assetMeta || createEmptyAssetMeta();
 
@@ -365,6 +489,14 @@ function enrichServerItem(server, latestMetrics, assetMeta, globalTrafficThresho
   item.traffic_alert_active = Boolean(
     effectiveAlertPct > 0 && usedPercent !== null && usedPercent >= effectiveAlertPct
   );
+
+  item.probe_health = evaluateServerProbeHealth(item, latestMetrics, sys, {
+    isOnline,
+    trafficExhausted: item.traffic_exhausted,
+    trafficOverageAction: item.traffic_overage_action,
+    trafficThrottleKbps: item.traffic_throttle_kbps,
+    resetDay: item.reset_day ?? 1
+  });
 
   return item;
 }
@@ -390,6 +522,10 @@ function toCompactServerItem(item) {
     net_in_speed: Number(item.net_in_speed) || 0,
     net_out_speed: Number(item.net_out_speed) || 0,
     traffic_used_percent: item.traffic_used_percent,
+    traffic_exhausted: Boolean(item.traffic_exhausted),
+    traffic_overage_action: item.traffic_overage_action || 'none',
+    traffic_throttle_kbps: item.traffic_throttle_kbps ?? null,
+    degraded: Boolean(item.probe_health?.degraded),
     price: item.price,
     currency: item.currency,
     billing_cycle: item.billing_cycle,
@@ -455,7 +591,8 @@ export async function getFleetOverview(env, principal, options = {}) {
       latestMetricsMap.get(server.id),
       assetMetaMap.get(String(server.id)),
       globalTrafficThreshold,
-      now
+      now,
+      sys
     );
 
     if (item.is_hidden === '1' || item.is_hidden === 1) hidden++;
@@ -621,7 +758,8 @@ export async function listServersForHarness(env, principal, filters = {}) {
       latestMetricsMap.get(server.id),
       assetMetaMap.get(String(server.id)),
       globalTrafficThreshold,
-      now
+      now,
+      sys
     );
 
     if (statusFilter === 'online' && !enriched.is_online) continue;
@@ -688,7 +826,9 @@ export async function getServerForHarness(env, principal, id) {
     server,
     latestMetricsMap.get(server.id),
     assetMeta,
-    normalizePct(sys?.traffic_alert_threshold)
+    normalizePct(sys?.traffic_alert_threshold),
+    Date.now(),
+    sys
   );
 }
 
@@ -770,6 +910,14 @@ function buildValidatedServerRowUpdate(existingRow, patch, sys) {
     ? patch.traffic_calc_type
     : (existingRow.traffic_calc_type || 'total');
 
+  const rawOverageAction = patch.traffic_overage_action !== undefined
+    ? patch.traffic_overage_action
+    : existingRow.traffic_overage_action;
+  const rawThrottleKbps = patch.traffic_throttle_kbps !== undefined
+    ? patch.traffic_throttle_kbps
+    : existingRow.traffic_throttle_kbps;
+  const normalizedOverage = normalizeTrafficOveragePolicy(rawOverageAction, rawThrottleKbps);
+
   const nextRow = {
     id: existingRow.id,
     name: mergedName,
@@ -810,7 +958,9 @@ function buildValidatedServerRowUpdate(existingRow, patch, sys) {
       : normalizeBooleanFlag(existingRow.is_hidden),
     traffic_alert_percent: patch.traffic_alert_percent !== undefined
       ? normalizePctOrNull(patch.traffic_alert_percent)
-      : normalizePctOrNull(existingRow.traffic_alert_percent)
+      : normalizePctOrNull(existingRow.traffic_alert_percent),
+    traffic_overage_action: normalizedOverage.traffic_overage_action,
+    traffic_throttle_kbps: normalizedOverage.traffic_throttle_kbps
   };
 
   const agentConfigChanged = AGENT_FACING_SERVER_FIELDS.some(field => {
@@ -839,7 +989,8 @@ function prepareServerUpdateStatement(db, nextRow) {
         collect_interval = ?, report_interval = ?, wss_report_interval = ?, connection_mode = ?, ping_mode = ?,
         auto_update = ?, custom_ct = ?, custom_cu = ?, custom_cm = ?, custom_bd = ?,
         node_1 = ?, node_2 = ?, node_3 = ?, node_4 = ?,
-        rx_correction = ?, tx_correction = ?, offline_notify_disabled = ?, is_hidden = ?, traffic_alert_percent = ?
+        rx_correction = ?, tx_correction = ?, offline_notify_disabled = ?, is_hidden = ?,
+        traffic_alert_percent = ?, traffic_overage_action = ?, traffic_throttle_kbps = ?
     WHERE id = ?
   `).bind(
     nextRow.name,
@@ -875,6 +1026,8 @@ function prepareServerUpdateStatement(db, nextRow) {
     nextRow.offline_notify_disabled,
     nextRow.is_hidden,
     nextRow.traffic_alert_percent,
+    nextRow.traffic_overage_action,
+    nextRow.traffic_throttle_kbps,
     nextRow.id
   );
 }
@@ -1851,6 +2004,7 @@ export async function importBackupForHarness(env, ctx, principal, payload = {}) 
     }
 
     const billing = normalizeBillingFields(server);
+    const overage = normalizeTrafficOveragePolicy(server.traffic_overage_action, server.traffic_throttle_kbps);
     try {
       const res = await env.DB.prepare(IMPORT_SERVER_SQL).bind(
         Number(server.history_partition_id) || 0,
@@ -1889,7 +2043,9 @@ export async function importBackupForHarness(env, ctx, principal, payload = {}) 
         normalizeBooleanFlag(server.is_hidden),
         server.sort_order ?? 0,
         server.timestamp || Date.now(),
-        normalizePctOrNull(server.traffic_alert_percent)
+        normalizePctOrNull(server.traffic_alert_percent),
+        overage.traffic_overage_action,
+        overage.traffic_throttle_kbps
       ).run();
 
       if (res?.meta?.changes === 0) {

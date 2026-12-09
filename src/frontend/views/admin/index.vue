@@ -1145,6 +1145,8 @@ const editForm = ref({
   traffic_limit: '',
   traffic_calc_type: 'total',
   traffic_alert_percent: null,
+  traffic_overage_action: 'none',
+  traffic_throttle_kbps: '',
   interface: '',
   reset_day: 1,
   collect_interval: 0,
@@ -1189,6 +1191,8 @@ const createBatchEditDefaults = () => ({
   traffic_limit: '',
   traffic_calc_type: 'total',
   traffic_alert_percent: null,
+  traffic_overage_action: 'none',
+  traffic_throttle_kbps: '',
   interface: '',
   reset_day: 1,
   collect_interval: 0,
@@ -2119,6 +2123,19 @@ const normalizeTrafficAlertPercentField = (value) => {
   return Math.max(0, Math.min(100, n))
 }
 
+const normalizeTrafficOverageActionField = (value) => {
+  const raw = String(value || '').trim().toLowerCase()
+  return ['none', 'throttle', 'shutdown'].includes(raw) ? raw : 'none'
+}
+
+const normalizeTrafficThrottleKbpsField = (action, value) => {
+  if (normalizeTrafficOverageActionField(action) !== 'throttle') return null
+  if (value === '' || value === null || value === undefined) return null
+  const n = parseInt(value, 10)
+  if (!Number.isFinite(n) || n <= 0) return null
+  return Math.min(10000000, n)
+}
+
 const createEditFormFromServer = (server) => ({
     id: server.id,
     name: server.name || '',
@@ -2134,6 +2151,8 @@ const createEditFormFromServer = (server) => ({
     traffic_limit: server.traffic_limit || '',
     traffic_calc_type: server.traffic_calc_type || 'total',
     traffic_alert_percent: server.traffic_alert_percent ?? '',
+    traffic_overage_action: normalizeTrafficOverageActionField(server.traffic_overage_action),
+    traffic_throttle_kbps: server.traffic_throttle_kbps ?? '',
     interface: server.interface || '',
     reset_day: server.reset_day ?? 1,
     collect_interval: server.collect_interval ?? 0,
@@ -2235,6 +2254,8 @@ const buildEditPayloadFromForm = (form) => {
       traffic_limit: form.traffic_limit,
       traffic_calc_type: form.traffic_calc_type,
       traffic_alert_percent: normalizeTrafficAlertPercentField(form.traffic_alert_percent),
+      traffic_overage_action: normalizeTrafficOverageActionField(form.traffic_overage_action),
+      traffic_throttle_kbps: normalizeTrafficThrottleKbpsField(form.traffic_overage_action, form.traffic_throttle_kbps),
       interface: form.interface,
       reset_day: form.reset_day,
       collect_interval: form.collect_interval,
@@ -2302,6 +2323,8 @@ const saveEdit = async () => {
     traffic_limit: editForm.value.traffic_limit,
     traffic_calc_type: editForm.value.traffic_calc_type,
     traffic_alert_percent: normalizeTrafficAlertPercentField(editForm.value.traffic_alert_percent),
+    traffic_overage_action: normalizeTrafficOverageActionField(editForm.value.traffic_overage_action),
+    traffic_throttle_kbps: normalizeTrafficThrottleKbpsField(editForm.value.traffic_overage_action, editForm.value.traffic_throttle_kbps),
     interface: editForm.value.interface,
     reset_day: editForm.value.reset_day,
     collect_interval: editForm.value.collect_interval,

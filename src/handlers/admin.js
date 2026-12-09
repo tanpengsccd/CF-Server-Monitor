@@ -3,7 +3,7 @@ import { getLatestMetricsForAllServers } from '../database/schema.js';
 import { getAllServers, getServerDetail, clearServersListCache } from '../utils/cache.js';
 import { clearAppearanceSettingsCache, isValidThemeOptions, isWssReportConfigured, isWssReportEnabled, normalizeAdminTheme, normalizeBooleanSetting, normalizeDefaultLanguage, normalizeDisplayMode, normalizeExpireNotificationTime, normalizeExpireReminder, normalizeFrontendWsTimeoutMinutes, normalizeLongHistoryPoints, normalizeNotificationLanguage, normalizeNotificationTemplate, normalizeNotificationTimezone, normalizeNotificationWebhookBody, normalizeNotificationWebhookFormat, normalizeNotificationWebhookHeaders, normalizeNotificationWebhookMethod, normalizePreferredTheme, normalizeResourceAlertRules, normalizeTgNotify, normalizeWssReportHours, saveSiteOptions, saveAppearanceOptions, saveThemeOptions, validateAdminTheme, validateAppPassword, validateUserAgent, SITE_FIELDS, APPEARANCE_FIELDS, IMPORTABLE_SITE_FIELDS, IMPORTABLE_APPEARANCE_FIELDS, loadSiteSettings, loadAppearanceOptions } from '../utils/settings.js';
 import { mergeMetricsIntoServer } from '../utils/metrics.js';
-import { normalizePctOrNull } from '../utils/traffic.js';
+import { normalizePctOrNull, normalizeTrafficOveragePolicy } from '../utils/traffic.js';
 import { verifyTurnstileToken, hashPassword } from '../utils/common.js';
 import { AppError, createSuccessResponse, createBadRequestResponse, createUnauthorizedResponse, createNotFoundResponse, createErrorResponse } from '../utils/errors.js';
 import { addServerColumns } from '../database/updateDatabase.js';
@@ -54,8 +54,9 @@ const IMPORT_SERVER_SQL = `
     currency, expire_date,
     traffic_limit, traffic_calc_type, "interface", reset_day, collect_interval, report_interval, wss_report_interval, connection_mode, ping_mode,
     auto_update, custom_ct, custom_cu, custom_cm, custom_bd, node_1, node_2, node_3, node_4, rx_correction, tx_correction,
-    offline_notify_disabled, is_hidden, sort_order, history_partition_id, timestamp, traffic_alert_percent)
-  SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, pid, ?, ?
+    offline_notify_disabled, is_hidden, sort_order, history_partition_id, timestamp, traffic_alert_percent,
+    traffic_overage_action, traffic_throttle_kbps)
+  SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, pid, ?, ?, ?, ?
   FROM next
   WHERE pid IS NOT NULL
 `;
@@ -1374,7 +1375,7 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
       });
     }
     else if (data.action === 'edit') {
-      const { id, name, server_group, region, tags, note, price, billing_cycle, auto_renewal, currency, expire_date, traffic_limit, traffic_calc_type, traffic_alert_percent, interface: networkInterfaceInput, reset_day, collect_interval, report_interval, wss_report_interval, connection_mode, ping_mode, auto_update, custom_ct, custom_cu, custom_cm, custom_bd, node_1, node_2, node_3, node_4, rx_correction, tx_correction, offline_notify_disabled, is_hidden } = data;
+      const { id, name, server_group, region, tags, note, price, billing_cycle, auto_renewal, currency, expire_date, traffic_limit, traffic_calc_type, traffic_alert_percent, traffic_overage_action, traffic_throttle_kbps, interface: networkInterfaceInput, reset_day, collect_interval, report_interval, wss_report_interval, connection_mode, ping_mode, auto_update, custom_ct, custom_cu, custom_cm, custom_bd, node_1, node_2, node_3, node_4, rx_correction, tx_correction, offline_notify_disabled, is_hidden } = data;
       if (!id || !isValidUUID(id)) {
         return createBadRequestResponse('invalidServerId');
       }
@@ -1426,12 +1427,18 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
         expire_date
       });
       
-      try {
-        await env.DB.prepare(`
-          UPDATE servers
-          SET name = ?, server_group = ?, region = ?, tags = ?, note = ?, price = ?, billing_cycle = ?, auto_renewal = ?, currency = ?, expire_date = ?, traffic_limit = ?, traffic_calc_type = ?, "interface" = ?, reset_day = ?, collect_interval = ?, report_interval = ?, wss_report_interval = ?, connection_mode = ?, ping_mode = ?, auto_update = ?, custom_ct = ?, custom_cu = ?, custom_cm = ?, custom_bd = ?, node_1 = ?, node_2 = ?, node_3 = ?, node_4 = ?, rx_correction = ?, tx_correction = ?, offline_notify_disabled = ?, is_hidden = ?, traffic_alert_percent = ?
-          WHERE id = ?
-        `).bind(
+      const hasOveragePolicyInput =
+        Object.prototype.hasOwnProperty.call(data, 'traffic_overage_action') ||
+        Object.prototype.hasOwnProperty.call(data, 'traffic_throttle_kbps');
+      const overagePolicy = hasOveragePolicyInput
+        ? normalizeTrafficOveragePolicy(traffic_overage_action, traffic_throttle_kbps)
+        : null;
+
+      const overageSetClause = hasOveragePolicyInput
+        ? ', traffic_overage_action = ?, traffic_throttle_kbps = ?'
+        : '';
+      const runEditUpdate = () => {
+        const bindParams = [
           name || '',
           server_group || 'Default',
           normalizeServerRegion(region),
@@ -1464,11 +1471,28 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
           safeTx,
           normalizeBooleanFlag(offline_notify_disabled),
           normalizeBooleanFlag(is_hidden),
-          normalizePctOrNull(traffic_alert_percent),
-          id
-        ).run();
+          normalizePctOrNull(traffic_alert_percent)
+        ];
+        if (hasOveragePolicyInput) {
+          bindParams.push(overagePolicy.traffic_overage_action, overagePolicy.traffic_throttle_kbps);
+        }
+        bindParams.push(id);
+        return env.DB.prepare(`
+          UPDATE servers
+          SET name = ?, server_group = ?, region = ?, tags = ?, note = ?, price = ?, billing_cycle = ?, auto_renewal = ?, currency = ?, expire_date = ?, traffic_limit = ?, traffic_calc_type = ?, "interface" = ?, reset_day = ?, collect_interval = ?, report_interval = ?, wss_report_interval = ?, connection_mode = ?, ping_mode = ?, auto_update = ?, custom_ct = ?, custom_cu = ?, custom_cm = ?, custom_bd = ?, node_1 = ?, node_2 = ?, node_3 = ?, node_4 = ?, rx_correction = ?, tx_correction = ?, offline_notify_disabled = ?, is_hidden = ?, traffic_alert_percent = ?${overageSetClause}
+          WHERE id = ?
+        `).bind(...bindParams).run();
+      };
+
+      try {
+        await runEditUpdate();
       } catch (e) {
-        return handleServerMutationError(env.DB, e, 'serverUpdateFailed');
+        if (isMissingColumnError(e)) {
+          await addServerColumns(env.DB);
+          await runEditUpdate();
+        } else {
+          return handleServerMutationError(env.DB, e, 'serverUpdateFailed');
+        }
       }
 
       if (data.asset_meta !== undefined) {
@@ -1591,6 +1615,10 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
           continue;
         }
 
+        const importedOverage = normalizeTrafficOveragePolicy(
+          server.traffic_overage_action,
+          server.traffic_throttle_kbps
+        );
         try {
           const result = await env.DB.prepare(IMPORT_SERVER_SQL).bind(
             Number(server.history_partition_id) || 0,
@@ -1627,7 +1655,9 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
             normalizeBooleanFlag(server.is_hidden),
             server.sort_order ?? 0,
             server.timestamp || Date.now(),
-            normalizePctOrNull(server.traffic_alert_percent)
+            normalizePctOrNull(server.traffic_alert_percent),
+            importedOverage.traffic_overage_action,
+            importedOverage.traffic_throttle_kbps
           ).run();
           // 分区号被并发占用或 900 个已用满时 SELECT 不返回行，按跳过处理。
           // 只在明确的 0 行写入时跳过，缺少 meta 不能当成失败。

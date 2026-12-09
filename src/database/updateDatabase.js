@@ -88,6 +88,8 @@ export async function addServerColumns(db) {
       traffic_calc_type: "TEXT DEFAULT 'total'",
       traffic_alert_percent: "INTEGER DEFAULT NULL",
       traffic_alert_state: "TEXT",
+      traffic_overage_action: "TEXT DEFAULT 'none'",
+      traffic_throttle_kbps: "INTEGER DEFAULT NULL",
       interface: "TEXT DEFAULT ''",
       history_partition_id: "INTEGER DEFAULT 0",
       timestamp: "INTEGER DEFAULT 0"
