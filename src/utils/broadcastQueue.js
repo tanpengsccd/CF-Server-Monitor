@@ -40,6 +40,7 @@ export function createBroadcastQueue({ delay, realtime, intent, maxHosts = 64, m
       size += item.size;
       remove(id);
     }
+    if (!batch.size) return;
     try {
       const flags = await intent(env);
       if (!flags) return;
@@ -91,6 +92,7 @@ export function createBroadcastQueue({ delay, realtime, intent, maxHosts = 64, m
   return {
     enqueue(env, id, samples) {
       merge(id, samples.map(sample => ({ sample, size: bytes(sample) + 1 })));
+      if (!pending.size) return draining || Promise.resolve();
       if (!draining) draining = drain(env);
       else if (wake && realtime() && dueAt > Date.now() + UPDATE_REALTIME_BATCH_WINDOW_MS) {
         schedule(UPDATE_REALTIME_BATCH_WINDOW_MS);

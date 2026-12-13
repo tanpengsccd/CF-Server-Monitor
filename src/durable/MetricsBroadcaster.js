@@ -15,7 +15,7 @@
 import { saveMetricsHistory } from '../database/schema.js';
 import { onMetricsPersisted } from '../services/metricsPersisted.js';
 import { ensureServerOptimization } from '../database/indexOptimization.js';
-import { getServerDetail, clearServerDetailCache } from '../utils/cache.js';
+import { getServerDetail, clearServerDetailCache, patchServerDetailCache } from '../utils/cache.js';
 import { getWssReportScheduleState, loadSiteSettings } from '../utils/settings.js';
 import {
   AGENT_CONFIG_MD5_HEADER,
@@ -1362,6 +1362,7 @@ export class MetricsBroadcaster {
           return onMetricsPersisted(this.env, detail, metrics, (id, value) => {
             const entry = this.agentServerDetails.get(id);
             if (entry?.data) entry.data.traffic_alert_state = value;
+            patchServerDetailCache(id, { traffic_alert_state: value });
           });
         }).catch(() => console.warn('[metrics] post-write lookup failed')));
       }
@@ -1918,7 +1919,9 @@ export class MetricsBroadcaster {
           for (const sample of this.resourceAlertWindows.get(id)?.samples || []) {
             if (!(merged.get(sample.minuteTs)?.ts > sample.ts)) merged.set(sample.minuteTs, sample);
           }
-          this.resourceAlertWindows.set(id, { samples: [...merged.values()].sort((a, b) => a.minuteTs - b.minuteTs) });
+          this.resourceAlertWindows.set(id, {
+            samples: [...merged.values()].sort((a, b) => a.minuteTs - b.minuteTs).slice(-RESOURCE_ALERT_MAX_BUCKETS)
+          });
         }
       }
 
@@ -2002,7 +2005,7 @@ export class MetricsBroadcaster {
     if (!this.resourceAlertSnapshotLoaded) return;
     if (this.resourceAlertSnapshotSave) {
       if (!force) return;
-      await this.resourceAlertSnapshotSave;
+      await this.resourceAlertSnapshotSave.catch(() => {});
       return this._persistResourceAlertSnapshotIfNeeded(now, true);
     }
     if (!this.resourceAlertSnapshotDirty && !force) return;

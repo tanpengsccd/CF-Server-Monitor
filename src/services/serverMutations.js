@@ -266,6 +266,13 @@ export async function runWithMissingColumnRetry(db, execFn) {
 export function preparePartialUpdate(db, existing, next, patch, sys) {
   const selected = new Set(Object.keys(patch));
   if (selected.has('add_tags') || selected.has('remove_tags')) selected.add('tags');
+  if (selected.has('traffic_overage_action') && next.traffic_throttle_kbps !== (existing.traffic_throttle_kbps ?? null)) {
+    selected.add('traffic_throttle_kbps');
+  }
+  if ((selected.has('auto_renewal') || selected.has('billing_cycle') || selected.has('expire_date')) &&
+      next.expire_date !== (existing.expire_date ?? '')) {
+    selected.add('expire_date');
+  }
   const keys = Object.keys(next).filter(key => key !== 'id' && selected.has(key));
   const values = Object.fromEntries(keys.map(key => [key, next[key]]));
   const statement = keys.length ? db.prepare(
@@ -381,7 +388,7 @@ export async function deleteServers(db, input) {
     if (!['metrics_history', 'metrics_history_old'].includes(table.name)) continue;
     // Legacy FK tables predate encoded ids. Modern tables use a rowid range
     // plus an ownership check so partition reuse cannot remove another host.
-    const legacy = /REFERENCES/i.test(table.sql);
+    const legacy = /REFERENCES/i.test(table.sql || '');
     for (const id of ids) {
       const pid = partitions.get(id);
       const range = !legacy && Number(pid) > 0 ? getHistoryIdRange(pid) : null;
@@ -399,7 +406,7 @@ export async function deleteServers(db, input) {
     const chunk = tasks.splice(0, 32);
     const results = await db.batch(chunk.map(task => task.statement));
     results.forEach((result, index) => {
-      const changes = result.meta.changes;
+      const changes = Number(result?.meta?.changes) || 0;
       affected[chunk[index].table] += changes;
       if (changes === HISTORY_DELETE_LIMIT) tasks.push(chunk[index]);
     });
@@ -408,7 +415,7 @@ export async function deleteServers(db, input) {
     const chunk = ids.slice(i, i + 64);
     const placeholders = chunk.map(() => '?').join(',');
     const removed = await db.prepare(`DELETE FROM servers WHERE id IN (${placeholders})`).bind(...chunk).run();
-    affected.servers += removed.meta.changes;
+    affected.servers += Number(removed?.meta?.changes) || 0;
     clearServersListCache();
     clearLatestMetricsCache();
     await deleteAssetMeta(db, chunk);

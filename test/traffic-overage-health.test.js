@@ -157,15 +157,27 @@ test('REST API v1 persists traffic_overage_action / throttle_kbps and exposes pr
   assert.equal(created.json.data.server.traffic_throttle_kbps, 1024);
   assert.equal(created.json.data.server.traffic_exhausted, false);
 
-  // Switch to shutdown -> traffic_throttle_kbps must be auto-stripped to null
+  // Switch to shutdown -> traffic_throttle_kbps must be auto-stripped to null in both API and D1
   const patched = await apiV1(env, token, 'PATCH', `/api/v1/servers/${serverId}`, {
     traffic_overage_action: 'shutdown'
   });
   assert.equal(patched.status, 200);
   assert.equal(patched.json.data.traffic_overage_action, 'shutdown');
   assert.equal(patched.json.data.traffic_throttle_kbps, null);
+  const rawAfterShutdown = await db.prepare(
+    'SELECT traffic_overage_action, traffic_throttle_kbps FROM servers WHERE id = ?'
+  ).bind(serverId).first();
+  assert.deepEqual(rawAfterShutdown, { traffic_overage_action: 'shutdown', traffic_throttle_kbps: null });
 
-  // Switch back to throttle and verify list endpoint returns probe_health object
+  // Switch back to throttle without throttle speed -> must NOT resurrect stale 1024 from D1
+  const backToThrottleNoSpeed = await apiV1(env, token, 'PATCH', `/api/v1/servers/${serverId}`, {
+    traffic_overage_action: 'throttle'
+  });
+  assert.equal(backToThrottleNoSpeed.status, 200);
+  assert.equal(backToThrottleNoSpeed.json.data.traffic_overage_action, 'throttle');
+  assert.equal(backToThrottleNoSpeed.json.data.traffic_throttle_kbps, null);
+
+  // Switch back to throttle with explicit speed and verify list endpoint returns probe_health object
   await apiV1(env, token, 'PATCH', `/api/v1/servers/${serverId}`, {
     traffic_overage_action: 'throttle',
     traffic_throttle_kbps: 256

@@ -685,7 +685,7 @@ export async function saveMetricsHistory(db, serverId, historyPartitionId, metri
     try {
       await insertHistoryRow();
     } catch (error) {
-      if (!/has no column/i.test(error.message)) throw error;
+      if (!/has no column/i.test(String(error?.message || ''))) throw error;
       await addHistoryColumns(db);
       await insertHistoryRow();
     }

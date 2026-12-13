@@ -189,3 +189,32 @@ test('HTTP accepts a verified same-second replay without scheduling duplicate si
   assert.equal(response.status, 200);
   assert.equal(scheduled, 0);
 });
+
+test('batch queue skips DO fetch when oversized samples leave pending queue empty', async () => {
+  const { createBroadcastQueue } = await import('../src/utils/broadcastQueue.js');
+  let intentCalls = 0;
+  let fetchCalls = 0;
+  const queue = createBroadcastQueue({
+    delay: async () => 0,
+    realtime: () => false,
+    intent: async () => {
+      intentCalls++;
+      return {};
+    },
+    maxBytes: 200
+  });
+  const env = {
+    METRICS_BROADCASTER: {
+      idFromName: () => 'global',
+      get: () => ({
+        fetch: async () => {
+          fetchCalls++;
+          return new Response();
+        }
+      })
+    }
+  };
+  await queue.enqueue(env, 'oversized-host', [{ ts: 1, blob: 'x'.repeat(250) }]);
+  assert.equal(intentCalls, 0);
+  assert.equal(fetchCalls, 0);
+});

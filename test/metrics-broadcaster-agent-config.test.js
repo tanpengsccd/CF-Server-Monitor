@@ -1609,3 +1609,101 @@ test('disconnect after D1 commit does not requeue an already persisted aggregate
   assert.ok(state.lastD1WriteTs);
   assert.equal(state.pendingHistoryAggregate, undefined);
 });
+
+test('forced snapshot save recovers cleanly when an in-flight storage.put rejects', async () => {
+  const broadcaster = makeBroadcaster();
+  const storage = broadcaster.state.storage;
+  broadcaster.resourceAlertSnapshotLoaded = true;
+  const minute = Math.floor(Date.now() / 60000) * 60000;
+  broadcaster.resourceAlertWindows.set('host', {
+    samples: [{ ts: minute, minuteTs: minute, cpu: 88 }]
+  });
+  broadcaster._markResourceAlertDirty();
+
+  let rejectFirst;
+  let attempts = 0;
+  storage.put = () => {
+    attempts++;
+    if (attempts === 1) {
+      return new Promise((_, reject) => { rejectFirst = reject; });
+    }
+    return Promise.resolve();
+  };
+
+  const first = broadcaster._persistResourceAlertSnapshotIfNeeded(minute + 1000, true);
+  const forced = broadcaster._persistResourceAlertSnapshotIfNeeded(minute + 2000, true);
+  rejectFirst(new Error('transient storage failure'));
+  await Promise.all([first, forced]);
+
+  assert.equal(attempts, 2);
+  assert.equal(broadcaster.resourceAlertSnapshotDirty, false);
+});
+
+test('WSS traffic alert write patches shared serverDetailCache alongside DO cache', async () => {
+  const { getServerDetail, clearAllCaches } = await import('../src/utils/cache.js');
+  clearAllCaches();
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response('{"ok":true}', { status: 200 });
+  const serverRow = {
+    id: 'wss-traffic-cache-host',
+    name: 'WSS Traffic Node',
+    history_partition_id: 7,
+    traffic_limit: '100',
+    traffic_calc_type: 'total',
+    traffic_alert_percent: 80,
+    traffic_alert_state: null
+  };
+  const db = {
+    prepare(sql) {
+      return {
+        args: [],
+        bind(...args) { this.args = args; return this; },
+        async first() {
+          if (sql.includes("key = 'site_options'")) {
+            return { value: JSON.stringify({ tg_bot_token: 'tok', tg_chat_id: 'chat', traffic_alert_threshold: '80' }) };
+          }
+          if (sql.includes('FROM servers')) return { ...serverRow };
+          return null;
+        },
+        async all() { return { results: [] }; },
+        async run() {
+          if (sql.includes('SET traffic_alert_state = ?')) {
+            serverRow.traffic_alert_state = this.args[0];
+          }
+          return { success: true, meta: { changes: 1 } };
+        }
+      };
+    }
+  };
+  const tasks = [];
+  const broadcaster = new MetricsBroadcaster({
+    setWebSocketAutoResponse() {},
+    getWebSockets() { return []; },
+    waitUntil(p) { tasks.push(p); },
+    storage: { async get() { return null; }, async put() {} }
+  }, { DB: db });
+
+  try {
+    let attachment = {};
+    const ws = { deserializeAttachment: () => attachment, serializeAttachment: next => { attachment = next; } };
+    const persisted = await broadcaster._persistAgentHistoryIfDue(ws, attachment, {
+      serverId: serverRow.id,
+      historyPartitionId: 7,
+      timestamp: Date.now(),
+      metrics: { cpu: 10, net_rx_monthly: 90 * 1024 ** 3, net_tx_monthly: 0 },
+      reportIntervalMs: 60_000
+    });
+    assert.equal(persisted.persisted, true);
+    await Promise.all(tasks);
+    assert.ok(serverRow.traffic_alert_state);
+    assert.equal(
+      broadcaster.agentServerDetails.get(serverRow.id)?.data?.traffic_alert_state,
+      serverRow.traffic_alert_state
+    );
+    const cachedDetail = await getServerDetail(db, serverRow.id, true);
+    assert.equal(cachedDetail.traffic_alert_state, serverRow.traffic_alert_state);
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearAllCaches();
+  }
+});
