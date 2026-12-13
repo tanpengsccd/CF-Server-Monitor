@@ -107,3 +107,31 @@ test('useAdminEditDeepLink 在登录后加载完成服务器列表时自动打�
     scope.stop()
   }
 })
+
+import { moveRow, submitBatch } from '../src/frontend/utils/batch.js'
+
+test('batch edits only selected fields and retries failed IDs without replaying successful writes', async () => {
+  const items = ['a', 'b'].map(id => ({ id, state: 'pending' }))
+  const patch = { tags: '' }
+  const calls = []
+  const send = async request => {
+    calls.push(request)
+    return { data: { results: request.ids.map(id => ({ id, ok: calls.length > 1 || id === 'a' })) } }
+  }
+  await submitBatch(items, patch, false, () => true, send)
+  assert.deepEqual(items.map(row => row.state), ['done', 'failed'])
+  await submitBatch(items, patch, true, () => true, send)
+  assert.deepEqual(calls[0].fields, ['tags'])
+  assert.deepEqual(calls[1].ids, ['b'])
+  assert.ok(items.every(item => item.state === 'done'))
+})
+
+test('legacy fallback stops at authorization failure and leaves original ordering intact', async () => {
+  const items = ['a','b','c'].map(id => ({ id, state: 'pending' }))
+  const moved = moveRow(items, 0, 2)
+  assert.equal(items[0].id, 'a')
+  assert.equal(moved[2].id, 'a')
+  await submitBatch(items, {}, false, () => true, async () => ({ error: 'unknownAction' }),
+    async id => id === 'a' ? {} : { error: 'denied', status: 403 })
+  assert.deepEqual(items.map(row => row.state), ['done', 'failed', 'pending'])
+})

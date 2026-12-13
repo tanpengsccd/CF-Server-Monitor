@@ -108,6 +108,7 @@
         </div>
       </div>
 
+      <ReportPlan discovery :settings="settings" :version="version" />
       <div class="form-group">
         <div class="cmd-output-wrapper" :class="{ copied }">
           <span class="cmd-prompt">{{ targetOs === 'windows' ? 'PS' : '$' }}</span>
@@ -116,6 +117,7 @@
       </div>
 
       <div class="modal-footer flex-justify-between">
+        <strong v-if="reportStatus" role="status" style="flex-basis:100%">{{ reportStatus }}</strong>
         <button @click="$emit('copy-cmd')" class="btn btn-primary">{{ copied ? '✅ ' + trans.copied : '📋 ' + trans.copy }}</button>
         <button @click="$emit('close')" class="btn">{{ trans.cancel }}</button>
       </div>
@@ -125,10 +127,13 @@
 
 <script setup>
 import { computed, ref, watch } from 'vue'
+import ReportPlan from './ReportPlan.vue'
 import HelpTooltip from '../../../components/HelpTooltip.vue'
 import { hasInvalidInstanceChars } from '../../../utils/instance-command.js'
 
 const props = defineProps({
+  reportStatus: String,
+  settings: Object,
   trans: { type: Object, required: true },
   show: { type: Boolean, default: false },
   targetOs: { type: String, default: 'linux' },

@@ -5654,3 +5654,13 @@ html:has(.modal-overlay.active, .theme-config-overlay), body:has(.modal-overlay.
     .admin-container .form-row, .modal-dialog .form-row { grid-template-columns: minmax(0, 1fr); }
     .login-overlay { overflow-y: auto; }
 }
+.wss-hour-grid .wss-hour-option span { flex-direction: column; height: 46px; line-height: 1.4; }
+.wss-hour-option span br { display: none; }
+.wss-hour-option small { opacity: .85; font-size: 10px; }
+.drag-handle[aria-disabled="true"] { opacity: .65; cursor: not-allowed; touch-action: auto; }
+.settings-section > summary { cursor: pointer; font-weight: bold; padding: 8px 0; }
+@media (max-width: 520px) {
+    .settings-section .wss-hour-grid { grid-template-columns: repeat(4, minmax(0,1fr)); }
+    .modal-dialog .batch-edit-grid { grid-template-columns: minmax(0, 1fr); }
+    .modal-dialog .config-row { flex-wrap: wrap; }
+}

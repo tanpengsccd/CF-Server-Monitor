@@ -187,7 +187,7 @@
           <div class="form-group flex-1 checkbox-item">
             <input type="checkbox" id="cfg_wss_report_enabled" v-model="settings.wss_report_enabled">
             <label><b>{{ trans.wssReportEnabled }}</b></label>
-            <HelpTooltip :text="trans.wssReportTip" />
+            <HelpTooltip text="WSS 可减少 HTTP 请求。实际时长与活跃订阅、探针版本及休眠能力有关。" />
           </div>
           <div class="form-group flex-1 checkbox-item">
             <input type="checkbox" id="cfg_show_tf" v-model="settings.show_tf">
@@ -207,6 +207,7 @@
           </div>
         </div>
 
+        <div class="fleet-tools">WSS · {{ effectiveMode }} · 单机“仅 HTTP”优先，关闭总开关保留主机偏好。</div>
         <div v-if="settings.wss_report_enabled" class="wss-schedule">
           <div class="wss-schedule-header">
             <div>
@@ -215,7 +216,7 @@
                 <HelpTooltip :text="trans.wssReportHoursTip" />
               </div>
               <div class="wss-schedule-meta">
-                {{ localTimezoneLabel }} · {{ wssReportHours.length }}/24 {{ trans.hoursSelected }} · {{ trans.agentWssMinVersion }}
+                {{ localTimezoneLabel }} · {{ wssReportHours.length }}/24 {{ trans.hoursSelected }} · {{ trans.agentWssMinVersion }} · {{ switchText }}
               </div>
             </div>
             <div class="wss-schedule-actions">
@@ -224,13 +225,13 @@
             </div>
           </div>
           <div class="wss-hour-grid" role="group" :aria-label="trans.wssReportHours">
-            <label v-for="hour in 24" :key="hour - 1" class="wss-hour-option" :title="formatWssHourRange(hour - 1)">
+            <label v-for="slot in slots" :key="slot.utc" class="wss-hour-option" :title="slot.label">
               <input
                 type="checkbox"
-                :checked="isLocalWssReportHourSelected(hour - 1)"
-                @change="toggleLocalWssReportHour(hour - 1, $event.target.checked)"
+                :checked="wssReportHours.includes(slot.utc)"
+                @change="toggleWssReportHour(slot.utc, $event.target.checked)"
               >
-              <span>{{ String(hour - 1).padStart(2, '0') }}</span>
+              <span>{{ slot.local }}<br><small>UTC {{ slot.utc }}</small></span>
             </label>
           </div>
         </div>
@@ -249,6 +250,7 @@
               step="1"
               class="form-input"
             >
+            <small>0 表示不按时长断开。隐藏页面自动暂停，返回时恢复连接。</small>
           </div>
 
           <div class="form-group flex-1">
@@ -282,7 +284,7 @@
       </div>
 
       <div class="settings-section">
-        <div class="section-title"><span>▸</span> {{ trans.notifications }}</div>
+        <div id="notification-settings" tabindex="-1" class="section-title"><span>▸</span> {{ trans.notifications }}</div>
         <div class="form-row">
           <div class="form-group flex-1">
             <label class="form-label">{{ trans.offlineAlert }}</label>
@@ -830,7 +832,10 @@
 
       </div>
 
-      <CloudflareDdnsSection
+      <details class="settings-section" ref="dns" @toggle="dnsOpen = $event.target.open">
+        <summary>DNS · 动态域名与双栈同步</summary>
+        <p>设置区域与授权后启用对应主机。纯 WSS 自动同步取决于服务端版本，请核对最近同步时间。</p>
+      <CloudflareDdnsSection v-if="dnsOpen"
         :trans="trans"
         :settings="settings"
         :password-visible="passwordVisible"
@@ -838,6 +843,7 @@
         :active="activeTab === 'settings'"
         @toggle-password="$emit('toggle-password', $event)"
       />
+      </details>
 
       <div class="settings-section">
         <div class="section-title"><span>▸</span> {{ trans.adminLoginSettings }}</div>
@@ -975,6 +981,7 @@
 </template>
 
 <script setup>
+import { nextSwitch } from '../../../utils/onboarding.js'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import HelpTooltip from '../../../components/HelpTooltip.vue'
 import PasskeyManager from './PasskeyManager.vue'
@@ -1267,7 +1274,30 @@ const wssReportHours = computed(() => {
     .sort((a, b) => a - b)
 })
 
-const localHourToUtcHour = hour => new Date(2000, 0, 1, hour, 0, 0, 0).getUTCHours()
+const dns = ref(null)
+const dnsOpen = ref(false)
+const scheduleTime = ref(new Date())
+let scheduleClock
+watch(() => props.activeTab, tab => {
+  clearInterval(scheduleClock)
+  if (tab === 'settings') {
+    scheduleTime.value = new Date()
+    scheduleClock = setInterval(() => { scheduleTime.value = new Date() }, 60000)
+  }
+}, { immediate: true })
+onBeforeUnmount(() => clearInterval(scheduleClock))
+const slots = computed(() => Array.from({ length: 24 }, (_, utc) => {
+  const date = new Date(scheduleTime.value)
+  date.setUTCHours(utc, 0, 0, 0)
+  const local = date.toTimeString().slice(0, 5)
+  return { utc, local, label: local + ' · UTC ' + utc + ':00' }
+}).sort((a, b) => a.local.localeCompare(b.local)))
+const effectiveMode = computed(() => props.settings.wss_report_enabled &&
+  wssReportHours.value.includes(scheduleTime.value.getUTCHours()) ? '当前允许自动协商' : '当前仅 HTTP')
+const switchText = computed(() => {
+  const date = nextSwitch(wssReportHours.value, scheduleTime.value)
+  return date ? '下次切换 ' + date.toLocaleString() + ' / UTC ' + date.getUTCHours() + ':00' : '全天不切换'
+})
 
 const localTimezoneLabel = computed(() => {
   const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone
@@ -1275,10 +1305,7 @@ const localTimezoneLabel = computed(() => {
   return timezone ? `${localTime} · ${timezone}` : localTime
 })
 
-const isLocalWssReportHourSelected = hour => wssReportHours.value.includes(localHourToUtcHour(hour))
-
-const toggleLocalWssReportHour = (hour, checked) => {
-  const utcHour = localHourToUtcHour(hour)
+const toggleWssReportHour = (utcHour, checked) => {
   const selected = new Set(wssReportHours.value)
   if (checked) selected.add(utcHour)
   else selected.delete(utcHour)
@@ -1291,13 +1318,6 @@ const selectAllWssReportHours = () => {
 
 const clearWssReportHours = () => {
   props.settings.wss_report_hours = []
-}
-
-const formatWssHourRange = hour => {
-  const utcHour = localHourToUtcHour(hour)
-  const localHourText = String(hour).padStart(2, '0')
-  const utcHourText = String(utcHour).padStart(2, '0')
-  return `${localHourText}:00-${localHourText}:59 ${props.trans.localTime} (${utcHourText}:00-${utcHourText}:59 UTC)`
 }
 
 // SMTP 通知复用后端 tg_bot_token 字段，采用前缀协议存储（方案 A）：

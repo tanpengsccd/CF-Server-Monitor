@@ -95,23 +95,9 @@
         </div>
       </div>
 
+      <ReportPlan :settings="settings" :version="installVersion" :collect="collectInterval"
+        :interval="reportInterval" :wss="wssReportInterval" :preference="connectionMode" />
       <div class="config-list">
-        <div class="config-row">
-          <span class="config-label">{{ trans.collectInterval }}</span>
-          <span class="config-value">{{ formatWithUnit(collectInterval, 's') }}</span>
-        </div>
-        <div class="config-row">
-          <span class="config-label">{{ trans.reportInterval }}</span>
-          <span class="config-value">{{ formatWithUnit(reportInterval, 's') }}</span>
-        </div>
-        <div v-if="connectionMode === 'auto'" class="config-row">
-          <span class="config-label">{{ trans.wssReportInterval }}</span>
-          <span class="config-value">{{ formatWithUnit(wssReportInterval, 's') }}</span>
-        </div>
-        <div class="config-row">
-          <span class="config-label">{{ trans.connectionMode }}</span>
-          <span class="config-value">{{ connectionMode === 'http' ? trans.connectionModeHttp : trans.connectionModeAuto }}</span>
-        </div>
         <div class="config-row">
           <span class="config-label">{{ trans.pingMode }}</span>
           <span class="config-value">{{ effectivePingMode === 'icmp' ? 'ICMP (root)' : 'TCP' }}</span>
@@ -169,6 +155,7 @@
       </div>
 
       <div class="modal-footer flex-justify-between">
+        <strong v-if="reportStatus" role="status" style="flex-basis:100%">{{ reportStatus }}</strong>
         <div class="flex items-center gap-2">
           <button @click="$emit('copy-cmd')" class="btn btn-primary">{{ copiedCmd ? '✅ ' + trans.copied : '📋 ' + trans.copy }}</button> &nbsp; <button @click="$emit('open-edit-from-copy')" class="btn btn-blue">✏️ {{ trans.edit }}</button>
         </div>
@@ -180,10 +167,12 @@
 
 <script setup>
 import { computed, ref, watch } from 'vue'
+import ReportPlan from './ReportPlan.vue'
 import HelpTooltip from '../../../components/HelpTooltip.vue'
 import { hasInvalidInstanceChars } from '../../../utils/instance-command.js'
 
 const props = defineProps({
+  reportStatus: String,
   trans: { type: Object, required: true },
   settings: { type: Object, default: () => ({}) },
   show: { type: Boolean, default: false },
