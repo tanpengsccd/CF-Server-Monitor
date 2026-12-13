@@ -1,14 +1,17 @@
 export async function notifyAgentConfigChanged(env, serverId) {
-  const normalizedServerId = String(serverId || '').trim();
-  if (!normalizedServerId || !env?.METRICS_BROADCASTER) return null;
+  const ids = Array.isArray(serverId) ? serverId : [serverId];
+  const serverIds = [...new Set(ids.map(value => String(value || '').trim()).filter(Boolean))];
+  if (!serverIds.length || !env?.METRICS_BROADCASTER) return null;
 
   const id = env.METRICS_BROADCASTER.idFromName('global');
   const stub = env.METRICS_BROADCASTER.get(id);
-  return stub.fetch('http://internal/agent-config-changed', {
+  const response = await stub.fetch('http://internal/agent-config-changed', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ serverId: normalizedServerId })
+    body: JSON.stringify(serverIds.length === 1 ? { serverId: serverIds[0] } : { serverIds })
   });
+  if (!response.ok) throw new Error('DO status ' + response.status);
+  return response;
 }
 
 export async function notifyAgentReportModeChanged(env) {

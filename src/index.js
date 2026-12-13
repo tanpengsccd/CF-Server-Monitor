@@ -1,3 +1,4 @@
+import { recordRouteSample } from './utils/routeSamples.js';
 import { initDatabase, weeklyCleanup, getMetricsHistory, clearHistory } from './database/schema.js';
 import { checkOfflineNodes, checkExpiringServers, checkResourceAlerts } from './services/notification.js';
 import { updateDatabase } from './database/updateDatabase.js';
@@ -192,11 +193,14 @@ async function fetchHistoryData(env, request, id, hours, columns, sys = null) {
   return createSuccessResponse(sanitizedData, { 'X-Cache': 'MISS' });
 }
 
-export default {
-  async fetch(request, env, ctx) {
-    setDebug(env.DEBUG);
+async function runHistoryRotation(db, now) {
+  const result = await weeklyCleanup(db, now);
+  if (result.success) debug('[Cron] history rotation', result);
+  else console.error('[Cron] history rotation failed', result);
+}
 
-    const url = new URL(request.url);
+async function dispatch(request, env, ctx, url) {
+    setDebug(env.DEBUG);
     const method = request.method;
     const path = url.pathname;
 
@@ -505,6 +509,18 @@ export default {
     const fullSettings = await loadSettings(env.DB);
     const frontendResponse = await serveFrontend(request, env, fullSettings);
     return applyCors(frontendResponse, request, corsAllowedOrigins);
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    let response;
+    try {
+      response = await dispatch(request, env, ctx, url);
+      return response;
+    } finally {
+      recordRouteSample(url.pathname, request.method, request.headers.get('Upgrade'), response?.status ?? 500);
+    }
   },
 
   async scheduled(event, env, ctx) {
@@ -534,16 +550,14 @@ export default {
     } else if (cron === '0 * * * *') {
       if (day === 0 && hour === 0) {
         debug('[Cron] 开始执行每周数据清理任务（表轮换）');
-        await weeklyCleanup(env.DB);
-        debug('[Cron] 每周数据清理任务完成');
+        await runHistoryRotation(env.DB, now);
       }
       debug('[Cron] 检查是否到达服务器到期检测时间');
       await checkExpiringServers(env.DB, { scheduled: true, now: now.getTime() });
     }else if(env.DEBUG == 1){
       if (cron === '0 0 * * 0') {
         debug('[Cron DEBUG] 开始执行每周数据清理任务（表轮换）');
-        await weeklyCleanup(env.DB);
-        debug('[Cron DEBUG] 每周数据清理任务完成');
+        await runHistoryRotation(env.DB, now);
       } else if (cron === '0 12 * * *') {
         debug('[Cron DEBUG] 开始执行服务器到期检测');
         await checkExpiringServers(env.DB);

@@ -1,3 +1,7 @@
+import { applyServerPatches, deleteServers, saveChangedOrder, ServiceError } from '../services/serverMutations.js';
+import { summarizeDurableObjectsUsage, DURABLE_OBJECTS_WEBSOCKET_MESSAGE_BILLING_RATIO } from '../utils/cfUsageClassifier.js';
+export { estimateDurableObjectsBillableRequests, summarizeDurableObjectsUsage } from '../utils/cfUsageClassifier.js';
+import { routeSampleSnapshot } from '../utils/routeSamples.js';
 import { buildAuthCookie, buildClearAuthCookie, buildUaCookie, buildClearUaCookie, checkAuth, simpleAuthResponse, validateCredentials, generateToken, hasAppPasswordAccess } from '../middleware/auth.js';
 import { getLatestMetricsForAllServers } from '../database/schema.js';
 import { getAllServers, getServerDetail, clearServersListCache } from '../utils/cache.js';
@@ -10,8 +14,8 @@ import { addServerColumns } from '../database/updateDatabase.js';
 import { clearResourceAlertState, isSmtpNotificationTarget, sendNotification } from '../services/notification.js';
 import { getNotificationMessages } from '../services/notificationMessages.js';
 import { HISTORY_PARTITION_PICK_SQL, insertServerWithPartition } from '../database/indexOptimization.js';
-import { isValidTrafficCorrection, normalizeConnectionMode, normalizePingMode, normalizeWssReportInterval, validateAgentConfigInput, validatePingNode, validateNetworkInterfaces } from '../utils/agentConfig.js';
-import { scheduleAgentConfigChanged, scheduleAgentReportModeChanged } from '../utils/agentConfigNotify.js';
+import { normalizeConnectionMode, normalizePingMode, normalizeWssReportInterval, validatePingNode, validateNetworkInterfaces } from '../utils/agentConfig.js';
+import { scheduleAgentReportModeChanged } from '../utils/agentConfigNotify.js';
 import { detectBillingCycle, detectCurrencySymbol, normalizeBillingCycle, normalizeCurrency, normalizePrice, renewExpireDateIfNeeded } from '../utils/serverBilling.js';
 import { THEME_PREVIEW_AUTH_TTL_SECONDS } from '../utils/config.js';
 import { parseFrameAncestorOrigins } from '../utils/csp.js';
@@ -28,8 +32,6 @@ import { autoSetupCloudflareTurnstile } from '../services/turnstileService.js';
 import {
   createEmptyAssetMeta,
   createEmptyDdnsConfig,
-  deleteAssetMeta,
-  deleteServerDdnsConfig,
   getAssetMetaMap,
   invalidateAssetMetaCache,
   invalidateDdnsCache,
@@ -41,7 +43,6 @@ import {
 
 const PING_NODE_FIELDS = ['custom_ct', 'custom_cu', 'custom_cm', 'custom_bd', 'node_1', 'node_2', 'node_3', 'node_4'];
 const THEME_PREVIEW_AUTH_COOKIE = 'cfsm_theme_preview_auth';
-const DURABLE_OBJECTS_WEBSOCKET_MESSAGE_BILLING_RATIO = 20;
 
 // 导入服务器：分区号在同一条 INSERT 内分配，优先沿用文件里的 history_partition_id（若空闲），
 // 否则取最小空闲值。与新增共用同一套表达式，避免与并发新增撞号。
@@ -61,17 +62,6 @@ const IMPORT_SERVER_SQL = `
   FROM next
   WHERE pid IS NOT NULL
 `;
-
-function toUsageNumber(value) {
-  const number = Number(value);
-  return Number.isFinite(number) && number > 0 ? number : 0;
-}
-
-function isDurableObjectsHibernationInvocationType(value) {
-  const type = String(value || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
-  if (!type) return false;
-  return type.includes('hibernation') || (type.includes('websocket') && type.includes('message'));
-}
 
 function normalizeBooleanFlag(value) {
   return value === true || value === 1 || value === '1' || value === 'true' ? '1' : '0';
@@ -282,28 +272,6 @@ export async function validateThemeUrlAvailable(themeUrl) {
   }
 }
 
-async function deleteServer(db, id) {
-  try {
-    const stmt1 = db.prepare(`PRAGMA foreign_key_list(metrics_history)`);
-    const result1 = await stmt1.all();
-    if (result1.results.length > 0) {
-      await db.prepare('DELETE FROM metrics_history WHERE server_id = ?').bind(id).run();
-    }
-
-    const stmt2 = db.prepare(`PRAGMA foreign_key_list(metrics_history_old)`);
-    const result2 = await stmt2.all();
-    if (result2.results.length > 0) {
-      await db.prepare('DELETE FROM metrics_history_old WHERE server_id = ?').bind(id).run();
-    }
-
-    await db.prepare('DELETE FROM servers WHERE id = ?').bind(id).run();
-    await deleteAssetMeta(db, id);
-    await deleteServerDdnsConfig(db, id);
-  } catch (err) {
-    throw err;
-  }
-}
-
 function getUtcTodayRange() {
   const now = new Date();
   const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
@@ -346,55 +314,6 @@ async function cloudflareGraphql(query, variables, token) {
     throw new Error(message);
   }
   return data.data;
-}
-
-function estimateDurableObjectsWebSocketBillableRequests(messages) {
-  const count = toUsageNumber(messages);
-  if (count <= 0) return 0;
-  return Math.ceil(count / DURABLE_OBJECTS_WEBSOCKET_MESSAGE_BILLING_RATIO);
-}
-
-export function estimateDurableObjectsBillableRequests(breakdown = {}) {
-  if (breakdown === null || typeof breakdown !== 'object') {
-    return estimateDurableObjectsWebSocketBillableRequests(breakdown);
-  }
-
-  const httpRequests = toUsageNumber(breakdown.httpRequests);
-  const hibernationWakeups = toUsageNumber(breakdown.hibernationWakeups);
-  const inboundWebSocketMessages = toUsageNumber(breakdown.inboundWebSocketMessages);
-
-  return Math.ceil(httpRequests) +
-    Math.ceil(hibernationWakeups) +
-    estimateDurableObjectsWebSocketBillableRequests(inboundWebSocketMessages);
-}
-
-export function summarizeDurableObjectsUsage(invocationGroups = [], periodicGroups = []) {
-  const summary = {
-    httpRequests: 0,
-    hibernationWakeups: 0,
-    inboundWebSocketMessages: 0,
-    outboundWebSocketMessages: 0,
-    rawRequests: 0,
-    billableRequests: 0
-  };
-
-  for (const group of invocationGroups || []) {
-    const requests = toUsageNumber(group?.sum?.requests);
-    summary.rawRequests += requests;
-    if (isDurableObjectsHibernationInvocationType(group?.dimensions?.type)) {
-      summary.hibernationWakeups += requests;
-    } else {
-      summary.httpRequests += requests;
-    }
-  }
-
-  for (const group of periodicGroups || []) {
-    summary.inboundWebSocketMessages += toUsageNumber(group?.sum?.inboundWebsocketMsgCount);
-    summary.outboundWebSocketMessages += toUsageNumber(group?.sum?.outboundWebsocketMsgCount);
-  }
-
-  summary.billableRequests = estimateDurableObjectsBillableRequests(summary);
-  return summary;
 }
 
 async function fetchCloudflareUsage(token, accountId, range) {
@@ -467,6 +386,12 @@ async function fetchCloudflareUsage(token, accountId, range) {
     durableObjectsRequestsEstimated: true,
     durableObjectsRequestBillingRatio: DURABLE_OBJECTS_WEBSOCKET_MESSAGE_BILLING_RATIO,
     durableObjectsDuration,
+    scope: {
+      account: { workersScriptFiltered: false, durableObjectsNamespaceFiltered: false, d1DatabaseFiltered: false },
+      project: { workersRequests: null, durableObjectsRequests: null, durableObjectsDuration: null, rowsRead: null, rowsWritten: null }
+    },
+    raw: { ...usage, workersRequests, durableObjectsDuration, durableObjects: durableObjectsUsage.raw },
+    estimated: { durableObjectsRequests: durableObjectsUsage.estimated },
     databaseCount: groups.length
   };
 }
@@ -483,38 +408,7 @@ export async function getD1DailyUsage(token, accountId) {
     fetchCloudflareUsage(token, accountId, yesterdayRange)
   ]);
 
-  const yesterday = {
-    rowsRead: yesterdayUsage.rowsRead,
-    rowsWritten: yesterdayUsage.rowsWritten,
-    workersRequests: yesterdayUsage.workersRequests,
-    durableObjectsRequests: yesterdayUsage.durableObjectsRequests,
-    durableObjectsHttpRequests: yesterdayUsage.durableObjectsHttpRequests,
-    durableObjectsHibernationWakeups: yesterdayUsage.durableObjectsHibernationWakeups,
-    durableObjectsInboundWebSocketMessages: yesterdayUsage.durableObjectsInboundWebSocketMessages,
-    durableObjectsOutboundWebSocketMessages: yesterdayUsage.durableObjectsOutboundWebSocketMessages,
-    durableObjectsRawRequests: yesterdayUsage.durableObjectsRawRequests,
-    durableObjectsRequestsEstimated: yesterdayUsage.durableObjectsRequestsEstimated,
-    durableObjectsRequestBillingRatio: yesterdayUsage.durableObjectsRequestBillingRatio,
-    durableObjectsDuration: yesterdayUsage.durableObjectsDuration
-  };
-
-  return {
-    today: {
-      rowsRead: todayUsage.rowsRead,
-      rowsWritten: todayUsage.rowsWritten,
-      workersRequests: todayUsage.workersRequests,
-      durableObjectsRequests: todayUsage.durableObjectsRequests,
-      durableObjectsHttpRequests: todayUsage.durableObjectsHttpRequests,
-      durableObjectsHibernationWakeups: todayUsage.durableObjectsHibernationWakeups,
-      durableObjectsInboundWebSocketMessages: todayUsage.durableObjectsInboundWebSocketMessages,
-      durableObjectsOutboundWebSocketMessages: todayUsage.durableObjectsOutboundWebSocketMessages,
-      durableObjectsRawRequests: todayUsage.durableObjectsRawRequests,
-      durableObjectsRequestsEstimated: todayUsage.durableObjectsRequestsEstimated,
-      durableObjectsRequestBillingRatio: todayUsage.durableObjectsRequestBillingRatio,
-      durableObjectsDuration: todayUsage.durableObjectsDuration
-    },
-    yesterday
-  };
+  return { today: todayUsage, yesterday: yesterdayUsage, routeSamples: routeSampleSnapshot() };
 }
 
 async function handleLoginAction({ request, env, sys, data }) {
@@ -1393,12 +1287,9 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
         return createBadRequestResponse('invalidServerId');
       }
       
-      await deleteServer(env.DB, id);
-      
-      clearServersListCache();
-      
-      return createSuccessResponse({ 
-        success: true, 
+      const affected = await deleteServers(env.DB, [id]);
+      return createSuccessResponse({
+        success: true, affected,
         message: 'serverDeleted'
       });
     } 
@@ -1414,152 +1305,49 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
         }
       }
 
-      await env.DB.batch(orders.map((id, i) =>
-        env.DB.prepare('UPDATE servers SET sort_order = ? WHERE id = ?').bind(i, id)
-      ));
-      
-      clearServersListCache();
-      
-      return createSuccessResponse({ 
-        success: true, 
+      const changed_count = await saveChangedOrder(env.DB, orders);
+      return createSuccessResponse({
+        success: true, changed_count,
         message: 'sortOrderSaved'
       });
     }
-    else if (data.action === 'edit') {
-      const { id, name, server_group, region, tags, note, price, billing_cycle, auto_renewal, currency, expire_date, traffic_limit, traffic_calc_type, traffic_alert_percent, traffic_overage_action, traffic_throttle_kbps, interface: networkInterfaceInput, reset_day, collect_interval, report_interval, wss_report_interval, connection_mode, ping_mode, auto_update, custom_ct, custom_cu, custom_cm, custom_bd, node_1, node_2, node_3, node_4, rx_correction, tx_correction, offline_notify_disabled, is_hidden } = data;
-      if (!id || !isValidUUID(id)) {
-        return createBadRequestResponse('invalidServerId');
+    else if (data.action === 'edit' || data.action === 'batch_edit') {
+      const batch = data.action === 'batch_edit';
+      const ids = batch ? (Array.isArray(data.ids) ? [...new Set(data.ids)] : []) : [data.id];
+      if (!ids.length || ids.some(id => typeof id !== 'string' || !isValidUUID(id))) {
+        return createBadRequestResponse(batch ? 'invalidServerIdInList' : 'invalidServerId');
       }
-      const effectiveConnectionMode = isWssReportConfigured(sys) ? connection_mode : 'http';
-      const agentConfigResult = validateAgentConfigInput({
-        collect_interval,
-        report_interval,
-        wss_report_interval,
-        reset_day,
-        connection_mode: effectiveConnectionMode,
-        ping_mode
-      });
-      if (!agentConfigResult.valid) {
-        return createBadRequestResponse(agentConfigResult.error);
-      }
-      const normalizedAgentConfig = agentConfigResult.config;
-
-      const pingNodes = normalizePingNodeFields({ custom_ct, custom_cu, custom_cm, custom_bd, node_1, node_2, node_3, node_4 });
-      if (!pingNodes.valid) {
-        return createBadRequestResponse('invalidPingNodeFormat');
-      }
-      const networkInterfaces = normalizeNetworkInterfaceField(networkInterfaceInput);
-      if (!networkInterfaces.valid) {
-        return createBadRequestResponse('invalidNetworkInterface');
-      }
-      const safeTags = String(tags || '')
-        .split(',')
-        .map(tag => tag.trim().replace(/[^\p{L}\p{N} ._\-]/gu, '').slice(0, 32))
-        .filter(Boolean)
-        .slice(0, 12)
-        .join(',');
-      const safeNote = String(note || '').trim().slice(0, 500);
-
-      const toNullCorrection = (v) => {
-        if (v === null || v === undefined || v === '') return null;
-        return isValidTrafficCorrection(v) ? Number(v) : undefined;
-      };
-      const safeRx = toNullCorrection(rx_correction);
-      const safeTx = toNullCorrection(tx_correction);
-      if (safeRx === undefined || safeTx === undefined) {
-        return createBadRequestResponse('invalidTrafficCorrection');
-      }
-
-      const billingData = normalizeServerBillingData({
-        price,
-        billing_cycle,
-        auto_renewal,
-        currency,
-        expire_date
-      });
-      
-      const hasOveragePolicyInput =
-        Object.prototype.hasOwnProperty.call(data, 'traffic_overage_action') ||
-        Object.prototype.hasOwnProperty.call(data, 'traffic_throttle_kbps');
-      const overagePolicy = hasOveragePolicyInput
-        ? normalizeTrafficOveragePolicy(traffic_overage_action, traffic_throttle_kbps)
-        : null;
-
-      const overageSetClause = hasOveragePolicyInput
-        ? ', traffic_overage_action = ?, traffic_throttle_kbps = ?'
-        : '';
-      const runEditUpdate = () => {
-        const bindParams = [
-          name || '',
-          server_group || 'Default',
-          normalizeServerRegion(region),
-          safeTags,
-          safeNote,
-          billingData.price,
-          billingData.billing_cycle,
-          billingData.auto_renewal,
-          billingData.currency,
-          billingData.expire_date,
-          traffic_limit || '',
-          traffic_calc_type || 'total',
-          networkInterfaces.value,
-          normalizedAgentConfig.reset_day,
-          normalizedAgentConfig.collect_interval,
-          normalizedAgentConfig.report_interval,
-          normalizedAgentConfig.wss_report_interval,
-          normalizedAgentConfig.connection_mode,
-          normalizedAgentConfig.ping_mode,
-          normalizeBooleanFlag(auto_update),
-          pingNodes.values.custom_ct ?? null,
-          pingNodes.values.custom_cu ?? null,
-          pingNodes.values.custom_cm ?? null,
-          pingNodes.values.custom_bd ?? null,
-          pingNodes.values.node_1 ?? null,
-          pingNodes.values.node_2 ?? null,
-          pingNodes.values.node_3 ?? null,
-          pingNodes.values.node_4 ?? null,
-          safeRx,
-          safeTx,
-          normalizeBooleanFlag(offline_notify_disabled),
-          normalizeBooleanFlag(is_hidden),
-          normalizePctOrNull(traffic_alert_percent)
-        ];
-        if (hasOveragePolicyInput) {
-          bindParams.push(overagePolicy.traffic_overage_action, overagePolicy.traffic_throttle_kbps);
+      const source = batch ? data.patch : data;
+      if (!source || typeof source !== 'object' || Array.isArray(source)) return createBadRequestResponse('invalidPatch');
+      const patch = { ...source };
+      delete patch.action;
+      delete patch.id;
+      if (batch) {
+        delete patch.name;
+        if (data.fields !== undefined) {
+          if (!Array.isArray(data.fields)) return createBadRequestResponse('invalidPatch');
+          const selected = new Set(data.fields);
+          for (const key of Object.keys(patch)) if (!selected.has(key)) delete patch[key];
         }
-        bindParams.push(id);
-        return env.DB.prepare(`
-          UPDATE servers
-          SET name = ?, server_group = ?, region = ?, tags = ?, note = ?, price = ?, billing_cycle = ?, auto_renewal = ?, currency = ?, expire_date = ?, traffic_limit = ?, traffic_calc_type = ?, "interface" = ?, reset_day = ?, collect_interval = ?, report_interval = ?, wss_report_interval = ?, connection_mode = ?, ping_mode = ?, auto_update = ?, custom_ct = ?, custom_cu = ?, custom_cm = ?, custom_bd = ?, node_1 = ?, node_2 = ?, node_3 = ?, node_4 = ?, rx_correction = ?, tx_correction = ?, offline_notify_disabled = ?, is_hidden = ?, traffic_alert_percent = ?${overageSetClause}
-          WHERE id = ?
-        `).bind(...bindParams).run();
-      };
-
+      }
+      if (!Object.keys(patch).length) return createBadRequestResponse('emptyPatch');
       try {
-        await runEditUpdate();
-      } catch (e) {
-        if (isMissingColumnError(e)) {
-          await addServerColumns(env.DB);
-          await runEditUpdate();
-        } else {
-          return handleServerMutationError(env.DB, e, 'serverUpdateFailed');
-        }
+        const result = await applyServerPatches(env, ctx, ids, patch, sys, { partial: batch });
+        if (!batch && !result.updated_count) return createNotFoundResponse('serverNotFound');
+        return createSuccessResponse({
+          success: result.failed_count === 0, message: 'serverUpdated', ...result
+        });
+      } catch (error) {
+        if (!(error instanceof ServiceError)) return handleServerMutationError(env.DB, error, 'serverUpdateFailed');
+        const messages = {
+          invalid_agent_config: error.message,
+          invalid_ping_node: 'invalidPingNodeFormat',
+          invalid_network_interface: 'invalidNetworkInterface',
+          invalid_traffic_correction: 'invalidTrafficCorrection',
+          invalid_server_name: 'invalidServerName'
+        };
+        return createBadRequestResponse(messages[error.code] || error.code);
       }
-
-      if (data.asset_meta !== undefined) {
-        const metaRes = await upsertAssetMeta(env.DB, id, data.asset_meta);
-        if (!metaRes.ok) {
-          return createBadRequestResponse(metaRes.error);
-        }
-      }
-      
-      clearServersListCache();
-      scheduleAgentConfigChanged(env, ctx, id);
-      
-      return createSuccessResponse({ 
-        success: true, 
-        message: 'serverUpdated'
-      });
     }
     else if (data.action === 'batch_delete') {
       const { ids } = data;
@@ -1573,14 +1361,9 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
         }
       }
       
-      for (const id of ids) {
-        await deleteServer(env.DB, id);
-      }
-      
-      clearServersListCache();
-      
-      return createSuccessResponse({ 
-        success: true, 
+      const affected = await deleteServers(env.DB, ids);
+      return createSuccessResponse({
+        success: true, affected,
         message: 'batchDeleted'
       });
     }

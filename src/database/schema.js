@@ -551,42 +551,46 @@ export async function getDashboardLatencyHistory(db, servers, options = {}) {
 }
 
 
-export async function weeklyCleanup(db) {
+export async function weeklyCleanup(db, now = new Date()) {
+  const week = new Date(now);
+  week.setUTCDate(week.getUTCDate() - week.getUTCDay());
+  const weekKey = 'history_rotation:' + week.toISOString().slice(0, 10);
+  let stage = 'inspect';
   try {
-    debug('[Cleanup] 开始执行表轮换操作...');
-    
-    // 1. 删除旧的 metrics_history_old 表（如果存在）
-    await db.prepare(`DROP TABLE IF EXISTS metrics_history_old`).run();
-    debug('[Cleanup] 已删除旧的 metrics_history_old 表');
-    
-    // 2. 将 metrics_history 重命名为 metrics_history_old
-    const currentTable = await db.prepare(
-      `SELECT name FROM sqlite_master WHERE type='table' AND name='metrics_history'`
-    ).first();
-    
-    if (currentTable) {
-      await db.prepare(`ALTER TABLE metrics_history RENAME TO metrics_history_old`).run();
-      debug('[Cleanup] 已将 metrics_history 重命名为 metrics_history_old');
-    }
-  
-    // 3. 重新初始化数据库以创建新的 metrics_history 表
-    dbInitialized = false;
-    await initDatabase(db);
+    const tables = await db.prepare(
+      "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('metrics_history','metrics_history_old')"
+    ).all();
+    const current = tables.results.some(row => row.name === 'metrics_history');
+    const done = await db.prepare('SELECT value FROM settings WHERE key = ?').bind(weekKey).first();
+    if (done && current) return { success: true, stage: 'already_rotated', weekKey };
 
-    debug('[Cleanup] 已创建新的 metrics_history 表');
-    
-    return {
-      success: true,
-      message: '表轮换成功'
-    };
+    // D1 batches roll back together. A unique week key also guards simultaneous cron deliveries.
+    const steps = [];
+    if (!done) {
+      steps.push(['mark', db.prepare("INSERT INTO settings (key, value) VALUES (?, '1')").bind(weekKey)]);
+      steps.push(['expire_marks', db.prepare("DELETE FROM settings WHERE key GLOB 'history_rotation:*' AND key < ?").bind(weekKey)]);
+    }
+    if (current) {
+      steps.push(['drop_old', db.prepare('DROP TABLE IF EXISTS metrics_history_old')]);
+      steps.push(['rename', db.prepare('ALTER TABLE metrics_history RENAME TO metrics_history_old')]);
+    }
+    steps.push(['create', db.prepare(createHistoryTableSql('metrics_history'))]);
+    stage = 'rotate';
+    const results = await db.batch(steps.map(([, statement]) => statement));
+    for (const [index, [name]] of steps.entries()) {
+      stage = name;
+      if (!results[index]?.success) throw new Error(results[index]?.error || 'D1 statement failed');
+    }
+    clearAllCaches();
+    return { success: true, stage: current ? 'rotated' : 'recovered', weekKey, message: '表轮换成功' };
   } catch (e) {
-    console.error('[Cleanup] 表轮换失败:', e);
-    return { success: false, error: e.message };
+    // D1 may reject a whole batch with its failing statement index.
+    const index = /statement (?:at index )?(\d+)/i.exec(e.message)?.[1];
+    return { success: false, stage, weekKey, error: e.message, ...(index ? { statement: Number(index) } : {}) };
   }
 }
 
 export async function saveMetricsHistory(db, serverId, historyPartitionId, metrics, regionCode = '', timestamp = null, agentVersion = '') {
-  const historyId = buildHistoryId(historyPartitionId, timestamp);
   const rawTimestamp = Number(timestamp);
   const now = Number.isFinite(rawTimestamp) && rawTimestamp > 0
     ? (rawTimestamp < 10000000000 ? rawTimestamp * 1000 : rawTimestamp)
@@ -610,7 +614,8 @@ export async function saveMetricsHistory(db, serverId, historyPartitionId, metri
   const insertHistoryRow = async () => {
     const diskMetrics = flattenDiskMetrics(metrics);
 
-    await db.prepare(`
+    const historyId = buildHistoryId(historyPartitionId, now);
+    const result = await db.prepare(`
     INSERT INTO metrics_history (
       ${HISTORY_INSERT_COLUMNS.join(', ')}
     ) VALUES (
@@ -671,22 +676,57 @@ export async function saveMetricsHistory(db, serverId, historyPartitionId, metri
     parseFloat(metrics.net_rx_monthly) || 0,
     parseFloat(metrics.net_tx_monthly) || 0
     ).run();
+    if (!result || result.success === false || result.error || result.meta?.changes === 0) {
+      throw new Error(result?.error || 'History insert failed');
+    }
   };
 
   try {
-    await insertHistoryRow();
-  } catch (e) {
-    if (e?.message && /has no column/i.test(e.message)) {
-      console.warn('检测到数据库字段缺失，尝试添加缺失字段...');
+    try {
+      await insertHistoryRow();
+    } catch (error) {
+      if (!/has no column/i.test(error.message)) throw error;
       await addHistoryColumns(db);
-      try {
-        await insertHistoryRow();
-      } catch (retryError) {
-        console.error('保存历史数据失败:', retryError);
-      }
-      return;
+      await insertHistoryRow();
     }
-    console.error('保存历史数据失败:', e);
+    return { ok: true, status: 'inserted' };
+  } catch (error) {
+    const message = String(error?.message || '');
+    if (/UNIQUE constraint failed: metrics_history\.id\b/i.test(message)) {
+      // A partition can be reused. A key collision alone does not prove idempotency.
+      try {
+        const row = await db.prepare('SELECT server_id FROM metrics_history WHERE id = ?')
+          .bind(buildHistoryId(historyPartitionId, now)).first();
+        if (row?.server_id === serverId) return { ok: true, status: 'duplicate' };
+      } catch {
+        return { ok: false, status: 'retryable_error' };
+      }
+    }
+    const permanent = /constraint|has no column|no such column|syntax error|invalid (year|history partition)|datatype mismatch|D1_TYPE_ERROR/i.test(message);
+    return { ok: false, status: permanent ? 'permanent_error' : 'retryable_error' };
+  }
+}
+
+async function hasOldHistory(db) {
+  return Boolean(await db.prepare(
+    "SELECT name FROM sqlite_master WHERE type='table' AND name='metrics_history_old'"
+  ).first());
+}
+
+// Only query missing partitions. Verify ownership in case a deleted partition was reused.
+async function fillFromOldHistory(db, items, result, timestampsOnly = false) {
+  const missing = items.filter(item => !result.has(item.serverId));
+  if (!missing.length || !await hasOldHistory(db)) return;
+  const projection = timestampsOnly ? 'timestamp' : '*';
+  for (let i = 0; i < missing.length; i += LATEST_QUERY_CHUNK_SIZE) {
+    const chunk = missing.slice(i, i + LATEST_QUERY_CHUNK_SIZE);
+    const rows = await db.batch(chunk.map(item => db.prepare(
+      `SELECT ${projection} FROM metrics_history_old WHERE id BETWEEN ? AND ? AND server_id = ? ORDER BY id DESC LIMIT 1`
+    ).bind(item.startId, item.endId, item.serverId)));
+    rows.forEach((response, index) => {
+      const row = response.results?.[0];
+      if (row) result.set(chunk[index].serverId, timestampsOnly ? row.timestamp : normalizeProbeMetricRow(row));
+    });
   }
 }
 
@@ -701,13 +741,18 @@ export async function getLatestMetrics(db, serverId, server = null) {
     const { startId, endId } = getHistoryIdRange(historyInfo.partitionId, rangeStart);
     debug(`Server ${serverId} history_id_range: ${startId} - ${endId}`);
   
-    const result = await db.prepare(`
+    let result = await db.prepare(`
       SELECT * FROM metrics_history
       WHERE id >= ?
         AND id <= ?
       ORDER BY id DESC
       LIMIT 1
     `).bind(startId, endId).first();
+    if (!result && await hasOldHistory(db)) {
+      result = await db.prepare(
+        'SELECT * FROM metrics_history_old WHERE id BETWEEN ? AND ? AND server_id = ? ORDER BY id DESC LIMIT 1'
+      ).bind(startId, endId, serverId).first();
+    }
     return result ? normalizeProbeMetricRow(result) : null;
   } catch (e) {
     console.error('获取最新指标数据失败:', e);
@@ -724,18 +769,18 @@ const LATEST_QUERY_CHUNK_SIZE = 30;
  * 每批最多 LATEST_QUERY_CHUNK_SIZE 台，通过 db.batch() 合并成一次 D1 往返，
  * 避免逐台 N 次查询与 N 次往返。单台 history 范围异常只跳过该台，与 getLatestMetrics 行为一致。
  */
-export async function getLatestMetricsForAllServers(db) {
+export async function getLatestMetricsForAllServers(db, { servers: selected = null } = {}) {
   const now = Date.now();
   const cacheInfo = getLatestMetricsCache();
-  if (cacheInfo.cache && now - cacheInfo.time < cacheInfo.ttl) {
+  if (!selected && cacheInfo.cache && now - cacheInfo.time < cacheInfo.ttl) {
     return cacheInfo.cache;
   }
 
   const result = new Map();
   try {
-    const servers = await getAllServers(db);
+    const servers = selected ?? await getAllServers(db);
     if (servers.length === 0) {
-      setLatestMetricsCache(result);
+      if (!selected) setLatestMetricsCache(result);
       return result;
     }
 
@@ -748,7 +793,7 @@ export async function getLatestMetricsForAllServers(db) {
         if (!historyInfo.partitionId) continue;
         const rangeStart = historyInfo.startTimestamp > 0 ? historyInfo.startTimestamp : null;
         const { startId, endId } = getHistoryIdRange(historyInfo.partitionId, rangeStart);
-        items.push({ server, startId, endId });
+        items.push({ serverId: server.id, server, startId, endId });
       } catch (err) {
         debug(`Server ${server.id} history 范围计算失败，跳过: ${err.message}`);
       }
@@ -764,6 +809,7 @@ export async function getLatestMetricsForAllServers(db) {
           ).bind(item.startId, item.endId)
         ));
       } catch (batchError) {
+        if (selected) continue; // Avoid N individual retries during DDNS bulk refresh.
         // 整批失败时回退逐台查询，保持"单台异常不影响其它台"的既有语义
         debug(`批量获取最新指标失败，回退逐台查询: ${batchError.message}`);
         for (const item of chunk) {
@@ -780,12 +826,13 @@ export async function getLatestMetricsForAllServers(db) {
       }
     }
 
-    setLatestMetricsCache(result);
+    await fillFromOldHistory(db, items, result);
+    if (!selected) setLatestMetricsCache(result);
     return result;
   } catch (e) {
     console.error('获取所有服务器最新指标数据失败:', e);
     const fallback = getLatestMetricsCache();
-    return fallback.cache || new Map();
+    return selected ? result : fallback.cache || result;
   }
 }
 
@@ -858,6 +905,7 @@ export async function getLatestTimestampsForAllServers(db, { servers = null } = 
         }
       }
     }
+    await fillFromOldHistory(db, items, collected, true);
     return collected;
   } catch (e) {
     console.error('获取所有服务器最新时间戳失败:', e);

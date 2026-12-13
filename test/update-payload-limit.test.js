@@ -88,3 +88,104 @@ test('normalizeMetricSamples keeps the newest samples for out-of-order batches',
   assert.equal(result[result.length - 1].ts, 1700000000000 + total - 1);
   assert.equal(result[0].ts, 1700000000000 + total - UPDATE_MAX_BATCH_SAMPLES);
 });
+
+test('stable ordering across mixed timestamp units before clipping an interior peak', () => {
+  const base = Date.UTC(2026, 0, 1);
+  const samples = Array.from({ length: 302 }, (_, i) => ({ ts: base + i, metrics: { cpu: i } }));
+  samples[1].ts = base / 1000 + 2;
+  samples[2].ts = base + 2000;
+  const result = normalizeMetricSamples({ samples });
+  assert.equal(result.length, 300);
+  assert.deepEqual(result.slice(-2).map(s => [s.ts, s.metrics.cpu]), [[base + 2000, 1], [base + 2000, 2]]);
+});
+
+test('history insert errors survive schema repair and HTTP never acknowledges failure', async () => {
+  const id = 'write-failure';
+  let attempts = 0;
+  const db = { prepare(sql) {
+    return {
+      bind() { return this; },
+      first: async () => sql.includes('FROM servers') ? { id, history_partition_id: 1 } : null,
+      all: async () => ({ results: [] }),
+      async run() {
+        if (!sql.includes('INSERT INTO metrics_history')) return { success: true };
+        attempts++;
+        if (attempts === 1) throw new Error('has no column named missing');
+        return { success: false, error: attempts === 2 ? 'database busy' : 'datatype mismatch' };
+      }
+    };
+  } };
+  for (const status of [503, 500]) {
+    const response = await handleUpdate(createRequest(JSON.stringify({ id, secret: 'fixture', metrics: { cpu: 10 } })),
+      { DB: db, API_SECRET: 'fixture' }, { waitUntil() { assert.fail('no post-commit actions'); } });
+    assert.equal(response.status, status);
+  }
+  assert.equal(attempts, 3);
+});
+
+test('batch queue drains a tail without another report and retries with sorted, capped samples', async () => {
+  const { createBroadcastQueue } = await import('../src/utils/broadcastQueue.js');
+  const sent = [];
+  let release;
+  let started;
+  const ready = new Promise(resolve => { started = resolve; });
+  const env = { METRICS_BROADCASTER: {
+    idFromName: () => 'global',
+    get: () => ({ fetch: async (_, { body }) => {
+      assert.ok(new TextEncoder().encode(body).length <= 512);
+      sent.push(JSON.parse(body).updates);
+      if (sent.length === 1) {
+        started();
+        await new Promise(resolve => { release = resolve; });
+        return new Response(null, { status: 503 });
+      }
+      return new Response();
+    } })
+  } };
+  const queue = createBroadcastQueue({ delay: async () => 0, realtime: () => false,
+    intent: async () => ({}), maxBytes: 512, maxHosts: 1 });
+  const first = queue.enqueue(env, 'a', [{ ts: 2 }]);
+  await ready;
+  const tail = queue.enqueue(env, 'a', [{ ts: 3 }, { ts: 1 }]);
+  const extra = queue.enqueue(env, 'b', Array.from({ length: 50 }, (_, ts) => ({ ts, text: '样本' })));
+  release();
+  await Promise.all([first, tail, extra]);
+  assert.equal(sent.length, 3);
+  assert.deepEqual(sent.slice(1).flat().find(item => item.serverId === 'a').samples.map(s => s.ts), [1, 2, 3]);
+  assert.equal(sent.slice(1).flat().find(item => item.serverId === 'b').samples.at(-1).ts, 49);
+});
+
+test('successful in-flight send also drains its tail and limits failed retries', async () => {
+  const { createBroadcastQueue } = await import('../src/utils/broadcastQueue.js');
+  const queue = createBroadcastQueue({ delay: async () => 0, realtime: () => false, intent: async () => ({}) });
+  const sent = [];
+  const env = { METRICS_BROADCASTER: {
+    idFromName: () => 'global',
+    get: () => ({ fetch: async (_, { body }) => {
+      sent.push(JSON.parse(body).updates[0].samples[0].ts);
+      if (sent.length === 1) {
+        queue.enqueue(env, 'a', [{ ts: 2 }]);
+        return new Response();
+      }
+      return new Response(null, { status: 500 });
+    } })
+  } };
+  await queue.enqueue(env, 'a', [{ ts: 1 }]);
+  assert.deepEqual(sent, [1, 2, 2]);
+});
+
+test('HTTP accepts a verified same-second replay without scheduling duplicate side effects', async () => {
+  const id = 'replay';
+  const db = { prepare(sql) {
+    return {
+      bind() { return this; },
+      first: async () => sql.includes('FROM servers') ? { id, history_partition_id: 1 } : { server_id: id },
+      run: async () => { throw new Error('UNIQUE constraint failed: metrics_history.id'); }
+    };
+  } };
+  let scheduled = 0;
+  const response = await handleUpdate(createRequest(JSON.stringify({ id, secret: 'fixture', metrics: { cpu: 1 } })),
+    { DB: db, API_SECRET: 'fixture' }, { waitUntil() { scheduled++; } });
+  assert.equal(response.status, 200);
+  assert.equal(scheduled, 0);
+});

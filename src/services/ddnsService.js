@@ -8,11 +8,11 @@
 //       Manual: #CFSM 手动修改,于[YYYY-MM-DD HH:mm:ss]
 //   - Auto-discovers Zone ID by domain suffix (cached per isolate) with optional explicit Zone ID override.
 //   - Creates missing DNS records automatically via POST, updates existing ones via PUT.
-//   - Cloudflare Free Plan safe: zero D1 reads on /update hot path (120s cache), 60s per-server cooldown.
+//   - Cloudflare Free Plan safe: zero D1 reads on /update hot path (120s cache), 60s per-address cooldown.
 
 import { loadSiteSettings, DEFAULT_NOTIFICATION_TIMEZONE } from '../utils/settings.js';
 import { sendNotification } from './notification.js';
-import { getLatestMetrics, getLatestMetricsForAllServers } from '../database/schema.js';
+import { getLatestMetricsForAllServers } from '../database/schema.js';
 import { getAllServers } from '../utils/cache.js';
 import {
   getServerDdnsConfig,
@@ -25,12 +25,13 @@ import {
 
 const CF_API_BASE = 'https://api.cloudflare.com/client/v4';
 const ZONE_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
-const AUTO_SYNC_COOLDOWN_MS = 60 * 1000;  // 60 seconds per server
+const AUTO_SYNC_COOLDOWN_MS = 60 * 1000;  // 60 seconds per address
 const MAX_ZONE_CACHE_ENTRIES = 256;
 const MAX_COOLDOWN_ENTRIES = 1024;
 
 const zoneIdCache = new Map();       // `${tokenScope}:${domainSuffix}` -> { zoneId, name, expiresAt }
-const autoSyncCooldowns = new Map(); // serverId -> lastAttemptMs
+const autoSyncCooldowns = new Map(); // [server, family, address] -> lastAttemptMs
+const autoSyncFlights = new Map();
 
 export function clearDdnsRuntimeCaches() {
   zoneIdCache.clear();
@@ -508,7 +509,21 @@ export async function syncServerDdns(env, server, ddnsConfig, {
   }
 }
 
-export async function maybeAutoSyncServerDdns(env, serverDetail, historyMetrics, {
+export async function maybeAutoSyncServerDdns(env, serverDetail, historyMetrics, options = {}) {
+  const id = serverDetail?.id;
+  if (!id || !env?.DB || !historyMetrics) return null;
+  // Serialize successive versions so an older response cannot win a race.
+  const previous = autoSyncFlights.get(id) || Promise.resolve();
+  const flight = previous.then(() => autoSync(env, serverDetail, historyMetrics, options));
+  autoSyncFlights.set(id, flight);
+  try {
+    return await flight;
+  } finally {
+    if (autoSyncFlights.get(id) === flight) autoSyncFlights.delete(id);
+  }
+}
+
+async function autoSync(env, serverDetail, historyMetrics, {
   siteSettings = null,
   fetchImpl = fetch,
   now = Date.now()
@@ -537,25 +552,29 @@ export async function maybeAutoSyncServerDdns(env, serverDetail, historyMetrics,
       return null;
     }
 
-    const lastAttempt = autoSyncCooldowns.get(serverDetail.id) || 0;
-    if ((now - lastAttempt) < AUTO_SYNC_COOLDOWN_MS) {
-      return null;
+    function claim(family, address) {
+      const key = JSON.stringify([serverDetail.id, family, address]);
+      const lastAttempt = autoSyncCooldowns.get(key);
+      if (lastAttempt !== undefined && now - lastAttempt < AUTO_SYNC_COOLDOWN_MS) return false;
+      pruneAutoSyncCooldowns(now);
+      autoSyncCooldowns.set(key, now);
+      return true;
     }
-    pruneAutoSyncCooldowns(now);
-    autoSyncCooldowns.delete(serverDetail.id);
-    autoSyncCooldowns.set(serverDetail.id, now);
+    const send4 = needsIpv4Sync && claim('A', reportedIpv4);
+    const send6 = needsIpv6Sync && claim('AAAA', reportedIpv6);
+    if (!send4 && !send6) return null;
 
     return await syncServerDdns(env, serverDetail, config, {
       trigger: 'auto',
       force: false,
       siteSettings: settings,
-      currentIpv4: reportedIpv4,
-      currentIpv6: reportedIpv6,
+      currentIpv4: send4 ? reportedIpv4 : '',
+      currentIpv6: send6 ? reportedIpv6 : '',
       fetchImpl,
       now
     });
   } catch (e) {
-    console.warn('[DDNS] Auto-sync error:', e?.message || e);
+    console.warn('[DDNS] Auto-sync failed');
     return null;
   }
 }
@@ -662,25 +681,35 @@ export async function syncDdnsTargets(env, {
     return { ok: false, error: 'serverNotFound', results: [] };
   }
 
-  const results = [];
-  for (const server of targetServers) {
-    const cfg = ddnsMap.get(String(server.id));
-    let latest = latestMap?.get?.(server.id) || null;
-    if (!latest || (!isValidIpv4(latest.ip_v4) && !isValidIpv6(latest.ip_v6))) {
-      latest = await getLatestMetrics(env.DB, server.id, server).catch(() => null) || latest || {};
+  const missing = targetServers.filter(server => {
+    const latest = latestMap.get(server.id);
+    const types = ddnsMap.get(String(server.id))?.record_types;
+    return (types !== 'AAAA' && !isValidIpv4(latest?.ip_v4)) ||
+      (types !== 'A' && !isValidIpv6(latest?.ip_v6));
+  });
+  const fresh = missing.length
+    ? await getLatestMetricsForAllServers(env.DB, { servers: missing })
+    : new Map();
+  const results = new Array(targetServers.length);
+  let cursor = 0;
+  async function syncNext() {
+    while (cursor < targetServers.length) {
+      const index = cursor++;
+      const server = targetServers[index];
+      const cfg = ddnsMap.get(String(server.id));
+      const latest = fresh.get(server.id) || latestMap.get(server.id) || {};
+      try {
+        results[index] = await syncServerDdns(env, server, cfg, {
+          trigger, force: effectiveForce, siteSettings: settings,
+          currentIpv4: latest.ip_v4 || '', currentIpv6: latest.ip_v6 || '',
+          actor, fetchImpl, now
+        });
+      } catch {
+        results[index] = { ok: false, server_id: server.id, status: 'error', error: 'DDNS sync failed' };
+      }
     }
-    const res = await syncServerDdns(env, server, cfg, {
-      trigger,
-      force: effectiveForce,
-      siteSettings: settings,
-      currentIpv4: latest.ip_v4 || '',
-      currentIpv6: latest.ip_v6 || '',
-      actor,
-      fetchImpl,
-      now
-    });
-    results.push(res);
   }
+  await Promise.all(Array.from({ length: Math.min(4, targetServers.length) }, syncNext));
 
   return {
     ok: results.every(r => r.ok),

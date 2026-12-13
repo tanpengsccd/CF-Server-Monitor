@@ -3,9 +3,10 @@ import test, { after } from 'node:test';
 import { Miniflare } from 'miniflare';
 
 import worker from '../src/index.js';
+import { MetricsBroadcaster } from '../src/durable/MetricsBroadcaster.js';
 import { initDatabase } from '../src/database/schema.js';
-import { clearAllCaches } from '../src/utils/cache.js';
-import { SETTINGS_EXCLUDED_FIELDS, saveSiteOptions } from '../src/utils/settings.js';
+import { clearAllCaches, setLatestMetricsCache } from '../src/utils/cache.js';
+import { SETTINGS_EXCLUDED_FIELDS, loadSiteSettings, saveSiteOptions } from '../src/utils/settings.js';
 import {
   clearHarnessCaches,
   createApiToken,
@@ -20,7 +21,8 @@ import {
   maybeAutoSyncServerDdns,
   resolveDdnsToken,
   resolveZoneIdForDomain,
-  syncServerDdns
+  syncServerDdns,
+  syncDdnsTargets
 } from '../src/services/ddnsService.js';
 
 const miniflare = new Miniflare({
@@ -549,16 +551,17 @@ test('End-to-end DDNS lifecycle: auto sync on /update, cooldown, manual sync, RE
     assert.equal(listedServer.ddns.last_synced_ipv4, '203.0.113.10');
     assert.equal(listedServer.ddns.ip_drifted, false);
 
-    // 7. Cooldown prevents immediate second auto-sync within 60s
-    const callsBeforeCooldown = calls.length;
-    const cooldownSkip = await maybeAutoSyncServerDdns(
-      env,
-      { id: serverId, name: 'JP Edge 01' },
-      { ip_v4: '203.0.113.99', ip_v6: '2001:db8::10' },
-      { fetchImpl: mockFetch, now: Date.now() + 5_000 }
+    // 7. A new address version bypasses cooldown, identical concurrent reports do not.
+    const changed = aRec.content.replace(/10$/, '99');
+    const sameVersion = () => maybeAutoSyncServerDdns(
+      env, { id: serverId }, { ip_v4: changed, ip_v6: aaaaRec.content },
+      { fetchImpl: mockFetch, now: Date.now() + 5000 }
     );
-    assert.equal(cooldownSkip, null);
-    assert.equal(calls.length, callsBeforeCooldown);
+    const before = calls.length;
+    const versions = await Promise.all([sameVersion(), sameVersion()]);
+    assert.equal(versions[0].ok, true);
+    assert.equal(versions[1], null);
+    assert.deepEqual(calls.slice(before).filter(c => c.method === 'PUT').map(c => c.body.type), ['A']);
 
     // 8. Manual sync after IP change uses PUT and writes "#CFSM 手动修改,于[...]" comment
     const manualRes = await syncServerDdns(env, { id: serverId, name: 'JP Edge 01' }, null, {
@@ -642,6 +645,73 @@ test('End-to-end DDNS lifecycle: auto sync on /update, cooldown, manual sync, RE
     assert.equal(mcpSyncFull.status, 200);
     const mcpSyncJson = await mcpSyncFull.json();
     assert.equal(mcpSyncJson.result.isError, undefined);
+
+    // WSS uses the committed sample. A second display frame cannot start DNS work.
+    globalThis.WebSocketRequestResponsePair = class {};
+    const tasks = [];
+    const broadcaster = new MetricsBroadcaster({
+      setWebSocketAutoResponse() {}, waitUntil(task) { tasks.push(task); }
+    }, env);
+    const row = await db.prepare('SELECT * FROM servers WHERE id = ?').bind(serverId).first();
+    let attachment = {};
+    const ws = { deserializeAttachment: () => attachment, serializeAttachment: next => { attachment = next; } };
+    const report = address => broadcaster._persistAgentHistoryIfDue(ws, attachment, {
+      serverId, historyPartitionId: row.history_partition_id, timestamp: Date.now() + 2000,
+      metrics: { ip_v6: address }, reportIntervalMs: 60000
+    });
+    const ipv6 = aaaaRec.content.replace(/10$/, '97');
+    assert.equal((await report(ipv6)).persisted, true);
+    await Promise.all(tasks);
+    assert.equal((await getServerDdnsConfig(db, serverId)).last_synced_ipv6, ipv6);
+    const afterCommit = calls.length;
+    assert.equal((await report(aaaaRec.content)).persisted, false);
+    assert.equal(tasks.length, 1);
+    assert.equal(calls.length, afterCommit);
+
+    // A cold latest cache should cause one batched refresh for all missing addresses.
+    clearAllCaches();
+    setLatestMetricsCache(new Map());
+    const fleet = Array.from({ length: 9 }, (_, i) => ({ id: 'host-' + i, history_partition_id: i + 1 }));
+    let refreshes = 0;
+    const fleetDb = {
+      prepare(sql) {
+        return {
+          sql, bind() { return this; },
+          all: async () => ({ results: sql.includes('FROM servers') ? fleet : fleet.map(host => ({
+            server_id: host.id, enabled: 1, domain: host.id + '.' + aRec.name,
+            zone_id: 'zone_example_net', record_types: 'A'
+          })) }),
+          run: async () => ({ success: true, meta: { changes: 1 } })
+        };
+      },
+      async batch(statements) {
+        if (statements[0].sql.includes('FROM metrics_history')) {
+          refreshes++;
+          assert.equal(statements.length, fleet.length);
+          return fleet.map(() => ({ results: [{ ip_v4: aRec.content }] }));
+        }
+        return statements.map(() => ({ success: true }));
+      }
+    };
+    let active = 0;
+    let peak = 0;
+    const synced = await syncDdnsTargets({ DB: fleetDb }, {
+      siteSettings: await loadSiteSettings(db),
+      fetchImpl: async (...args) => {
+        peak = Math.max(++active, peak);
+        try {
+          await new Promise(resolve => setTimeout(resolve, 1));
+          return await mockFetch(...args);
+        } finally {
+          active--;
+        }
+      }
+    });
+    assert.equal(refreshes, 1);
+    assert.ok(peak > 1 && peak <= 4);
+    assert.equal(synced.succeeded, fleet.length);
+    assert.deepEqual(synced.results.map(item => item.server_id), fleet.map(item => item.id));
+    clearAllCaches();
 
     // 10. Deleting server cleans up its DDNS row
     const delRes = await worker.fetch(new Request(`${ORIGIN}/api/v1/servers/${serverId}?confirm=true`, {

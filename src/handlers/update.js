@@ -1,14 +1,10 @@
+import { createBroadcastQueue } from '../utils/broadcastQueue.js';
 import { saveMetricsHistory } from '../database/schema.js';
 import { getServerDetail, clearServerDetailCache, patchServerDetailCache } from '../utils/cache.js';
-import { evaluateTrafficAlert } from '../services/notification.js';
-import { maybeAutoSyncServerDdns } from '../services/ddnsService.js';
-import {
-  DISK_IO_FIELD_TO_COLUMN,
-  DISK_IO_METRIC_FIELDS,
-  mergeMetricsIntoServer,
-  coerceNumericMetricFields,
-  applyRequestIpFallback
-} from '../utils/metrics.js';
+import { onMetricsPersisted } from '../services/metricsPersisted.js';
+import { applyRequestIpFallback } from '../utils/metrics.js';
+import { normalizeAgentVersion, normalizeCorrectionValue, normalizeMetricSamples, getReportMetrics, getHistoryMetrics, toBroadcastSamples } from '../utils/metricsIngestion.js';
+export * from '../utils/metricsIngestion.js';
 import { createErrorResponse, createUnauthorizedResponse, createBadRequestResponse } from '../utils/errors.js';
 import { ensureServerOptimization } from '../database/indexOptimization.js';
 import { getResourceAlertConfig, getWssReportScheduleState, isWssReportConfigured, loadSiteSettings, normalizeBooleanSetting } from '../utils/settings.js';
@@ -23,15 +19,10 @@ import {
   AGENT_CONFIG_SCHEMA_HEADER,
   AGENT_UA_HEADER,
   describeAgentConfig,
-  isValidTrafficCorrection,
   normalizeAgentConfigSchemaVersion,
   serializeCorrection
 } from '../utils/agentConfig.js';
 import { scheduleAgentConfigChanged } from '../utils/agentConfigNotify.js';
-import {
-  BROADCAST_DELETE_FIELDS,
-  HISTORY_METRIC_AGGREGATION_POLICY
-} from '../utils/historyFields.js';
 import {
   AUTO_DISCOVERY_MODE_REUSED,
   AUTO_DISCOVERY_STATUS_HEADER,
@@ -41,53 +32,16 @@ import {
 } from '../utils/autoDiscovery.js';
 import {
   UPDATE_FRONTEND_SUBSCRIBER_CHECK_INTERVAL_MS,
-  UPDATE_MAX_BATCH_SAMPLES,
   UPDATE_MAX_REQUEST_BYTES,
   UPDATE_REALTIME_BATCH_WINDOW_MS,
   UPDATE_RESOURCE_ALERT_BATCH_WINDOW_MS
 } from '../utils/config.js';
 
-// 将最新一次上报打包成前端可直接消费的 "当前状态" 对象
-// 与 /api/server 和 /api/servers 返回的字段保持一致，便于页面直接合并
-function buildPayloadForBroadcast(id, metrics = {}, extra = {}) {
-  const payload = {};
-  mergeMetricsIntoServer(payload, metrics);
-  payload.id = id;
-  payload.region = extra.region || '';
-  payload.agent_version = extra.agentVersion || metrics.agent_version || '';
-  payload.last_updated = extra.timestamp || metrics.timestamp || Date.now();
-  payload.timestamp = payload.last_updated;
-  return coerceNumericMetricFields(payload);
-}
-
-// 批量推送：前端实时使用短窗口；仅资源告警缓存时使用较长窗口降低 DO 请求。
-const DISK_IO_COLUMN_TO_FIELD = Object.freeze(Object.fromEntries(
-  DISK_IO_METRIC_FIELDS.map(field => [DISK_IO_FIELD_TO_COLUMN[field], field])
-));
 const AGENT_WSS_MODE_HEADER = 'X-Agent-Wss-Mode';
 const AGENT_WSS_REASON_HEADER = 'X-Agent-Wss-Reason';
 const AGENT_WSS_SCHEDULE_INACTIVE = 'wss_schedule_inactive';
 const AGENT_WSS_SCHEDULE_DISABLED = 'wss_disabled';
-let batchQueue = new Map();
-let flushingPromise = null;
-let flushTimer = null;
-let flushDueAt = 0;
-let resolveFlushingPromise = null;
 let frontendSubscriberSnapshot = { checkedAt: 0, count: 0 };
-
-function normalizeTimestamp(value, fallback = Date.now()) {
-  const ts = Number(value);
-  if (!Number.isFinite(ts) || ts <= 0) return fallback;
-  return ts < 10000000000 ? ts * 1000 : ts;
-}
-
-export function normalizeAgentVersion(value) {
-  if (value === null || value === undefined) return '';
-  return String(value)
-    .trim()
-    .replace(/[^0-9A-Za-z.+_-]/g, '')
-    .slice(0, 64);
-}
 
 function logUpdateBadRequest(reason, details = {}) {
   console.warn('[Update] 400 Bad Request:', reason, details);
@@ -134,231 +88,6 @@ function createServerNotFoundResponse() {
       'Retry-After': '300'
     }
   });
-}
-
-export function normalizeCorrectionValue(value) {
-  if (value === null || value === undefined || value === '') return 0;
-  return isValidTrafficCorrection(value) ? Number(value) : null;
-}
-
-export function normalizeMetricSamples(data) {
-  const now = Date.now();
-  const rawSamples = Array.isArray(data.samples)
-    ? data.samples
-    : (Array.isArray(data.batch) ? data.batch : []);
-
-  // Agent 按时间顺序追加样本；确认递增时才预截断，避免超大数组在服务端做全量 map/sort。
-  // 乱序输入不预截断，交给末尾的 sort + slice 兜底，避免丢掉最新样本。
-  const sampleTs = item => Number(item?.ts ?? item?.timestamp ?? item?.metrics?.timestamp);
-  const firstTs = sampleTs(rawSamples[0]);
-  const lastTs = sampleTs(rawSamples[rawSamples.length - 1]);
-  const chronological = Number.isFinite(firstTs) && Number.isFinite(lastTs) && firstTs <= lastTs;
-  const boundedSamples = chronological && rawSamples.length > UPDATE_MAX_BATCH_SAMPLES
-    ? rawSamples.slice(-UPDATE_MAX_BATCH_SAMPLES)
-    : rawSamples;
-
-  const samples = boundedSamples.map(item => {
-    if (!item || typeof item !== 'object') return null;
-    const metrics = item.metrics || item.data || item.payload || item;
-    if (!metrics || typeof metrics !== 'object') return null;
-    const ts = normalizeTimestamp(item.ts ?? item.timestamp ?? metrics.timestamp, now);
-    return { ts, metrics };
-  }).filter(Boolean);
-
-  if (samples.length === 0 && data.metrics && typeof data.metrics === 'object') {
-    samples.push({
-      ts: normalizeTimestamp(data.metrics.timestamp, now),
-      metrics: data.metrics
-    });
-  }
-
-  samples.sort((a, b) => a.ts - b.ts);
-  return samples.slice(-UPDATE_MAX_BATCH_SAMPLES);
-}
-
-export function getReportMetrics(data, latestSample) {
-  const reportMetrics = data?.metrics && typeof data.metrics === 'object' ? data.metrics : null;
-  if (!reportMetrics) return latestSample?.metrics || {};
-  return {
-    ...reportMetrics,
-    ...(latestSample?.metrics || {})
-  };
-}
-
-function hasOwnMetric(source, field) {
-  return !!source && Object.prototype.hasOwnProperty.call(source, field);
-}
-
-function isPlainMetricObject(value) {
-  return value && typeof value === 'object' && !Array.isArray(value);
-}
-
-function toFiniteHistoryMetricNumber(value) {
-  if (value === false || value === 'false' || value === null || value === undefined || value === '') return null;
-  const number = Number(value);
-  return Number.isFinite(number) ? number : null;
-}
-
-function getHistoryMetricSourceValue(source, field) {
-  if (!isPlainMetricObject(source)) return null;
-
-  if (hasOwnMetric(source, field)) {
-    return source[field];
-  }
-
-  const diskField = DISK_IO_COLUMN_TO_FIELD[field];
-  if (diskField && isPlainMetricObject(source.disk) && hasOwnMetric(source.disk, diskField)) {
-    return source.disk[diskField];
-  }
-
-  return null;
-}
-
-function getSampleMetricSource(sample) {
-  if (!isPlainMetricObject(sample)) return null;
-  return sample.metrics || sample.data || sample.payload || sample;
-}
-
-function createEmptyHistoryMetricAggregate() {
-  return { max: {}, avg: {} };
-}
-
-export function mergeHistoryMetricAggregates(...aggregates) {
-  const result = createEmptyHistoryMetricAggregate();
-
-  for (const aggregate of aggregates) {
-    if (!isPlainMetricObject(aggregate)) continue;
-
-    if (isPlainMetricObject(aggregate.max)) {
-      for (const [field, value] of Object.entries(aggregate.max)) {
-        const number = toFiniteHistoryMetricNumber(value);
-        if (number === null) continue;
-        if (!hasOwnMetric(result.max, field) || number > result.max[field]) {
-          result.max[field] = number;
-        }
-      }
-    }
-
-    if (isPlainMetricObject(aggregate.avg)) {
-      for (const [field, item] of Object.entries(aggregate.avg)) {
-        if (!isPlainMetricObject(item)) continue;
-        const sum = toFiniteHistoryMetricNumber(item.sum);
-        const count = Number(item.count);
-        if (sum === null || !Number.isFinite(count) || count <= 0) continue;
-        if (!result.avg[field]) {
-          result.avg[field] = { sum: 0, count: 0 };
-        }
-        result.avg[field].sum += sum;
-        result.avg[field].count += count;
-      }
-    }
-  }
-
-  return result;
-}
-
-function addHistoryMetricAggregateSource(aggregate, source) {
-  if (!isPlainMetricObject(source)) return;
-
-  for (const [field, policy] of Object.entries(HISTORY_METRIC_AGGREGATION_POLICY)) {
-    const value = toFiniteHistoryMetricNumber(getHistoryMetricSourceValue(source, field));
-    if (value === null) continue;
-
-    if (policy === 'max') {
-      if (!hasOwnMetric(aggregate.max, field) || value > aggregate.max[field]) {
-        aggregate.max[field] = value;
-      }
-    } else if (policy === 'avg') {
-      if (!aggregate.avg[field]) {
-        aggregate.avg[field] = { sum: 0, count: 0 };
-      }
-      aggregate.avg[field].sum += value;
-      aggregate.avg[field].count += 1;
-    }
-  }
-}
-
-export function collectHistoryMetricAggregates(samples = [], previousAggregate = null) {
-  const aggregate = mergeHistoryMetricAggregates(previousAggregate);
-  for (const sample of Array.isArray(samples) ? samples : []) {
-    addHistoryMetricAggregateSource(aggregate, getSampleMetricSource(sample));
-  }
-  return aggregate;
-}
-
-function setHistoryMetricResultValue(result, field, value) {
-  const diskField = DISK_IO_COLUMN_TO_FIELD[field];
-  if (diskField) {
-    result[field] = value;
-    result.disk = isPlainMetricObject(result.disk)
-      ? { ...result.disk, [diskField]: value }
-      : { [diskField]: value };
-    return;
-  }
-
-  result[field] = value;
-}
-
-export function applyHistoryMetricAggregates(metrics = {}, aggregate = null) {
-  const result = { ...(metrics || {}) };
-  const mergedAggregate = mergeHistoryMetricAggregates(aggregate);
-
-  for (const [field, value] of Object.entries(mergedAggregate.max)) {
-    setHistoryMetricResultValue(result, field, value);
-  }
-
-  for (const [field, item] of Object.entries(mergedAggregate.avg)) {
-    if (!item || !Number.isFinite(item.sum) || !Number.isFinite(item.count) || item.count <= 0) continue;
-    setHistoryMetricResultValue(result, field, item.sum / item.count);
-  }
-
-  return result;
-}
-
-export function getHistoryMetrics(data, samples, latestSample) {
-  return applyHistoryMetricAggregates(
-    getReportMetrics(data, latestSample),
-    collectHistoryMetricAggregates(samples)
-  );
-}
-
-function buildSamplePayloadForBroadcast(metrics = {}, timestamp = Date.now()) {
-  const payload = metrics && typeof metrics === 'object' ? { ...metrics } : {};
-  BROADCAST_DELETE_FIELDS.forEach(field => delete payload[field]);
-  payload.last_updated = timestamp;
-  payload.sample_timestamp = timestamp;
-  return coerceNumericMetricFields(payload);
-}
-
-export function toBroadcastSamples(id, samples, regionCode, agentVersion = '', reportMetrics = null) {
-  const lastIndex = samples.length - 1;
-  return samples.map((sample, index) => {
-    const metrics = reportMetrics && typeof reportMetrics === 'object' && index === lastIndex
-      ? { ...reportMetrics, ...(sample.metrics || {}) }
-      : (sample.metrics || {});
-    if (index !== lastIndex) {
-      return { ts: sample.ts, payload: buildSamplePayloadForBroadcast(metrics, sample.ts) };
-    }
-
-    const payload = buildPayloadForBroadcast(id, metrics, {
-      region: regionCode,
-      agentVersion,
-      timestamp: sample.ts
-    });
-    const filtered = Object.assign({}, payload);
-    BROADCAST_DELETE_FIELDS.forEach(field => delete filtered[field]);
-    filtered.sample_timestamp = sample.ts;
-    return { ts: sample.ts, payload: filtered };
-  });
-}
-
-function queueBroadcastSamples(serverId, samples) {
-  if (!serverId || !Array.isArray(samples) || samples.length === 0) return;
-  const existing = batchQueue.get(serverId);
-  const merged = existing && Array.isArray(existing.samples)
-    ? existing.samples.concat(samples)
-    : samples;
-  batchQueue.set(serverId, { samples: merged.slice(-UPDATE_MAX_BATCH_SAMPLES) });
 }
 
 async function getCachedFrontendSubscriberCount(env) {
@@ -486,87 +215,11 @@ function createAgentWssDisabledResponse() {
   });
 }
 
-async function _flushBatch(env) {
-  if (batchQueue.size === 0) return;
-
-  // 原子性地取出当前队列，避免并发写入干扰
-  const queue = batchQueue;
-  batchQueue = new Map();
-
-  const updates = [];
-  for (const [serverId, item] of queue) {
-    if (item && Array.isArray(item.samples) && item.samples.length > 0) {
-      updates.push({ serverId, samples: item.samples });
-    } else if (item) {
-      const filtered = Object.assign({}, item);
-      BROADCAST_DELETE_FIELDS.forEach(field => delete filtered[field]);
-      updates.push({ serverId, payload: filtered });
-    }
-  }
-
-  if (updates.length === 0) return;
-
-  try {
-    const intent = await getRealtimeBatchIntent(env);
-    if (!intent) return;
-
-    const id = env.METRICS_BROADCASTER.idFromName('global');
-    const stub = env.METRICS_BROADCASTER.get(id);
-    await stub.fetch('http://internal/batch-push', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        updates,
-        maintainState: intent.maintainState,
-        latestReportOnly: intent.latestReportOnly === true
-      })
-    });
-  } catch (e) {
-    console.warn('[broadcast] batch push failed:', e.message || e);
-  }
-}
-
-function _ensureBatchFlush(env) {
-  const now = Date.now();
-  if (flushingPromise) {
-    if (
-      hasRecentFrontendRealtimeActivity(now) &&
-      flushDueAt > now + UPDATE_REALTIME_BATCH_WINDOW_MS
-    ) {
-      if (flushTimer) clearTimeout(flushTimer);
-      flushDueAt = now + UPDATE_REALTIME_BATCH_WINDOW_MS;
-      flushTimer = setTimeout(() => {
-        const resolve = resolveFlushingPromise;
-        flushTimer = null;
-        flushDueAt = 0;
-        resolveFlushingPromise = null;
-        _flushBatch(env).finally(() => {
-          flushingPromise = null;
-          if (resolve) resolve();
-        });
-      }, UPDATE_REALTIME_BATCH_WINDOW_MS);
-    }
-    return flushingPromise;
-  }
-
-  flushingPromise = getBatchFlushDelayMs(env, now).then(delayMs => new Promise(resolve => {
-    resolveFlushingPromise = resolve;
-    const normalizedDelayMs = Math.max(0, Number(delayMs) || UPDATE_REALTIME_BATCH_WINDOW_MS);
-    flushDueAt = Date.now() + normalizedDelayMs;
-    flushTimer = setTimeout(() => {
-      const currentResolve = resolveFlushingPromise;
-      flushTimer = null;
-      flushDueAt = 0;
-      resolveFlushingPromise = null;
-      _flushBatch(env).finally(() => {
-        flushingPromise = null;
-        if (currentResolve) currentResolve();
-      });
-    }, normalizedDelayMs);
-  }));
-
-  return flushingPromise;
-}
+const broadcastQueue = createBroadcastQueue({
+  delay: getBatchFlushDelayMs,
+  realtime: hasRecentFrontendRealtimeActivity,
+  intent: getRealtimeBatchIntent
+});
 
 // 自动建号的结果通过响应头回传，因此需要包一层统一补头，
 // 避免在 handleUpdateCore 的多个 return 分支里重复处理。
@@ -749,7 +402,7 @@ async function handleUpdateCore(request, env, ctx, discovery, authState = null) 
     // 探针没探到公网 IP（ip_v4/ip_v6 均为空或 "0"）时，用本次连接的来源 IP 补位，
     // 按地址族写入对应字段；只作用于落库的指标，广播 payload 本就不含 ip 字段。
     const historyMetrics = applyRequestIpFallback(getHistoryMetrics(data, samples, latestSample), request);
-    await saveMetricsHistory(
+    const write = await saveMetricsHistory(
       env.DB,
       id,
       historyPartitionId,
@@ -759,17 +412,19 @@ async function handleUpdateCore(request, env, ctx, discovery, authState = null) 
       agentVersion
     );
 
+    if (!write.ok) {
+      const status = write.status === 'retryable_error' ? 503 : 500;
+      return Response.json({ error: 'History write failed', code: status, text: write.status }, { status });
+    }
+
     const broadcastSamples = toBroadcastSamples(id, samples, regionCode, agentVersion, latestMetrics);
     cacheLatestReportUpdate(id, broadcastSamples, Date.now());
     // 加入批量队列，由后台定时任务统一推送到 DO
-    queueBroadcastSamples(id, broadcastSamples);
-    ctx.waitUntil(_ensureBatchFlush(env));
-    // 月流量阈值告警：复用已加载的 serverDetail 与刚入库的 historyMetrics，非阻塞后台执行
-    ctx.waitUntil(evaluateTrafficAlert(env, serverDetail, historyMetrics, {
-      patchCache: (serverId, value) => patchServerDetailCache(serverId, { traffic_alert_state: value })
-    }));
-    // Cloudflare DNS 自动更新（仅开启且公网 IP 发生变化时异步触发，未启用机器零开销）
-    ctx.waitUntil(maybeAutoSyncServerDdns(env, serverDetail, historyMetrics));
+    if (env.METRICS_BROADCASTER) ctx.waitUntil(broadcastQueue.enqueue(env, id, broadcastSamples));
+    if (write.status === 'inserted') {
+      ctx.waitUntil(onMetricsPersisted(env, serverDetail, historyMetrics,
+        (serverId, value) => patchServerDetailCache(serverId, { traffic_alert_state: value })));
+    }
 
     const clientConfigSchema = normalizeAgentConfigSchemaVersion(request.headers.get(AGENT_CONFIG_SCHEMA_HEADER));
     if (!clientConfigSchema) {

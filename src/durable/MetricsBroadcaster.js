@@ -13,7 +13,7 @@
 // - Agent 上报连接使用标准 WebSocket API，避免高频指标消息计为 hibernation wakeup。
 
 import { saveMetricsHistory } from '../database/schema.js';
-import { evaluateTrafficAlert } from '../services/notification.js';
+import { onMetricsPersisted } from '../services/metricsPersisted.js';
 import { ensureServerOptimization } from '../database/indexOptimization.js';
 import { getServerDetail, clearServerDetailCache } from '../utils/cache.js';
 import { getWssReportScheduleState, loadSiteSettings } from '../utils/settings.js';
@@ -37,7 +37,7 @@ import {
   normalizeCorrectionValue,
   normalizeMetricSamples,
   toBroadcastSamples
-} from '../handlers/update.js';
+} from '../utils/metricsIngestion.js';
 import {
   applyClientIpFallback,
   resolveClientIpFromRequest
@@ -299,6 +299,9 @@ export class MetricsBroadcaster {
     this.latestReportUpdates = new Map();
     this.resourceAlertWindows = new Map();
     this.resourceAlertSnapshotLoaded = false;
+    this.resourceAlertSnapshotLoad = null;
+    this.resourceAlertSnapshotSave = null;
+    this.resourceAlertGeneration = 0;
     this.resourceAlertSnapshotDirty = false;
     this.resourceAlertLastSnapshotSave = 0;
     this.resourceAlertCacheActiveUntil = 0;
@@ -871,7 +874,7 @@ export class MetricsBroadcaster {
     }
   }
 
-  _pushAgentConfigFrame(serverId, descriptors) {
+  _pushAgentConfigFrame(serverId, descriptors, sockets = this._getAgentReportWebSockets()) {
     let delivered = 0;
     let matched = 0;
 
@@ -884,7 +887,7 @@ export class MetricsBroadcaster {
       return schemaVersion === AGENT_CONFIG_SCHEMA_VERSION ? descriptors : null;
     };
 
-    for (const ws of this._getAgentReportWebSockets()) {
+    for (const ws of sockets) {
       const attachment = ws.deserializeAttachment() || {};
       if (
         attachment.kind !== AGENT_REPORT_KIND ||
@@ -1025,6 +1028,45 @@ export class MetricsBroadcaster {
           'Content-Type': 'application/json'
         }
       });
+    }
+
+    if (Array.isArray(body?.serverIds)) {
+      const ids = [...new Set(body.serverIds)];
+      if (!ids.length || ids.some(id => typeof id !== 'string' || !this._isValidServerId(id))) {
+        return Response.json({ error: 'invalid serverIds' }, { status: 400 });
+      }
+      clearServerDetailCache();
+      for (const id of ids) this.agentServerDetails.delete(id);
+      const targets = new Set(ids);
+      const active = new Map();
+      for (const ws of this._getAgentReportWebSockets()) {
+        const attachment = ws.deserializeAttachment();
+        if (!attachment?.authenticated || !targets.has(attachment.serverId)) continue;
+        const id = attachment.serverId;
+        if (!active.has(id)) active.set(id, { sockets: [], versions: new Set() });
+        active.get(id).sockets.push(ws);
+        const version = normalizeAgentConfigSchemaVersion(attachment.configSchema);
+        if (version) active.get(id).versions.add(version);
+      }
+      const connected = [...active.keys()];
+      const results = [];
+      if (!connected.length) return Response.json({ ok: true, results });
+      const settings = await loadSiteSettings(this.env.DB, { forceRefresh: true });
+      for (let i = 0; i < connected.length; i += 64) {
+        const chunk = connected.slice(i, i + 64);
+        const placeholders = chunk.map(() => '?').join(',');
+        const rows = await this.env.DB.prepare(`SELECT * FROM servers WHERE id IN (${placeholders})`).bind(...chunk).all();
+        for (const row of rows.results) {
+          this.agentServerDetails.set(row.id, { data: row, time: Date.now() });
+          const { sockets, versions } = active.get(row.id);
+          const descriptors = new Map();
+          for (const version of versions) {
+            descriptors.set(version, await describeAgentConfig(row, settings, version));
+          }
+          results.push({ serverId: row.id, ...this._pushAgentConfigFrame(row.id, descriptors, sockets) });
+        }
+      }
+      return Response.json({ ok: true, results });
     }
 
     const serverId = String(body?.serverId || '').trim();
@@ -1290,6 +1332,7 @@ export class MetricsBroadcaster {
     }
 
     state.flushing = true;
+    let committed = false;
     const aggregateForWrite = state.pendingHistoryAggregate;
     delete state.pendingHistoryAggregate;
     this.agentHistoryWrites.set(serverId, state);
@@ -1300,7 +1343,7 @@ export class MetricsBroadcaster {
         applyHistoryMetricAggregates(payload.metrics, aggregateForWrite),
         attachment.clientIp
       );
-      await saveMetricsHistory(
+      const write = await saveMetricsHistory(
         this.env.DB,
         serverId,
         payload.historyPartitionId,
@@ -1309,25 +1352,19 @@ export class MetricsBroadcaster {
         payload.timestamp,
         payload.agentVersion
       );
-      // 月流量阈值告警：写入成功后台非阻塞执行（waitUntil），不阻塞 WebSocket 消息循环
-      if (typeof this.state?.waitUntil === 'function') {
-        this.state.waitUntil((async () => {
-          try {
-            const trafficServerDetail = await this._getAgentServerDetail(serverId);
-            if (!trafficServerDetail) return;
-            await evaluateTrafficAlert(this.env, trafficServerDetail, metrics, {
-              patchCache: (id, value) => {
-                const entry = this.agentServerDetails.get(id);
-                if (entry && entry.data) entry.data.traffic_alert_state = value;
-              }
-            });
-          } catch (e) {
-            console.error('[traffic-alert] DO evaluate failed:', e);
-          }
-        })());
-      }
+      if (!write.ok) throw new Error(write.status);
+      committed = true;
       const persistedAt = Date.now();
       state.lastD1WriteTs = persistedAt;
+      if (write.status === 'inserted' && typeof this.state?.waitUntil === 'function') {
+        this.state.waitUntil(this._getAgentServerDetail(serverId).then(detail => {
+          if (!detail) return;
+          return onMetricsPersisted(this.env, detail, metrics, (id, value) => {
+            const entry = this.agentServerDetails.get(id);
+            if (entry?.data) entry.data.traffic_alert_state = value;
+          });
+        }).catch(() => console.warn('[metrics] post-write lookup failed')));
+      }
       const currentAttachment = ws.deserializeAttachment() || attachment;
       ws.serializeAttachment({
         ...currentAttachment,
@@ -1338,6 +1375,8 @@ export class MetricsBroadcaster {
         nextD1WriteAfterMs: intervalMs
       };
     } catch (e) {
+      // The peer can disconnect after D1 commits. Do not re-aggregate that write.
+      if (committed) return { persisted: true, nextD1WriteAfterMs: intervalMs };
       state.pendingHistoryAggregate = mergeHistoryMetricAggregates(
         aggregateForWrite,
         state.pendingHistoryAggregate
@@ -1638,7 +1677,7 @@ export class MetricsBroadcaster {
         await this._ensureResourceAlertSnapshotLoaded();
         await this._cacheResourceAlertSamples([{
           serverId,
-          samples: [{ ts: reportTs, data: payload }]
+          samples: [{ ts: payload?.sample_timestamp || payload?.timestamp || payload?.last_updated || reportTs, data: payload }]
         }], reportTs);
       }
       this._broadcast(serverId, payload);
@@ -1853,7 +1892,14 @@ export class MetricsBroadcaster {
   async _ensureResourceAlertSnapshotLoaded() {
     if (this.resourceAlertSnapshotLoaded) return;
 
-    this.resourceAlertSnapshotLoaded = true;
+    if (!this.resourceAlertSnapshotLoad) {
+      this.resourceAlertSnapshotLoad = this._loadResourceAlertSnapshot()
+        .finally(() => { this.resourceAlertSnapshotLoad = null; });
+    }
+    return this.resourceAlertSnapshotLoad;
+  }
+
+  async _loadResourceAlertSnapshot() {
     try {
       const snapshot = await this.state.storage.get(RESOURCE_ALERT_STORAGE_KEY);
       const windows = Array.isArray(snapshot?.windows) ? snapshot.windows : [];
@@ -1867,14 +1913,25 @@ export class MetricsBroadcaster {
           .sort((a, b) => a.minuteTs - b.minuteTs)
           .slice(-RESOURCE_ALERT_MAX_BUCKETS);
         if (samples.length > 0) {
-          this.resourceAlertWindows.set(String(item.serverId), { samples });
+          const id = String(item.serverId);
+          const merged = new Map(samples.map(sample => [sample.minuteTs, sample]));
+          for (const sample of this.resourceAlertWindows.get(id)?.samples || []) {
+            if (!(merged.get(sample.minuteTs)?.ts > sample.ts)) merged.set(sample.minuteTs, sample);
+          }
+          this.resourceAlertWindows.set(id, { samples: [...merged.values()].sort((a, b) => a.minuteTs - b.minuteTs) });
         }
       }
 
+      this.resourceAlertSnapshotLoaded = true;
       this.resourceAlertLastSnapshotSave = Number(snapshot?.savedAt) || 0;
     } catch (e) {
       console.warn('[resource-alert] load snapshot failed:', e.message || e);
     }
+  }
+
+  _markResourceAlertDirty() {
+    this.resourceAlertGeneration++;
+    this.resourceAlertSnapshotDirty = true;
   }
 
   _pruneResourceAlertWindows(now = Date.now()) {
@@ -1905,7 +1962,7 @@ export class MetricsBroadcaster {
       changed = true;
     }
 
-    if (changed) this.resourceAlertSnapshotDirty = true;
+    if (changed) this._markResourceAlertDirty();
     return changed;
   }
 
@@ -1921,7 +1978,7 @@ export class MetricsBroadcaster {
 
       for (const sample of update.samples) {
         const normalized = normalizeResourceAlertSample(sample);
-        if (!normalized) continue;
+        if (!normalized || minuteMap.get(normalized.minuteTs)?.ts > normalized.ts) continue;
         minuteMap.set(normalized.minuteTs, normalized);
       }
 
@@ -1933,7 +1990,7 @@ export class MetricsBroadcaster {
       if (samples.length > 0) {
         this.resourceAlertWindows.delete(serverId);
         this.resourceAlertWindows.set(serverId, { samples });
-        this.resourceAlertSnapshotDirty = true;
+        this._markResourceAlertDirty();
       }
     }
 
@@ -1941,10 +1998,18 @@ export class MetricsBroadcaster {
   }
 
   async _persistResourceAlertSnapshotIfNeeded(now = Date.now(), force = false) {
+    // Never overwrite a snapshot we failed to read. Serialize puts across generations.
+    if (!this.resourceAlertSnapshotLoaded) return;
+    if (this.resourceAlertSnapshotSave) {
+      if (!force) return;
+      await this.resourceAlertSnapshotSave;
+      return this._persistResourceAlertSnapshotIfNeeded(now, true);
+    }
     if (!this.resourceAlertSnapshotDirty && !force) return;
     if (!force && now - this.resourceAlertLastSnapshotSave < RESOURCE_ALERT_SNAPSHOT_INTERVAL_MS) return;
 
     this._pruneResourceAlertWindows(now);
+    const generation = this.resourceAlertGeneration;
     const windows = [];
     for (const [serverId, window] of this.resourceAlertWindows) {
       if (!window || !Array.isArray(window.samples) || window.samples.length === 0) continue;
@@ -1955,14 +2020,17 @@ export class MetricsBroadcaster {
     }
 
     try {
-      await this.state.storage.put(RESOURCE_ALERT_STORAGE_KEY, {
+      this.resourceAlertSnapshotSave = this.state.storage.put(RESOURCE_ALERT_STORAGE_KEY, {
         savedAt: now,
         windows
       });
-      this.resourceAlertSnapshotDirty = false;
+      await this.resourceAlertSnapshotSave;
+      if (generation === this.resourceAlertGeneration) this.resourceAlertSnapshotDirty = false;
       this.resourceAlertLastSnapshotSave = now;
     } catch (e) {
       console.warn('[resource-alert] persist snapshot failed:', e.message || e);
+    } finally {
+      this.resourceAlertSnapshotSave = null;
     }
   }
 
@@ -2112,7 +2180,7 @@ export class MetricsBroadcaster {
         if (!sample || typeof sample !== 'object') return null;
         const data = sample.data || sample.payload || sample.metrics;
         if (!data || typeof data !== 'object') return null;
-        const ts = Number(sample.ts || sample.timestamp || data.last_updated || now) || now;
+        const ts = normalizeMetricTimestamp(sample.ts || sample.timestamp || data.sample_timestamp || data.last_updated || data.timestamp, now);
         return { ts, data };
       }).filter(Boolean);
 

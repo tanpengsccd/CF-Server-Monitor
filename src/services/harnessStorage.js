@@ -1092,10 +1092,11 @@ export async function updateServerDdnsSyncState(db, serverId, statePatch = {}, n
 }
 
 export async function deleteServerDdnsConfig(db, serverId) {
-  const id = stripControlChars(serverId, 64);
-  if (!id) return;
+  const ids = (Array.isArray(serverId) ? serverId : [serverId]).map(id => stripControlChars(id, 64)).filter(Boolean);
+  if (!ids.length) return;
   try {
-    await db.prepare('DELETE FROM server_ddns_configs WHERE server_id = ?').bind(id).run();
+    const placeholders = ids.map(() => '?').join(',');
+    await db.prepare(`DELETE FROM server_ddns_configs WHERE server_id IN (${placeholders})`).bind(...ids).run();
     invalidateDdnsCache(db);
   } catch (e) {
     if (!isMissingTableError(e)) throw e;

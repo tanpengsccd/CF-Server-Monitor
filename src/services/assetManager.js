@@ -3,6 +3,14 @@
 // Centralizes validation, partial-merge (PATCH) semantics, D1 batching,
 // secret masking, credential isolation, DO notification gating, and audit logging.
 
+import {
+  PING_NODE_FIELDS, ServiceError, normalizeBooleanFlag, normalizeServerRegion, sanitizeTags,
+  normalizePingNodeFields, normalizeBillingFields, buildValidatedServerRowUpdate,
+  normalizeNetworkInterfaceFieldValue, runWithMissingColumnRetry, applyServerPatches,
+  saveChangedOrder, deleteServers, preparePartialUpdate
+} from './serverMutations.js';
+export { ServiceError } from './serverMutations.js';
+
 import { initDatabase, getLatestMetricsForAllServers, getMetricsHistory, clearHistory } from '../database/schema.js';
 import { updateDatabase, addServerColumns } from '../database/updateDatabase.js';
 import { HISTORY_PARTITION_PICK_SQL, insertServerWithPartition } from '../database/indexOptimization.js';
@@ -23,7 +31,6 @@ import {
   IMPORTABLE_SITE_FIELDS,
   SITE_FIELDS,
   isValidThemeOptions,
-  isWssReportConfigured,
   isWssReportEnabled,
   loadAppearanceOptions,
   loadSettings,
@@ -53,23 +60,12 @@ import {
   validateUserAgent
 } from '../utils/settings.js';
 import {
-  isValidTrafficCorrection,
   normalizeConnectionMode,
   normalizePingMode,
-  normalizeWssReportInterval,
-  validateAgentConfigInput,
-  validateNetworkInterfaces,
-  validatePingNode
+  normalizeWssReportInterval
 } from '../utils/agentConfig.js';
 import { scheduleAgentConfigChanged, scheduleAgentReportModeChanged } from '../utils/agentConfigNotify.js';
-import {
-  detectBillingCycle,
-  detectCurrencySymbol,
-  normalizeBillingCycle,
-  normalizeCurrency,
-  normalizePrice,
-  renewExpireDateIfNeeded
-} from '../utils/serverBilling.js';
+import { normalizeBillingCycle } from '../utils/serverBilling.js';
 import { clearResourceAlertState, isSmtpNotificationTarget, sendNotification } from './notification.js';
 import { getNotificationMessages } from './notificationMessages.js';
 import { hashPassword } from '../utils/common.js';
@@ -84,8 +80,6 @@ import {
 import {
   buildAssetMetaStatement,
   createEmptyAssetMeta,
-  deleteAssetMeta,
-  deleteServerDdnsConfig,
   ensureHarnessTables,
   exportAllAssetMeta,
   getAssetMeta,
@@ -104,18 +98,8 @@ import {
   testCloudflareDdnsConnection
 } from './ddnsService.js';
 
-export class ServiceError extends Error {
-  constructor(code, message, status = 400) {
-    super(message || code);
-    this.name = 'ServiceError';
-    this.code = code;
-    this.status = status;
-  }
-}
-
 const ONLINE_THRESHOLD_MS = 300000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const PING_NODE_FIELDS = ['custom_ct', 'custom_cu', 'custom_cm', 'custom_bd', 'node_1', 'node_2', 'node_3', 'node_4'];
 const SECRET_SETTING_FIELDS = ['tg_bot_token', 'cloudflare_token', 'cf_dns_token', 'turnstile_secret_key', 'app_password'];
 const CREDENTIAL_FIELDS = ['username', 'password', 'jwt_secret'];
 const ALLOWED_HISTORY_HOURS = [0.167, 0.5, 1, 6, 12, 24, 48, 96, 168];
@@ -130,28 +114,6 @@ const CYCLE_MONTHS = Object.freeze({
   four_years: 48,
   five_years: 60
 });
-
-// Only notify MetricsBroadcaster DO when agent-relevant fields actually change
-const AGENT_FACING_SERVER_FIELDS = [
-  'collect_interval',
-  'report_interval',
-  'wss_report_interval',
-  'connection_mode',
-  'ping_mode',
-  'reset_day',
-  'interface',
-  'auto_update',
-  'custom_ct',
-  'custom_cu',
-  'custom_cm',
-  'custom_bd',
-  'node_1',
-  'node_2',
-  'node_3',
-  'node_4',
-  'rx_correction',
-  'tx_correction'
-];
 
 const HISTORY_METRIC_GROUPS = Object.freeze({
   cpu: ['cpu', 'load_avg', 'processes', 'cpu_cores'],
@@ -304,36 +266,6 @@ function isValidUUID(id) {
   return UUID_RE.test(String(id || ''));
 }
 
-function normalizeBooleanFlag(value) {
-  return value === true || value === 1 || value === '1' || value === 'true' ? '1' : '0';
-}
-
-function normalizeServerRegion(value) {
-  return String(value || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 16);
-}
-
-function sanitizeTags(tagsInput) {
-  const list = Array.isArray(tagsInput) ? tagsInput.join(',') : String(tagsInput || '');
-  return list
-    .split(',')
-    .map(tag => tag.trim().replace(/[^\p{L}\p{N} ._\-]/gu, '').slice(0, 32))
-    .filter(Boolean)
-    .filter((tag, idx, arr) => arr.indexOf(tag) === idx)
-    .slice(0, 12)
-    .join(',');
-}
-
-function mergeTagsList(existingTags, addTags, removeTags) {
-  const current = sanitizeTags(existingTags).split(',').filter(Boolean);
-  const toAdd = sanitizeTags(addTags).split(',').filter(Boolean);
-  const toRemove = new Set(sanitizeTags(removeTags).split(',').filter(Boolean));
-  const merged = [...current];
-  for (const tag of toAdd) {
-    if (!merged.includes(tag)) merged.push(tag);
-  }
-  return sanitizeTags(merged.filter(tag => !toRemove.has(tag)));
-}
-
 function toRealIpAddress(value) {
   const raw = String(value ?? '').trim();
   if (!raw) return '';
@@ -371,32 +303,6 @@ function sanitizeCspDomains(input) {
     .filter(Boolean)
     .filter((d, idx, arr) => arr.indexOf(d) === idx)
     .join(',');
-}
-
-function normalizePingNodeFields(source, fields = PING_NODE_FIELDS) {
-  const values = {};
-  for (const field of fields) {
-    if (source?.[field] === undefined) continue;
-    const rawVal = source[field] === null ? '' : source[field];
-    const result = validatePingNode(rawVal);
-    if (!result.valid) {
-      return { valid: false, field };
-    }
-    values[field] = rawVal === 0 || rawVal === '0' ? '0' : result.value;
-  }
-  return { valid: true, values };
-}
-
-function normalizeBillingFields(data = {}) {
-  const billingCycle = normalizeBillingCycle(data.billing_cycle || detectBillingCycle(data.price));
-  const autoRenewal = normalizeBooleanFlag(data.auto_renewal);
-  return {
-    price: normalizePrice(data.price),
-    billing_cycle: billingCycle,
-    auto_renewal: autoRenewal,
-    currency: normalizeCurrency(data.currency || detectCurrencySymbol(data.price) || '¥') || '¥',
-    expire_date: renewExpireDateIfNeeded(data.expire_date || '', billingCycle, autoRenewal).expire_date
-  };
 }
 
 function assertMutatePermission(principal) {
@@ -832,154 +738,6 @@ export async function getServerForHarness(env, principal, id) {
   );
 }
 
-function buildValidatedServerRowUpdate(existingRow, patch, sys) {
-  const mergedName = patch.name !== undefined ? String(patch.name || '').trim() : String(existingRow.name || '');
-  if (!mergedName || mergedName.length > 100) {
-    throw new ServiceError('invalid_server_name', 'Server name must be 1..100 characters', 400);
-  }
-
-  const rawConnMode = patch.connection_mode !== undefined ? patch.connection_mode : (existingRow.connection_mode || 'auto');
-  const effectiveConnectionMode = isWssReportConfigured(sys) ? rawConnMode : 'http';
-  const agentConfigResult = validateAgentConfigInput({
-    collect_interval: patch.collect_interval !== undefined ? patch.collect_interval : (existingRow.collect_interval ?? 0),
-    report_interval: patch.report_interval !== undefined ? patch.report_interval : (existingRow.report_interval ?? 60),
-    wss_report_interval: patch.wss_report_interval !== undefined ? patch.wss_report_interval : (existingRow.wss_report_interval ?? 2),
-    reset_day: patch.reset_day !== undefined ? patch.reset_day : (existingRow.reset_day ?? 1),
-    connection_mode: effectiveConnectionMode,
-    ping_mode: patch.ping_mode !== undefined ? patch.ping_mode : (existingRow.ping_mode || 'tcp')
-  });
-  if (!agentConfigResult.valid) {
-    throw new ServiceError('invalid_agent_config', agentConfigResult.error || 'Invalid agent configuration', 400);
-  }
-  const normalizedAgent = agentConfigResult.config;
-
-  const pingPatchSource = {};
-  for (const field of PING_NODE_FIELDS) {
-    if (patch[field] !== undefined) {
-      pingPatchSource[field] = patch[field];
-    }
-  }
-  const pingValidation = normalizePingNodeFields(pingPatchSource);
-  if (!pingValidation.valid) {
-    throw new ServiceError('invalid_ping_node', `Invalid ping node format in field "${pingValidation.field}"`, 400);
-  }
-
-  const mergedPing = {};
-  for (const field of PING_NODE_FIELDS) {
-    mergedPing[field] = Object.prototype.hasOwnProperty.call(pingValidation.values, field)
-      ? pingValidation.values[field]
-      : (existingRow[field] ?? '');
-  }
-
-  const ifaceInput = patch.interface !== undefined ? patch.interface : (existingRow.interface ?? '');
-  const ifaceResult = normalizeNetworkInterfaceFieldValue(ifaceInput);
-
-  let nextTags;
-  if (patch.tags !== undefined) {
-    nextTags = sanitizeTags(patch.tags);
-  } else if (patch.add_tags !== undefined || patch.remove_tags !== undefined) {
-    nextTags = mergeTagsList(existingRow.tags, patch.add_tags, patch.remove_tags);
-  } else {
-    nextTags = sanitizeTags(existingRow.tags);
-  }
-
-  const nextNote = patch.note !== undefined
-    ? String(patch.note || '').trim().slice(0, 500)
-    : String(existingRow.note || '');
-
-  const resolveCorrection = (patchVal, existingVal) => {
-    const candidate = patchVal !== undefined ? patchVal : existingVal;
-    if (candidate === null || candidate === undefined || candidate === '') return null;
-    if (!isValidTrafficCorrection(candidate)) {
-      throw new ServiceError('invalid_traffic_correction', 'Invalid traffic correction value', 400);
-    }
-    return Number(candidate);
-  };
-  const safeRx = resolveCorrection(patch.rx_correction, existingRow.rx_correction);
-  const safeTx = resolveCorrection(patch.tx_correction, existingRow.tx_correction);
-
-  const billing = normalizeBillingFields({
-    price: patch.price !== undefined ? patch.price : existingRow.price,
-    billing_cycle: patch.billing_cycle !== undefined ? patch.billing_cycle : existingRow.billing_cycle,
-    auto_renewal: patch.auto_renewal !== undefined ? patch.auto_renewal : existingRow.auto_renewal,
-    currency: patch.currency !== undefined ? patch.currency : existingRow.currency,
-    expire_date: patch.expire_date !== undefined ? patch.expire_date : existingRow.expire_date
-  });
-
-  const nextTrafficCalcType = ['total', 'ul', 'dl', 'max'].includes(patch.traffic_calc_type)
-    ? patch.traffic_calc_type
-    : (existingRow.traffic_calc_type || 'total');
-
-  const rawOverageAction = patch.traffic_overage_action !== undefined
-    ? patch.traffic_overage_action
-    : existingRow.traffic_overage_action;
-  const rawThrottleKbps = patch.traffic_throttle_kbps !== undefined
-    ? patch.traffic_throttle_kbps
-    : existingRow.traffic_throttle_kbps;
-  const normalizedOverage = normalizeTrafficOveragePolicy(rawOverageAction, rawThrottleKbps);
-
-  const nextRow = {
-    id: existingRow.id,
-    name: mergedName,
-    server_group: patch.server_group !== undefined ? (String(patch.server_group || '').trim().slice(0, 64) || 'Default') : (existingRow.server_group || 'Default'),
-    region: patch.region !== undefined ? normalizeServerRegion(patch.region) : normalizeServerRegion(existingRow.region),
-    tags: nextTags,
-    note: nextNote,
-    price: billing.price,
-    billing_cycle: billing.billing_cycle,
-    auto_renewal: billing.auto_renewal,
-    currency: billing.currency,
-    expire_date: billing.expire_date,
-    traffic_limit: patch.traffic_limit !== undefined ? String(patch.traffic_limit ?? '').trim() : String(existingRow.traffic_limit ?? ''),
-    traffic_calc_type: nextTrafficCalcType,
-    interface: ifaceResult,
-    reset_day: normalizedAgent.reset_day,
-    collect_interval: normalizedAgent.collect_interval,
-    report_interval: normalizedAgent.report_interval,
-    wss_report_interval: normalizedAgent.wss_report_interval,
-    connection_mode: normalizedAgent.connection_mode,
-    ping_mode: normalizedAgent.ping_mode,
-    auto_update: patch.auto_update !== undefined ? normalizeBooleanFlag(patch.auto_update) : normalizeBooleanFlag(existingRow.auto_update),
-    custom_ct: mergedPing.custom_ct,
-    custom_cu: mergedPing.custom_cu,
-    custom_cm: mergedPing.custom_cm,
-    custom_bd: mergedPing.custom_bd,
-    node_1: mergedPing.node_1,
-    node_2: mergedPing.node_2,
-    node_3: mergedPing.node_3,
-    node_4: mergedPing.node_4,
-    rx_correction: safeRx,
-    tx_correction: safeTx,
-    offline_notify_disabled: patch.offline_notify_disabled !== undefined
-      ? normalizeBooleanFlag(patch.offline_notify_disabled)
-      : normalizeBooleanFlag(existingRow.offline_notify_disabled),
-    is_hidden: patch.is_hidden !== undefined
-      ? normalizeBooleanFlag(patch.is_hidden)
-      : normalizeBooleanFlag(existingRow.is_hidden),
-    traffic_alert_percent: patch.traffic_alert_percent !== undefined
-      ? normalizePctOrNull(patch.traffic_alert_percent)
-      : normalizePctOrNull(existingRow.traffic_alert_percent),
-    traffic_overage_action: normalizedOverage.traffic_overage_action,
-    traffic_throttle_kbps: normalizedOverage.traffic_throttle_kbps
-  };
-
-  const agentConfigChanged = AGENT_FACING_SERVER_FIELDS.some(field => {
-    const before = existingRow[field] ?? '';
-    const after = nextRow[field] ?? '';
-    return String(before) !== String(after);
-  });
-
-  return { nextRow, agentConfigChanged };
-}
-
-function normalizeNetworkInterfaceFieldValue(value) {
-  const result = validateNetworkInterfaces(value);
-  if (!result.valid) {
-    throw new ServiceError('invalid_network_interface', 'Invalid network interface specification', 400);
-  }
-  return result.value;
-}
-
 function prepareServerUpdateStatement(db, nextRow) {
   return db.prepare(`
     UPDATE servers
@@ -1030,19 +788,6 @@ function prepareServerUpdateStatement(db, nextRow) {
     nextRow.traffic_throttle_kbps,
     nextRow.id
   );
-}
-
-async function runWithMissingColumnRetry(db, execFn) {
-  try {
-    return await execFn();
-  } catch (e) {
-    const msg = String(e?.message || e);
-    if (/no such column|has no column/i.test(msg)) {
-      await addServerColumns(db);
-      return await execFn();
-    }
-    throw e;
-  }
 }
 
 export async function createServerForHarness(env, ctx, principal, payload = {}, request = null) {
@@ -1141,9 +886,9 @@ export async function patchServerForHarness(env, ctx, principal, id, patch = {})
   }
 
   const sys = await loadSiteSettings(env.DB);
-  const { nextRow, agentConfigChanged } = buildValidatedServerRowUpdate(existingRow, patch, sys);
-
-  const statements = [prepareServerUpdateStatement(env.DB, nextRow)];
+  const { nextRow } = buildValidatedServerRowUpdate(existingRow, patch, sys);
+  const { statement, agentConfigChanged } = preparePartialUpdate(env.DB, existingRow, nextRow, patch, sys);
+  const statements = statement ? [statement] : [];
 
   if (patch.asset_meta !== undefined) {
     const existingMeta = await getAssetMeta(env.DB, id);
@@ -1157,7 +902,7 @@ export async function patchServerForHarness(env, ctx, principal, id, patch = {})
     }
   }
 
-  await runWithMissingColumnRetry(env.DB, () => env.DB.batch(statements));
+  if (statements.length) await runWithMissingColumnRetry(env.DB, () => env.DB.batch(statements));
   clearServersListCache();
   if (patch.asset_meta !== undefined) {
     invalidateAssetMetaCache(env.DB);
@@ -1204,54 +949,8 @@ export async function batchPatchServersForHarness(env, ctx, principal, payload =
   }
 
   await initDatabase(env.DB);
-  const [allRowsRes, assetMetaMap, sys] = await Promise.all([
-    env.DB.prepare('SELECT * FROM servers').all(),
-    patch.asset_meta !== undefined ? getAssetMetaMap(env.DB) : Promise.resolve(new Map()),
-    loadSiteSettings(env.DB)
-  ]);
-
-  const rowMap = new Map((allRowsRes?.results || []).map(r => [String(r.id), r]));
-  const statements = [];
-  const changedAgentServerIds = [];
-  const updatedIds = [];
-  const missingIds = [];
-  let needsHarnessTables = false;
-
-  for (const id of ids) {
-    const existingRow = rowMap.get(id);
-    if (!existingRow) {
-      missingIds.push(id);
-      continue;
-    }
-
-    const { nextRow, agentConfigChanged } = buildValidatedServerRowUpdate(existingRow, patch, sys);
-    statements.push(prepareServerUpdateStatement(env.DB, nextRow));
-    if (agentConfigChanged) changedAgentServerIds.push(id);
-
-    if (patch.asset_meta !== undefined) {
-      const existingMeta = assetMetaMap.get(id);
-      const mergedMeta = mergeAndValidateAssetMeta(existingMeta, patch.asset_meta);
-      if (!mergedMeta.valid) {
-        throw new ServiceError(mergedMeta.error, `Invalid asset_meta for ${id}: ${mergedMeta.error}`, 400);
-      }
-      if (!isAssetMetaEmpty(mergedMeta.meta) || (existingMeta && !isAssetMetaEmpty(existingMeta))) {
-        needsHarnessTables = true;
-        statements.push(buildAssetMetaStatement(env.DB, id, mergedMeta.meta, mergedMeta.extraJson));
-      }
-    }
-    updatedIds.push(id);
-  }
-
-  if (statements.length > 0) {
-    if (needsHarnessTables) await ensureHarnessTables(env.DB);
-    await runWithMissingColumnRetry(env.DB, () => env.DB.batch(statements));
-    clearServersListCache();
-    if (patch.asset_meta !== undefined) invalidateAssetMetaCache(env.DB);
-  }
-
-  for (const id of changedAgentServerIds) {
-    scheduleAgentConfigChanged(env, ctx, id);
-  }
+  const result = await applyServerPatches(env, ctx, ids, patch, await loadSiteSettings(env.DB));
+  const updatedIds = result.updated_ids;
 
   await auditMutation(env.DB, principal, {
     action: 'server.batch_patch',
@@ -1260,11 +959,7 @@ export async function batchPatchServersForHarness(env, ctx, principal, payload =
     summary: `Batch updated ${updatedIds.length} servers (fields: ${Object.keys(patch).join(', ')})`
   });
 
-  return {
-    updated_count: updatedIds.length,
-    updated_ids: updatedIds,
-    missing_ids: missingIds
-  };
+  return result;
 }
 
 export async function reorderServersForHarness(env, principal, payload = {}) {
@@ -1282,7 +977,7 @@ export async function reorderServersForHarness(env, principal, payload = {}) {
   }
 
   await initDatabase(env.DB);
-  const allServers = await getAllServers(env.DB, true);
+  const { results: allServers } = await env.DB.prepare('SELECT id, sort_order FROM servers ORDER BY sort_order ASC').all();
   const existingOrderedIds = allServers.map(s => String(s.id));
   const existingSet = new Set(existingOrderedIds);
 
@@ -1291,12 +986,7 @@ export async function reorderServersForHarness(env, principal, payload = {}) {
     ...existingOrderedIds.filter(id => !inputIds.includes(id))
   ];
 
-  if (finalOrder.length > 0) {
-    await env.DB.batch(finalOrder.map((id, idx) =>
-      env.DB.prepare('UPDATE servers SET sort_order = ? WHERE id = ?').bind(idx, id)
-    ));
-    clearServersListCache();
-  }
+  const changedCount = await saveChangedOrder(env.DB, finalOrder, allServers);
 
   await auditMutation(env.DB, principal, {
     action: 'server.reorder',
@@ -1305,30 +995,7 @@ export async function reorderServersForHarness(env, principal, payload = {}) {
     summary: `Reordered ${finalOrder.length} servers`
   });
 
-  return { ordered_ids: finalOrder };
-}
-
-async function batchDeleteServerIdsInternal(db, ids) {
-  const oldTableExists = Boolean(await db.prepare(
-    "SELECT name FROM sqlite_master WHERE type='table' AND name='metrics_history_old'"
-  ).first());
-
-  // Check once if metrics_history has FK constraints or if we just clean directly
-  const statements = [];
-  for (const id of ids) {
-    statements.push(db.prepare('DELETE FROM metrics_history WHERE server_id = ?').bind(id));
-    if (oldTableExists) {
-      statements.push(db.prepare('DELETE FROM metrics_history_old WHERE server_id = ?').bind(id));
-    }
-    statements.push(db.prepare('DELETE FROM servers WHERE id = ?').bind(id));
-  }
-
-  await db.batch(statements);
-  await deleteAssetMeta(db, ids);
-  for (const id of ids) {
-    await deleteServerDdnsConfig(db, id);
-  }
-  clearServersListCache();
+  return { ordered_ids: finalOrder, changed_count: changedCount };
 }
 
 export async function deleteServerForHarness(env, principal, id, { confirm } = {}) {
@@ -1344,7 +1011,7 @@ export async function deleteServerForHarness(env, principal, id, { confirm } = {
     throw new ServiceError('server_not_found', `Server ${id} not found`, 404);
   }
 
-  await batchDeleteServerIdsInternal(env.DB, [id]);
+  const affected = await deleteServers(env.DB, [id]);
   await auditMutation(env.DB, principal, {
     action: 'server.delete',
     targetType: 'server',
@@ -1352,7 +1019,7 @@ export async function deleteServerForHarness(env, principal, id, { confirm } = {
     summary: `Deleted server "${existing.name || id}"`
   });
 
-  return { deleted: true, id, name: existing.name || '' };
+  return { affected, deleted: true, id, name: existing.name || '' };
 }
 
 export async function batchDeleteServersForHarness(env, principal, { ids, confirm } = {}) {
@@ -1370,7 +1037,7 @@ export async function batchDeleteServersForHarness(env, principal, { ids, confir
   }
 
   await initDatabase(env.DB);
-  await batchDeleteServerIdsInternal(env.DB, cleanIds);
+  const affected = await deleteServers(env.DB, cleanIds);
   await auditMutation(env.DB, principal, {
     action: 'server.batch_delete',
     targetType: 'server',
@@ -1378,7 +1045,7 @@ export async function batchDeleteServersForHarness(env, principal, { ids, confir
     summary: `Batch deleted ${cleanIds.length} servers`
   });
 
-  return { deleted_count: cleanIds.length, deleted_ids: cleanIds };
+  return { affected, deleted_count: cleanIds.length, deleted_ids: cleanIds };
 }
 
 // ============================================================================

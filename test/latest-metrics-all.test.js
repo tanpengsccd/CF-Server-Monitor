@@ -1,8 +1,9 @@
+import { deleteServers } from '../src/services/serverMutations.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Miniflare } from 'miniflare';
 
-import { getLatestMetricsForAllServers } from '../src/database/schema.js';
+import { getLatestMetricsForAllServers, getLatestMetrics, getLatestTimestampsForAllServers, saveMetricsHistory, weeklyCleanup } from '../src/database/schema.js';
 import { buildHistoryId } from '../src/database/indexOptimization.js';
 import { clearAllCaches, getLatestMetricsCache, setLatestMetricsCache } from '../src/utils/cache.js';
 
@@ -230,4 +231,66 @@ test('getLatestMetricsForAllServers falls back to per-server queries when the ba
   assert.equal(result.size, 1);
   assert.equal(result.get('1').cpu, 42);
   clearAllCaches();
+});
+
+test('rotation is idempotent, reads missing hosts from the old table and cleans both partitions in chunks', async () => {
+  clearAllCaches();
+  const miniflare = createMiniflare();
+  try {
+    const db = await miniflare.getD1Database('DB');
+    await createTables(db);
+    await db.prepare('CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)').run();
+    const now = Date.UTC(2026, 0, 4);
+    const ts = now - 5000;
+    const server = { id: 'a', history_partition_id: 1, timestamp: 0 };
+    await db.prepare("INSERT INTO servers (id, history_partition_id) VALUES ('a', 1), ('b', 2)").run();
+    await db.prepare("INSERT INTO metrics_history (id, server_id, timestamp) VALUES (?, 'a', ?)").bind(buildHistoryId(1, ts), ts).run();
+    assert.equal((await weeklyCleanup(db, now)).stage, 'rotated');
+    assert.equal((await weeklyCleanup(db, now + 60000)).stage, 'already_rotated');
+    assert.equal((await getLatestMetrics(db, 'a', server)).timestamp, ts);
+    assert.equal((await getLatestTimestampsForAllServers(db)).get('a'), ts);
+    assert.equal((await getLatestMetricsForAllServers(db)).get('a').timestamp, ts);
+    assert.deepEqual(await saveMetricsHistory(db, 'a', 1, {}, '', now), { ok: true, status: 'inserted' });
+    assert.deepEqual(await saveMetricsHistory(db, 'a', 1, {}, '', now + 500), { ok: true, status: 'duplicate' });
+    assert.equal((await getLatestMetrics(db, 'a', server)).timestamp, now);
+    await db.prepare(`WITH RECURSIVE seq(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM seq WHERE n<1001)
+      INSERT INTO metrics_history_old (id, server_id, timestamp) SELECT ? + n, 'a', ? FROM seq`)
+      .bind(buildHistoryId(1, ts), ts).run();
+    await db.prepare("INSERT INTO metrics_history_old (id, server_id, timestamp) VALUES (?, 'b', ?)").bind(buildHistoryId(1, ts) - 1, ts).run();
+    let lookups = 0;
+    const observed = {
+      prepare(sql) {
+        if (sql.includes('sqlite_master')) lookups++;
+        return db.prepare(sql);
+      },
+      batch: stmts => db.batch(stmts)
+    };
+    const affected = await deleteServers(observed, ['a', 'missing']);
+    assert.equal(lookups, 1);
+    assert.deepEqual(affected, { servers: 1, metrics_history: 1, metrics_history_old: 1002 });
+    assert.equal((await db.prepare('SELECT server_id FROM metrics_history_old').first()).server_id, 'b');
+  } finally {
+    clearAllCaches();
+    await miniflare.dispose();
+  }
+});
+
+test('rotation reports the failed statement and preserves the old table when recovering', async () => {
+  const db = {
+    prepare(sql) {
+      return {
+        sql, bind() { return this; }, first: async () => null,
+        all: async () => ({ results: [{ name: 'metrics_history_old' }] })
+      };
+    },
+    async batch(statements) {
+      assert.equal(statements.some(stmt => stmt.sql.includes('DROP TABLE')), false);
+      return statements.map(stmt => stmt.sql.includes('CREATE TABLE')
+        ? { success: false, error: 'busy' } : { success: true });
+    }
+  };
+  const result = await weeklyCleanup(db);
+  assert.equal(result.success, false);
+  assert.equal(result.stage, 'create');
+  assert.equal(result.error, 'busy');
 });

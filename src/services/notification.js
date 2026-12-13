@@ -464,24 +464,50 @@ async function evaluateResourceAlertRules(stub, ruleRequests) {
   return resultMap;
 }
 
-async function fetchWithRetry(url, options, retries = NOTIFICATION_MAX_RETRIES) {
-  for (let i = 0; i < retries; i++) {
+class NotificationDeliveryError extends Error {}
+
+function deliveryFailure(error) {
+  return error instanceof NotificationDeliveryError ? error.message : '请求配置或格式错误';
+}
+
+function retryAfterMs(response, now) {
+  const raw = response?.headers?.get?.('Retry-After')?.trim();
+  if (!raw) return null;
+  if (/^\d+$/.test(raw)) return Number(raw) * 1000;
+  const date = Date.parse(raw);
+  return Number.isFinite(date) ? Math.max(0, date - now) : null;
+}
+
+export async function fetchWithRetry(url, options, retries = NOTIFICATION_MAX_RETRIES, {
+  fetchImpl = fetch, now = Date.now, random = Math.random, timeoutMs = 10000,
+  sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+} = {}) {
+  const deadline = now() + timeoutMs;
+  let failure = 'network';
+  for (let attempt = 0; attempt < retries && now() < deadline; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(0, deadline - now()));
+    let response;
     try {
-      const response = await fetch(url, options);
-      if (response.ok) return response;
-      
-      if (i < retries - 1) {
-        await new Promise(resolve => setTimeout(resolve, NOTIFICATION_RETRY_DELAY_MS));
-      }
-    } catch (e) {
-      if (i < retries - 1) {
-        await new Promise(resolve => setTimeout(resolve, NOTIFICATION_RETRY_DELAY_MS));
-      } else {
-        throw e;
-      }
+      response = await fetchImpl(url, { ...options, signal: controller.signal });
+    } catch {
+      failure = controller.signal.aborted ? 'timeout' : 'network';
+    } finally {
+      clearTimeout(timer);
     }
+    if (response?.ok) return response;
+    if (response) {
+      failure = 'HTTP ' + response.status;
+      response.body?.cancel?.().catch(() => {});
+      if (response.status !== 429 && response.status < 500) break;
+    }
+    if (attempt + 1 >= retries) break;
+    const delay = retryAfterMs(response, now()) ??
+      Math.ceil(NOTIFICATION_RETRY_DELAY_MS * 2 ** attempt * (0.75 + random() * 0.5));
+    if (now() + delay >= deadline) break;
+    await sleep(delay);
   }
-  throw new Error('Max retries exceeded');
+  throw new NotificationDeliveryError(failure);
 }
 
 function stripMarkdown(value) {
@@ -973,7 +999,7 @@ async function sendSmtpNotification(settings, context, formattedMsg) {
   try {
     config = parseSmtpNotificationConfig(settings.tg_bot_token);
   } catch (e) {
-    return `SMTP 通知配置错误: ${e.message}`;
+    return `SMTP 通知配置错误: ${e instanceof TypeError || e instanceof URIError ? '地址格式错误' : e.message}`;
   }
   try {
     // 动态导入：cloudflare-smtp 依赖 cloudflare:sockets，仅在运行时（Workers）加载
@@ -994,7 +1020,7 @@ async function sendSmtpNotification(settings, context, formattedMsg) {
     ));
     return;
   } catch (e) {
-    return `SMTP 邮件通知发送失败: ${e.message}`;
+    return `SMTP 邮件通知发送失败，请检查连接与认证`;
   }
 }
 
@@ -1010,7 +1036,7 @@ export async function sendNotification(settings, msg, notificationContext = {}) 
       await sendCustomWebhookNotification(settings, context);
       return;
     } catch (e) {
-      return "自定义 Webhook 通知发送失败: " + e.message;
+      return "自定义 Webhook 通知发送失败: " + deliveryFailure(e);
     }
   }
 
@@ -1047,7 +1073,7 @@ export async function sendNotification(settings, msg, notificationContext = {}) 
         body: JSON.stringify(body)
       });
     } catch (e) {
-      return "OneBot 通知发送失败: " + e.message;
+      return "OneBot 通知发送失败: " + deliveryFailure(e);
     }
   }else if(settings.tg_bot_token.includes("open.feishu.cn")) {
     // 飞书机器人 Webhook
@@ -1065,7 +1091,7 @@ export async function sendNotification(settings, msg, notificationContext = {}) 
         })
       });
     } catch (e) {
-      return "飞书通知发送失败: " + e.message;
+      return "飞书通知发送失败: " + deliveryFailure(e);
     }
   }else if(settings.tg_bot_token.includes("oapi.dingtalk.com") || settings.tg_bot_token.includes("api.dingtalk.com")) {
     // 钉钉机器人 Webhook
@@ -1079,7 +1105,7 @@ export async function sendNotification(settings, msg, notificationContext = {}) 
         })
       });
     } catch (e) {
-      return "钉钉通知发送失败: " + e.message;
+      return "钉钉通知发送失败: " + deliveryFailure(e);
     }
   }else if(settings.tg_bot_token.includes("https://api.day.app/") || settings.tg_bot_token.indexOf("bark:") == 0) {
     let barkUrl = settings.tg_bot_token;
@@ -1097,7 +1123,7 @@ export async function sendNotification(settings, msg, notificationContext = {}) 
         })
       });
     } catch (e) {
-      return "Bark通知发送失败: " + e.message;
+      return "Bark通知发送失败: " + deliveryFailure(e);
     }
   }else if(settings.tg_bot_token.includes("https://qyapi.weixin.qq.com")){
     try {
@@ -1112,7 +1138,7 @@ export async function sendNotification(settings, msg, notificationContext = {}) 
         })
       });
     } catch (e) {
-      return "企业微信通知发送失败: " + e.message;
+      return "企业微信通知发送失败: " + deliveryFailure(e);
     }
   // Server 酱（支持 Max / Server酱³ / Turbo SendKey、官方推送 URL 及 server: 前缀）
   }else if(isServerChanNotificationTarget(settings.tg_bot_token)) {
@@ -1151,7 +1177,7 @@ export async function sendNotification(settings, msg, notificationContext = {}) 
         })
       });
     } catch (e) {
-      return "WxPusher通知发送失败: " + e.message;
+      return "WxPusher通知发送失败: " + deliveryFailure(e);
     }
   }else if(settings.tg_bot_token.includes("/message?token=")) {
     try {
@@ -1168,7 +1194,7 @@ export async function sendNotification(settings, msg, notificationContext = {}) 
         })
       });
     } catch (e) {
-      return "Gotify通知发送失败: " + e.message;
+      return "Gotify通知发送失败: " + deliveryFailure(e);
     }
   }else if(settings.tg_chat_id) {
     // Telegram Bot (最后 fallback，通过 chat_id 判断)
@@ -1182,7 +1208,7 @@ export async function sendNotification(settings, msg, notificationContext = {}) 
         })
       });
     } catch (e) {
-      return "Telegram 通知发送失败: " + e.message;
+      return "Telegram 通知发送失败: " + deliveryFailure(e);
     }
   }else {
     return "未知的通知方式";

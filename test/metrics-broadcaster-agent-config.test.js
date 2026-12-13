@@ -1509,3 +1509,103 @@ test('WSS history persistence keeps samples received during a D1 flush for the n
     Date.now = originalNow;
   }
 });
+test('WSS retains aggregate and watermark across failed insert, then accepts a same-owner duplicate', async () => {
+  let failure = 'database busy';
+  let owner = 'other';
+  const db = { prepare: () => ({
+    bind() { return this; },
+    run: async () => { throw new Error(failure); },
+    first: async () => ({ server_id: owner })
+  }) };
+  const broadcaster = makeBroadcaster([], { DB: db });
+  let attachment = {};
+  const ws = { deserializeAttachment: () => attachment, serializeAttachment: next => { attachment = next; } };
+  const payload = { serverId: 'host', historyPartitionId: 1, timestamp: Date.now(), metrics: { cpu: 5 } };
+  const write = () => broadcaster._persistAgentHistoryIfDue(ws, attachment, payload);
+  await assert.rejects(write(), /retryable_error/);
+  const state = broadcaster.agentHistoryWrites.get('host');
+  assert.equal(state.lastD1WriteTs, undefined);
+  assert.equal(state.pendingHistoryAggregate.avg.cpu.sum, 5);
+  failure = 'UNIQUE constraint failed: metrics_history.id';
+  await assert.rejects(write(), /permanent_error/);
+  assert.equal(state.pendingHistoryAggregate.avg.cpu.count, 2);
+  assert.equal(attachment.lastD1WriteTs, undefined);
+  owner = 'host';
+  assert.equal((await write()).persisted, true);
+  assert.ok(attachment.lastD1WriteTs);
+  assert.equal(state.pendingHistoryAggregate, undefined);
+  assert.equal((await write()).persisted, false);
+});
+
+test('snapshot load shares reads, retries on failure and keeps later changes dirty while saving', async () => {
+  const broadcaster = makeBroadcaster();
+  const storage = broadcaster.state.storage;
+  let reads = 0;
+  storage.get = async () => {
+    if (++reads === 1) throw new Error('busy');
+    return { windows: [] };
+  };
+  await Promise.all([broadcaster._ensureResourceAlertSnapshotLoaded(), broadcaster._ensureResourceAlertSnapshotLoaded()]);
+  assert.equal(reads, 1);
+  assert.equal(broadcaster.resourceAlertSnapshotLoaded, false);
+  await broadcaster._ensureResourceAlertSnapshotLoaded();
+  assert.equal(reads, 2);
+  const minute = Math.floor(Date.now() / 60000) * 60000;
+  let release;
+  storage.put = () => new Promise(resolve => { release = resolve; });
+  const add = (offset, cpu) => broadcaster._cacheResourceAlertSamples([{
+    serverId: 'host', samples: [{ ts: minute + offset, payload: { cpu } }]
+  }], minute + 5000);
+  const first = add(1000, 10);
+  await add(3000, 30);
+  await add(2000, 20);
+  release();
+  await first;
+  assert.equal(broadcaster.resourceAlertWindows.get('host').samples[0].cpu, 30);
+  assert.equal(broadcaster.resourceAlertSnapshotDirty, true);
+  storage.put = async (_, value) => assert.equal(value.windows[0].samples[0].cpu, 30);
+  await broadcaster._persistResourceAlertSnapshotIfNeeded(minute + 6000, true);
+  assert.equal(broadcaster.resourceAlertSnapshotDirty, false);
+});
+
+test('batched config change reloads connected targets once and preserves per-socket schemas', async () => {
+  const sent = [];
+  const sockets = [3, 7, 7].map((configSchema, i) => ({
+    deserializeAttachment: () => ({
+      kind: 'agent-report', authenticated: true, serverId: 'server-' + i, configSchema
+    }),
+    send: data => sent.push(JSON.parse(data).config_schema)
+  }));
+  const settingsDb = makeSettingsDb({ wss_report_enabled: 'true' });
+  let queries = 0;
+  const db = {
+    prepare(sql) {
+      if (!sql.includes('FROM servers')) return settingsDb.prepare(sql);
+      queries++;
+      return { bind(...ids) {
+        assert.deepEqual(ids, ['server-0', 'server-1']);
+        return { all: async () => ({ results: ids.map(id => ({ id, report_interval: 30 })) }) };
+      } };
+    }
+  };
+  const broadcaster = makeBroadcaster(sockets, { DB: db });
+  const response = await broadcaster.fetch(new Request('http://internal/agent-config-changed', {
+    method: 'POST', body: JSON.stringify({ serverIds: ['server-0', 'server-1', 'server-1', 'offline'] })
+  }));
+  assert.equal(response.status, 200);
+  assert.equal(queries, 1);
+  assert.deepEqual(sent, [3, 7]);
+  clearSiteSettingsCache();
+});
+
+test('disconnect after D1 commit does not requeue an already persisted aggregate', async () => {
+  const broadcaster = makeBroadcaster([], { DB: makeSettingsDb({}) });
+  const ws = { deserializeAttachment() { throw new Error('closed'); } };
+  const result = await broadcaster._persistAgentHistoryIfDue(ws, {}, {
+    serverId: 'disconnected', historyPartitionId: 1, timestamp: Date.now(), metrics: { cpu: 11 }
+  });
+  assert.equal(result.persisted, true);
+  const state = broadcaster.agentHistoryWrites.get('disconnected');
+  assert.ok(state.lastD1WriteTs);
+  assert.equal(state.pendingHistoryAggregate, undefined);
+});
