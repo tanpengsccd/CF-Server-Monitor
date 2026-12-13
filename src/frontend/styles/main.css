@@ -5273,12 +5273,20 @@ body.mikus-theme .mikus-stats-mascot-img {
 
     .tabs{
         width: 100%;
-        justify-content: space-between;
+        flex-wrap: wrap;
+        justify-content: flex-start;
+        gap: 4px;
     }
 
     .btn, .tab-btn{
         padding: 8px 5px;
         font-size: 11px;
+    }
+
+    .tab-btn{
+        white-space: nowrap;
+        padding: 7px 9px;
+        font-size: 12px;
     }
     
     .tab-btn::before{
@@ -5686,4 +5694,13 @@ html:has(.modal-overlay.active, .theme-config-overlay), body:has(.modal-overlay.
     .modal-dialog .cmd-output-wrapper { display: flex; min-width: 0; align-items: flex-start; }
     .login-overlay .login-container { width: min(368px, 96vw); max-width: 96vw; padding: 16px 9px; }
     .settings-section .form-input, .settings-section .form-select { max-width: 100%; }
+    .host-name { flex-wrap: wrap; }
+    .host-name > .prompt, .host-name > span:last-child { white-space: nowrap; flex-shrink: 0; }
+}
+@media (max-width: 420px) {
+    .terminal-header { padding: 8px 8px; gap: 6px; flex-wrap: wrap; }
+    .terminal-header-controls { gap: 4px; flex-wrap: wrap; justify-content: flex-end; max-width: 100%; }
+    .lang-select { min-width: 72px; max-width: 96px; padding-left: 20px; padding-right: 16px; }
+    .theme-btn { min-width: 26px; width: 26px; height: 26px; padding: 0; }
+    .admin-link-header, .theme-config-btn { padding: 5px 7px; min-width: 30px; justify-content: center; }
 }
