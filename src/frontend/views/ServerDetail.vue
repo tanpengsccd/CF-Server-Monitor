@@ -1304,6 +1304,7 @@ const loadAllHistory = async (hours, chartsAvailable = Promise.resolve()) => {
       syncProbeChartVisibility()
     } else {
       for (const chart of Object.values(charts)) {
+        if (!chart) continue
         for (const dataset of chart.data.datasets) dataset.data = []
       }
       for (const value of [...Object.values(avgPingRefs), ...Object.values(avgLossRefs)]) value.value = null

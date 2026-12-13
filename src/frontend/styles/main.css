@@ -5676,7 +5676,7 @@ html:has(.modal-overlay.active, .theme-config-overlay), body:has(.modal-overlay.
 .settings-save-bar { flex-wrap: wrap; }
 .settings-save-bar strong { color: var(--accent-yellow); font-size: 12px; }
 @media (max-width: 720px) {
-    .settings-grid, .servers-grid, .charts-grid { grid-template-columns: minmax(0,1fr); }
+    .settings-grid, .servers-grid, .charts-container, .charts-grid { grid-template-columns: minmax(0,1fr); }
     .settings-grid > *, .server-card, .card-meta, .toolbar-select-wrapper > *,
     .server-identity, .chart-card, .host-card, .login-container { min-width: 0; max-width: 100%; }
     .settings-section, .main-panel, .server-card, .chart-card, .host-card { overflow-wrap: anywhere; }

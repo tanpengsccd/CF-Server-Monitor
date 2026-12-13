@@ -1204,6 +1204,8 @@ const resetAdminContext = () => {
   deletionTargets.value = []
   showBatchEditModal.value = false
   showAutoDiscoveryModal.value = false
+  resetOperations()
+  saving.value = false
   d1UsageResult.value = null
   notificationDraft.value = null
   usageError.value = ''
@@ -1597,9 +1599,9 @@ const saveSettings = async () => {
       saveResult.value = { success: false, error: getMessage(result.error) || 'fail' }
     }
   } catch (e) {
-    saveResult.value = { success: false, error: e.message }
+    if (generation === siteGeneration) saveResult.value = { success: false, error: e.message }
   } finally {
-    saving.value = false
+    if (generation === siteGeneration) saving.value = false
   }
 }
 
@@ -2228,7 +2230,7 @@ const confirmBatchDelete = async () => {
 
 const {
   batchEditForm, batchEditEnabled, showBatchEditModal, batchEditing, receipt, sorting,
-  openBatchEditModal, closeBatchEditModal, saveBatchEdit, handleDragStart, handleDrop, moveServer, getSelectedServerRows
+  openBatchEditModal, closeBatchEditModal, saveBatchEdit, handleDragStart, handleDrop, moveServer, getSelectedServerRows, resetOperations
 } = useServerOperations({
   servers, selectedServers, createEditFormFromServer, buildEditPayloadFromForm,
   trans, alertMessage, adminApiForSite, loadServers, context: () => siteGeneration

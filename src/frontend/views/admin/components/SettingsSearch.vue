@@ -67,7 +67,7 @@ function move(delta) {
 }
 function shortcut(event) {
   if ((!event.ctrlKey && !event.metaKey) || event.key.toLowerCase() !== 'k') return
-  if (event.target.closest('input,textarea,[contenteditable=true]') || document.querySelector('.modal-overlay.active')) return
+  if (event.target?.closest?.('input,textarea,[contenteditable=true]') || document.querySelector('.modal-overlay.active, .theme-config-overlay')) return
   event.preventDefault()
   open()
 }

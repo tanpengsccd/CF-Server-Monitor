@@ -231,3 +231,35 @@ test('theme listeners are removable and leaving the Vue scope releases remaining
     await vite.close()
   }
 })
+
+test('in-flight http request aborts immediately when caller signal aborts', async () => {
+  const vite = await createServer({ configFile: false, appType: 'custom', logLevel: 'silent', server: { middlewareMode: true } })
+  const originalWindow = globalThis.window
+  const originalLocalStorage = globalThis.localStorage
+  const originalFetch = globalThis.fetch
+  try {
+    globalThis.window = { __APP_API_BASES__: ['https://example.com'], location: { origin: 'https://example.com' } }
+    globalThis.localStorage = { getItem: () => '', setItem() {}, removeItem() {} }
+    let observedSignal = null
+    globalThis.fetch = (_url, init) => new Promise((_resolve, reject) => {
+      observedSignal = init.signal
+      init.signal.addEventListener('abort', () => {
+        const err = new Error('Aborted')
+        err.name = 'AbortError'
+        reject(err)
+      })
+    })
+    const { http } = await vite.ssrLoadModule('/src/frontend/utils/http.js')
+    const controller = new AbortController()
+    const pending = http.getByIndex('/api/servers', 0, { signal: controller.signal, timeoutMs: 15000, autoRedirect: false })
+    controller.abort()
+    const result = await pending
+    assert.equal(observedSignal.aborted, true)
+    assert.equal(result.timeout, true)
+  } finally {
+    globalThis.fetch = originalFetch
+    globalThis.localStorage = originalLocalStorage
+    globalThis.window = originalWindow
+    await vite.close()
+  }
+})

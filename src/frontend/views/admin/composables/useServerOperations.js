@@ -102,7 +102,7 @@ export function useServerOperations({ servers, selectedServers, createEditFormFr
         await loadServers()
       }
     } finally {
-      batchEditing.value = false
+      if (current()) batchEditing.value = false
     }
   }
 
@@ -131,11 +131,17 @@ export function useServerOperations({ servers, selectedServers, createEditFormFr
       else await loadServers()
       alertMessage.value = '排序保存失败，已恢复原顺序'
     } finally {
-      sorting.value = false
+      if (context() === generation) sorting.value = false
     }
+  }
+  const resetOperations = () => {
+    batchEditing.value = false
+    sorting.value = false
+    receipt.value = []
+    dragged = null
   }
   return {
     batchEditForm, batchEditEnabled, showBatchEditModal, batchEditing, receipt, sorting,
-    openBatchEditModal, closeBatchEditModal, saveBatchEdit, handleDragStart, handleDrop, moveServer, getSelectedServerRows
+    openBatchEditModal, closeBatchEditModal, saveBatchEdit, handleDragStart, handleDrop, moveServer, getSelectedServerRows, resetOperations
   }
 }

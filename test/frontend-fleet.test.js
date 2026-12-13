@@ -80,3 +80,74 @@ test('chart data preserves real zero while disabled and missing samples remain g
   updateChartDataset(chart, 0, [false, null, 0, 1].map((cpu, timestamp) => ({ cpu, timestamp })), fieldAccessor('cpu', true))
   assert.deepEqual(chart.data.datasets[0].data.map(point => point.y), [null, null, 0, 1])
 })
+
+import { readFileSync } from 'node:fs'
+import { effectScope, ref } from 'vue'
+import { useReportCheck } from '../src/frontend/views/admin/composables/useReportCheck.js'
+
+test('responsive CSS guards min-width 980px, scroll-locks modals and constrains detail charts', () => {
+  const css = readFileSync(new URL('../src/frontend/styles/main.css', import.meta.url), 'utf8')
+  assert.match(css, /@media \(min-width: 721px\)\s*\{\s*\.terminal-table\s*\{\s*min-width:\s*980px;\s*\}\s*\}/)
+  assert.match(css, /html:has\(\.modal-overlay\.active,\s*\.theme-config-overlay\),\s*body:has\(\.modal-overlay\.active,\s*\.theme-config-overlay\)\s*\{\s*overflow:\s*hidden;\s*\}/)
+  assert.match(css, /\.settings-grid,\s*\.servers-grid,\s*\.charts-container/)
+
+  const app = readFileSync(new URL('../src/frontend/App.vue', import.meta.url), 'utf8')
+  assert.match(app, /\(Number\(getComputedStyle\(a\)\.zIndex\)\s*\|\|\s*0\)\s*-\s*\(Number\(getComputedStyle\(b\)\.zIndex\)\s*\|\|\s*0\)/)
+
+  const settings = readFileSync(new URL('../src/frontend/views/admin/components/SettingsPanel.vue', import.meta.url), 'utf8')
+  assert.match(settings, /<details[^>]*@toggle="dnsOpen = \$event\.target\.open"[\s\S]*<CloudflareDdnsSection v-if="dnsOpen"/)
+})
+
+test('useReportCheck checks at most twice, confirms first report and cancels on site switch', async t => {
+  const timers = []
+  const origSet = globalThis.setTimeout
+  const origClear = globalThis.clearTimeout
+  globalThis.setTimeout = (fn, delay) => {
+    const entry = { fn, delay, cleared: false }
+    timers.push(entry)
+    return entry
+  }
+  globalThis.clearTimeout = entry => { if (entry) entry.cleared = true }
+  t.after(() => {
+    globalThis.setTimeout = origSet
+    globalThis.clearTimeout = origClear
+  })
+
+  const scope = effectScope()
+  t.after(() => scope.stop())
+
+  const servers = ref([{ id: 's1', name: 'hk-01', last_updated: 1000 }])
+  const manualOpen = ref(true)
+  const discoveryOpen = ref(false)
+  const site = ref(0)
+  let loads = 0
+  const check = scope.run(() => useReportCheck(servers, async () => { loads++ }, manualOpen, discoveryOpen, site))
+
+  check.start('s1', 'hk-01', 10)
+  assert.equal(check.copied.value, true)
+  assert.match(check.status.value, /等待首次上报/)
+  assert.equal(timers.length, 1)
+  assert.equal(timers[0].delay, 10000)
+
+  await timers[0].fn()
+  assert.equal(loads, 1)
+  assert.equal(timers.length, 2)
+
+  await timers[1].fn()
+  assert.equal(loads, 2)
+  assert.equal(timers.length, 2)
+  assert.match(check.status.value, /暂未确认上报/)
+
+  // First report arrives on check #1
+  check.start('s1', 'hk-01', 10)
+  servers.value = [{ id: 's1', name: 'hk-01', last_updated: 5000 }]
+  await timers.at(-1).fn()
+  assert.match(check.status.value, /已收到上报.*hk-01/)
+
+  // Site switch cancels pending timer and resets copied flag
+  check.start('s1', 'hk-01', 10)
+  const pendingTimer = timers.at(-1)
+  site.value = 1
+  assert.equal(pendingTimer.cleared, true)
+  assert.equal(check.status.value, '')
+})
