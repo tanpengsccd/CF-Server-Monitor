@@ -25,7 +25,6 @@ TRAFFIC_DATA_FILE="${CONFIG_DIR}/traffic.dat"
 LOG_FILE="/var/log/cf-probe.log"
 TEMP_DIR="/tmp/cf-probe"
 MAX_TRAFFIC_CORRECTION_GB=1000000
-AUTO_UPDATE_DELAY_SECONDS=60
 
 print_banner() {
     echo -e "${CYAN}╔═════════════════════════════════════╗${NC}"
@@ -172,11 +171,14 @@ create_script() {
 
     mkdir -p /usr/local/bin
 
-    cat << 'PROBE_EOF' | sed "s|__AGENT_VERSION__|${AGENT_VERSION}|g" > "${SCRIPT_FILE}"
+    local staged
+    staged=$(mktemp "${SCRIPT_FILE}.XXXXXX") || error "无法创建探针临时文件"
+    if ! cat << 'PROBE_EOF' | sed "s|__AGENT_VERSION__|${AGENT_VERSION}|g" > "$staged"
 #!/bin/bash
 set -u
 
 AGENT_VERSION="__AGENT_VERSION__"
+AUTO_UPDATE_DELAY_SECONDS=60
 CONFIG_DIR="/Library/Application Support/cf-probe"
 CONFIG_FILE="${CONFIG_DIR}/config.conf"
 TRAFFIC_DATA_FILE="${CONFIG_DIR}/traffic.dat"
@@ -336,11 +338,21 @@ schedule_agent_update() {
         log_warn_debug "Auto update skipped: invalid WORKER_URL=${WORKER_URL}"
         return 1
     fi
+    local update_cmd
+    update_cmd='
+        sleep "$3" || exit 1
+        tmp=$(mktemp "$2/cf-probe-update.XXXXXX") || exit 1
+        trap "rm -f \"\$tmp\"" EXIT
+        curl -fsSL --connect-timeout 5 -m 30 "$1" -o "$tmp" &&
+            [ -s "$tmp" ] && grep -qx "PROBE_EOF" "$tmp" &&
+            [ "$(tail -n 1 "$tmp")" = esac ] &&
+            /bin/bash -n "$tmp" && /bin/bash "$tmp" install
+    '
     log_debug "Auto update requested: install_url=${install_url}"
     log_debug "Auto update temp dir: ${update_tmp_dir}"
     printf '%s\n' "$now" > "$lock_file" 2>/dev/null || true
 
-    nohup /bin/bash -c 'sleep "$3"; tmp="$2/cf-probe-auto-update.$$"; rm -f "$tmp"; if curl -fsSL --connect-timeout 5 -m 30 "$1" -o "$tmp"; then /bin/bash "$tmp" install; fi; rm -f "$tmp"' _ "$install_url" "$update_tmp_dir" "$AUTO_UPDATE_DELAY_SECONDS" >/dev/null 2>&1 &
+    nohup /bin/bash -c "$update_cmd" _ "$install_url" "$update_tmp_dir" "$AUTO_UPDATE_DELAY_SECONDS" >/dev/null 2>&1 &
     log_info "Auto update scheduled after ${AUTO_UPDATE_DELAY_SECONDS}s"
     return 0
 }
@@ -502,9 +514,9 @@ apply_remote_config() {
         ACTIVE_INTERVAL="$REPORT_INTERVAL"
         [ "$COLLECT_INTERVAL" -gt 0 ] && ACTIVE_INTERVAL="$COLLECT_INTERVAL"
         NET_STAT=$(get_net_bytes)
-        RX_PREV=$(echo "${NET_STAT}" | awk '{print $1}'); RX_PREV=${RX_PREV:-0}
-        TX_PREV=$(echo "${NET_STAT}" | awk '{print $2}'); TX_PREV=${TX_PREV:-0}
-        PREV_LOOP_TIME=$(date +%s)
+        RX_PREV=${NET_STAT%% *}; RX_PREV=${RX_PREV:-0}
+        TX_PREV=${NET_STAT##* }; TX_PREV=${TX_PREV:-0}
+        PREV_LOOP_CS=$LOOP_START_CS
         log_info "Dynamic configuration applied: md5=${CONFIG_MD5} interface=${INTERFACE:-auto} ct=${CT_NODE:-} cu=${CU_NODE:-} cm=${CM_NODE:-} bd=${BD_NODE:-}"
 
         if kill -0 "$WORKER_PID" 2>/dev/null; then
@@ -515,12 +527,6 @@ apply_remote_config() {
         rm -f "${TEMP_DIR}/.cf_probe_"* 2>/dev/null || true
         run_network_worker &
         WORKER_PID=$!
-
-        if [ "$COLLECT_INTERVAL" -gt 0 ]; then
-            SAMPLES_JSON=""
-            SAMPLE_COUNT=0
-        fi
-        LAST_REPORT_TIME=0
     fi
 
     if [ -n "$new_rx_corr" ] || [ -n "$new_tx_corr" ]; then
@@ -627,13 +633,6 @@ json_probe_value() {
     else
         printf '"%s"' "$(escape_json "$value")"
     fi
-}
-
-safe_div() {
-    local num="${1:-0}"
-    local den="${2:-0}"
-    local def="${3:-0}"
-    if [ "${den}" -eq 0 ]; then echo "${def}"; else echo $(( num / den )); fi
 }
 
 get_net_bytes() {
@@ -803,134 +802,55 @@ EOF
 }
 
 get_cpu_stat() {
-    local cpu_ticks
-    cpu_ticks=$(sysctl -n kern.cp_time 2>/dev/null || echo "")
-    if [ -n "$cpu_ticks" ]; then
-        local user nice sys intr idle total
-        user=$(echo "$cpu_ticks" | awk '{print $1}')
-        nice=$(echo "$cpu_ticks" | awk '{print $2}')
-        sys=$(echo "$cpu_ticks" | awk '{print $3}')
-        intr=$(echo "$cpu_ticks" | awk '{print $4}')
-        idle=$(echo "$cpu_ticks" | awk '{print $5}')
+    local ticks user nice sys intr idle total delta
+    ticks=$(sysctl -n kern.cp_time 2>/dev/null || true)
+    if [ -n "$ticks" ]; then
+        read -r user nice sys intr idle <<EOF
+$ticks
+EOF
         total=$((user + nice + sys + intr + idle))
-        local prev_file="/tmp/cf-probe/.cf_cpu_prev"
-        local prev_total=0 prev_idle=0
-        if [ -f "$prev_file" ]; then
-            local prev=$(cat "$prev_file" 2>/dev/null || echo "0 0")
-            prev_total=${prev%% *}
-            prev_idle=${prev##* }
+        delta=$((total - PREV_CPU_TOTAL))
+        CPU="0.00"
+        if [ "$delta" -gt 0 ]; then
+            printf -v CPU '%.2f' "$(((delta - idle + PREV_CPU_IDLE) * 100 / delta))"
         fi
-        mkdir -p /tmp/cf-probe 2>/dev/null || true
-        echo "$total $idle" > "${prev_file}.tmp" && mv "${prev_file}.tmp" "$prev_file" 2>/dev/null || true
-        local diff_total=$((total - prev_total))
-        local diff_idle=$((idle - prev_idle))
-        if [ "$diff_total" -gt 0 ]; then
-            local usage=$(( (diff_total - diff_idle) * 100 / diff_total ))
-            printf "%.2f\n" "$usage"
-        else
-            echo "0.00"
-        fi
+        PREV_CPU_TOTAL=$total
+        PREV_CPU_IDLE=$idle
     else
-        top -l 1 -n 0 2>/dev/null | grep "CPU usage" | tail -1 | awk '{
-            split($3, user, "%");
-            split($5, sys, "%");
-            total = user[1] + sys[1];
-            printf "%.2f\n", total
-        }' || echo "0.00"
+        CPU=$(top -l 1 -n 0 2>/dev/null | awk '/CPU usage/ {printf "%.2f", $3 + $5; exit}')
+        CPU=${CPU:-0.00}
     fi
 }
 
 get_memory_stats() {
-    local mem_total_bytes page_size free_pages active_pages inactive_pages wired_pages speculative_pages
-    
-    mem_total_bytes=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
-    mem_total_bytes=${mem_total_bytes:-0}
-    
-    page_size=$(sysctl -n hw.pagesize 2>/dev/null || echo "")
-    if [ -z "${page_size:-}" ]; then
-        page_size=$(vm_stat 2>/dev/null | grep "page size of" | awk '{print $8}')
-    fi
-    page_size=${page_size:-4096}
-    
-    local vm_stat_output
-    vm_stat_output=$(vm_stat 2>/dev/null)
-    
-    free_pages=$(echo "${vm_stat_output}" | grep "Pages free:" | awk '{print $3}' | tr -d '.')
-    free_pages=${free_pages:-0}
-    
-    active_pages=$(echo "${vm_stat_output}" | grep "Pages active:" | awk '{print $3}' | tr -d '.')
-    active_pages=${active_pages:-0}
-    
-    inactive_pages=$(echo "${vm_stat_output}" | grep "Pages inactive:" | awk '{print $3}' | tr -d '.')
-    inactive_pages=${inactive_pages:-0}
-    
-    wired_pages=$(echo "${vm_stat_output}" | grep "Pages wired down:" | awk '{print $4}' | tr -d '.')
-    wired_pages=${wired_pages:-0}
-    
-    speculative_pages=$(echo "${vm_stat_output}" | grep "Pages speculative:" | awk '{print $3}' | tr -d '.')
-    speculative_pages=${speculative_pages:-0}
-    
-    local ram_total=$((mem_total_bytes / 1024 / 1024))
-    local avail_pages=$((free_pages + inactive_pages + speculative_pages))
-    local avail_bytes=$((avail_pages * page_size))
-    local ram_used=$(((mem_total_bytes - avail_bytes) / 1024 / 1024))
-    
-    [ "${ram_used}" -lt 0 ] && ram_used=0
-    
-    echo "${ram_total} ${ram_used}"
+    vm_stat 2>/dev/null | awk -v total="$MEM_TOTAL_BYTES" -v page="$PAGE_SIZE" '
+        /page size of/ && !page { page=$8 }
+        /^Pages (free|inactive|speculative):/ { available+=$3 }
+        END {
+            used=total-available*(page ? page : 4096)
+            print int((used>0 ? used : 0)/1048576)
+        }
+    '
 }
 
 get_swap_stats() {
-    local swap_usage
-    swap_usage=$(sysctl vm.swapusage 2>/dev/null || echo "")
-    
-    local swap_total=0
-    local swap_used=0
-    
-    if [ -n "${swap_usage}" ]; then
-        swap_total=$(echo "${swap_usage}" | awk '
-            /total =/ {
-                for (i=1; i<=NF; i++) {
-                    if ($i == "=") {
-                        val = $(i+1);
-                        suffix = substr(val, length(val));
-                        num = substr(val, 1, length(val)-1) + 0;
-                        if (suffix == "G") num = num * 1024;
-                        printf "%.0f", num;
-                        exit;
-                    }
-                }
+    sysctl vm.swapusage 2>/dev/null | awk '
+        function mb(value) { return value * (value ~ /G$/ ? 1024 : 1) }
+        {
+            for (i=1; i<=NF-2; i++) {
+                if ($i == "total") total=mb($(i+2))
+                if ($i == "used") used=mb($(i+2))
             }
-        ')
-        swap_total=${swap_total:-0}
-        
-        swap_used=$(echo "${swap_usage}" | awk '
-            /used =/ {
-                for (i=1; i<=NF; i++) {
-                    if ($i == "=") {
-                        val = $(i+1);
-                        suffix = substr(val, length(val));
-                        num = substr(val, 1, length(val)-1) + 0;
-                        if (suffix == "G") num = num * 1024;
-                        printf "%.0f", num;
-                        exit;
-                    }
-                }
-            }
-        ')
-        swap_used=${swap_used:-0}
-    fi
-    
-    echo "${swap_total} ${swap_used}"
+        }
+        END { printf "%.0f %.0f\n", total, used }
+    '
 }
 
 get_gpu_metrics() {
     local gpu_usage="null"
-    local gpu_names=""
+    local gpu_names="$GPU_NAMES"
     local gpu_info_array=null
     local gpu_count=0
-
-    gpu_names=$(system_profiler SPDisplaysDataType 2>/dev/null | awk -F': ' '/Chipset Model/{print $2}' | awk 'NF' || true)
 
     if [ -n "${gpu_names}" ]; then
         if [ "$(id -u)" = "0" ] && command -v powermetrics >/dev/null 2>&1; then
@@ -1221,10 +1141,12 @@ wait_for_network
 echo "[INFO] Network ready, proceeding with initialization..."
 
 NET_STAT=$(get_net_bytes)
-RX_PREV=$(echo "${NET_STAT}" | awk '{print $1}'); RX_PREV=${RX_PREV:-0}
-TX_PREV=$(echo "${NET_STAT}" | awk '{print $2}'); TX_PREV=${TX_PREV:-0}
+RX_PREV=${NET_STAT%% *}; RX_PREV=${RX_PREV:-0}
+TX_PREV=${NET_STAT##* }; TX_PREV=${TX_PREV:-0}
 
-PREV_LOOP_TIME=$(date +%s)
+PREV_LOOP_CS=0
+PREV_CPU_TOTAL=0
+PREV_CPU_IDLE=0
 
 # 缓存间隔定义
 DISK_CHECK_INTERVAL=120          # 硬盘检测：2分钟
@@ -1239,48 +1161,112 @@ OS=""; ARCH=""; KERNEL_VERSION=""; BOOT_TIME=0; CPU_INFO=""; CPU_CORES=1
 GPU_INFO_VALUE="null"; LOAD_AVG="0 0 0"; PROCESSES=0; TCP_CONN=0; UDP_CONN=0
 RX_MONTHLY=0; TX_MONTHLY=0
 
-# 基础静态元数据（首次运行时获取）
-OS="$(sw_vers -productName 2>/dev/null || echo "macOS") $(sw_vers -productVersion 2>/dev/null || echo "")"
-ARCH=$(uname -m)
-KERNEL_VERSION=$(uname -r 2>/dev/null || echo "")
-CPU_INFO=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "")
-if [ -z "${CPU_INFO:-}" ] || [ "${CPU_INFO}" = "unknown" ]; then
-    CPU_INFO=$(system_profiler SPHardwareDataType 2>/dev/null | grep "Chip:" | awk -F': ' '{print $2}' | xargs || echo "")
-fi
-[ -z "${CPU_INFO:-}" ] && CPU_INFO="${ARCH}"
-CPU_CORES=$(sysctl -n hw.ncpu 2>/dev/null || echo "1")
-# BOOT_TIME（静态信息，开机后不会变化）
-BOOT_TIME=""
-boot_time_raw=$(sysctl kern.boottime 2>/dev/null || echo "")
-if [ -n "${boot_time_raw:-}" ]; then
-    BOOT_TIME=$(echo "${boot_time_raw}" | awk '
-        {
-            for (i=1; i<=NF; i++) {
-                if ($i == "sec") {
-                    val = $(i+2);
-                    gsub(/,/, "", val);
-                    print val;
-                    exit;
-                }
-            }
-        }
-    ')
-    BOOT_TIME=${BOOT_TIME:-0}
-    BOOT_TIME=$((BOOT_TIME * 1000))
-else
-    BOOT_TIME=0
-fi
-
 echo "[INFO] CF-Server-Monitor Probe Engine Started Successfully."
 
 run_network_worker &
 WORKER_PID=$!
-SAMPLES_JSON=""
-SAMPLE_COUNT=0
-LAST_REPORT_TIME=0
+
+# 上报连接/总超时（秒）；校正确认和更新下载各有独立预算。
+REPORT_CONNECT_TIMEOUT=3
+REPORT_TOTAL_TIMEOUT=8
+MAX_SAMPLES=300
+MAX_SAMPLE_BYTES=65536
+MAX_SAMPLE_AGE=900
+DROPPED_SAMPLES=0
+NEXT_DROP_LOG_CS=0
+STATIC_REFRESH_INTERVAL=3600
+
+# 采样、退避和缓存按单调时钟计时，只有线上时间戳使用 Unix 时间。
+read_clock() {
+    NOW_CS=$(/usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC \
+        -e 'print int(clock_gettime(CLOCK_MONOTONIC)*100)' 2>/dev/null) || NOW_CS=$((SECONDS * 100))
+}
+
+wait_for_sample() {
+    local period delay
+    read_clock
+    period=$((ACTIVE_INTERVAL * 100))
+    [ "$period" -gt 0 ] || period=100
+    NEXT_SAMPLE_CS=$((NEXT_SAMPLE_CS + period))
+    # 跳过已错过的节拍；兼容仅支持整数 sleep 的 BusyBox。
+    if [ "$NEXT_SAMPLE_CS" -le "$NOW_CS" ]; then
+        NEXT_SAMPLE_CS=$((NEXT_SAMPLE_CS + ((NOW_CS - NEXT_SAMPLE_CS) / period + 1) * period))
+    elif [ $((NEXT_SAMPLE_CS - NOW_CS)) -gt "$period" ]; then
+        NEXT_SAMPLE_CS=$((NOW_CS + period))
+        NEXT_REPORT_CS=$NEXT_SAMPLE_CS
+        RETRY_AFTER_CS=0
+    fi
+    delay=$((NEXT_SAMPLE_CS - NOW_CS))
+    [ "$delay" -lt 10 ] && delay=10
+    sleep "$((delay / 100)).$((delay / 10 % 10))$((delay % 10))" 2>/dev/null ||
+        sleep "$(((delay + 99) / 100))"
+}
+
+reset_samples() {
+    SAMPLES_JSON=""
+    SAMPLE_TIMES=""
+    SAMPLE_COUNT=0
+    RETRY_AFTER_CS=0
+    RETRY_DELAY=5
+}
+
+append_sample() {
+    # 队列只保存固定结构的数值指标，分隔符不会出现在指标值中。
+    local LC_ALL=C separator='}},' dropped=0 oldest
+    SAMPLES_JSON="${SAMPLES_JSON}${SAMPLES_JSON:+,}$1"
+    SAMPLE_TIMES="${SAMPLE_TIMES}${SAMPLE_TIMES:+ }$LOOP_START_CS"
+    SAMPLE_COUNT=$((SAMPLE_COUNT + 1))
+    while [ "$SAMPLE_COUNT" -gt 0 ]; do
+        oldest=${SAMPLE_TIMES%% *}
+        if [ "$SAMPLE_COUNT" -le "$MAX_SAMPLES" ] &&
+           [ $((${#SAMPLES_JSON} + 2)) -le "$MAX_SAMPLE_BYTES" ] &&
+           [ $((LOOP_START_CS - oldest)) -le $((MAX_SAMPLE_AGE * 100)) ]; then
+            break
+        fi
+        SAMPLE_COUNT=$((SAMPLE_COUNT - 1))
+        dropped=$((dropped + 1))
+        if [ "$SAMPLE_COUNT" -eq 0 ]; then
+            SAMPLES_JSON=""
+            SAMPLE_TIMES=""
+        else
+            SAMPLES_JSON=${SAMPLES_JSON#*"$separator"}
+            SAMPLE_TIMES=${SAMPLE_TIMES#* }
+        fi
+    done
+    DROPPED_SAMPLES=$((DROPPED_SAMPLES + dropped))
+    if [ "$DROPPED_SAMPLES" -gt 0 ] && [ "$LOOP_START_CS" -ge "$NEXT_DROP_LOG_CS" ]; then
+        echo "[WARN] Sample limit reached: dropped=$DROPPED_SAMPLES pending=$SAMPLE_COUNT" >&2
+        DROPPED_SAMPLES=0
+        NEXT_DROP_LOG_CS=$((LOOP_START_CS + 6000))
+    fi
+}
+
+defer_report() {
+    # 只在正常采样点合并重投，指数退避 + 抖动；ash 无 RANDOM 时用进程号和时钟。
+    local jitter next_batch period
+    read_clock
+    jitter=$(((${RANDOM:-$$} + NOW_CS) % (RETRY_DELAY / 2 + 1)))
+    RETRY_AFTER_CS=$((NOW_CS + (RETRY_DELAY + jitter) * 100))
+    period=$((REPORT_INTERVAL * 100))
+    next_batch=$((NEXT_REPORT_CS + ((LOOP_START_CS - NEXT_REPORT_CS) / period + 1) * period))
+    [ "$RETRY_AFTER_CS" -lt "$next_batch" ] && RETRY_AFTER_CS=$next_batch
+    RETRY_DELAY=$((RETRY_DELAY * 2))
+    [ "$RETRY_DELAY" -gt 200 ] && RETRY_DELAY=200
+    echo "[WARN] Report failed: http=$REPORT_HTTP_CODE pending=$SAMPLE_COUNT" >&2
+}
+
+reset_samples
+RAM_TOTAL=0
+NEXT_STATIC_CS=0
+read_clock
+NEXT_SAMPLE_CS=$NOW_CS
+NEXT_REPORT_CS=$NOW_CS
 
 while true; do
-    LOOP_START_TIME=$(date +%s)
+    read_clock
+    LOOP_START_CS=$NOW_CS
+    LOOP_START_TIME=$((LOOP_START_CS / 100))
+    SAMPLE_TS=$(date +%s)000
     rotate_log_if_needed "$PROBE_LOG_FILE"
 
     if ! kill -0 "${WORKER_PID}" 2>/dev/null; then
@@ -1288,13 +1274,51 @@ while true; do
         WORKER_PID=$!
     fi
     
-    MEM_STATS=$(get_memory_stats)
-    RAM_TOTAL=$(echo "${MEM_STATS}" | awk '{print $1}'); RAM_TOTAL=${RAM_TOTAL:-0}
-    RAM_USED=$(echo "${MEM_STATS}" | awk '{print $2}'); RAM_USED=${RAM_USED:-0}
-
+    if [ "$LOOP_START_CS" -ge "$NEXT_STATIC_CS" ]; then
+        OS="$(sw_vers -productName 2>/dev/null || echo "macOS") $(sw_vers -productVersion 2>/dev/null || echo "")"
+        ARCH=$(uname -m)
+        KERNEL_VERSION=$(uname -r 2>/dev/null || echo "")
+        CPU_INFO=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "")
+        if [ -z "${CPU_INFO:-}" ] || [ "${CPU_INFO}" = "unknown" ]; then
+            CPU_INFO=$(system_profiler SPHardwareDataType 2>/dev/null | grep "Chip:" | awk -F': ' '{print $2}' | xargs || echo "")
+        fi
+        [ -z "${CPU_INFO:-}" ] && CPU_INFO="${ARCH}"
+        CPU_CORES=$(sysctl -n hw.ncpu 2>/dev/null || echo "1")
+        # BOOT_TIME（静态信息，开机后不会变化）
+        BOOT_TIME=""
+        boot_time_raw=$(sysctl kern.boottime 2>/dev/null || echo "")
+        if [ -n "${boot_time_raw:-}" ]; then
+            BOOT_TIME=$(echo "${boot_time_raw}" | awk '
+                {
+                    for (i=1; i<=NF; i++) {
+                        if ($i == "sec") {
+                            val = $(i+2);
+                            gsub(/,/, "", val);
+                            print val;
+                            exit;
+                        }
+                    }
+                }
+            ')
+            BOOT_TIME=${BOOT_TIME:-0}
+            BOOT_TIME=$((BOOT_TIME * 1000))
+        else
+            BOOT_TIME=0
+        fi
+        EOS=$(escape_json "${OS}")
+        EARCH=$(escape_json "${ARCH}")
+        ECPU=$(escape_json "${CPU_INFO}")
+        EKERNEL=$(escape_json "${KERNEL_VERSION}")
+        GPU_NAMES=$(system_profiler SPDisplaysDataType 2>/dev/null | awk -F': ' '/Chipset Model/ && $2 {print $2}')
+        MEM_TOTAL_BYTES=$(sysctl -n hw.memsize 2>/dev/null || echo 0)
+        RAM_TOTAL=$((MEM_TOTAL_BYTES / 1048576))
+        PAGE_SIZE=$(sysctl -n hw.pagesize 2>/dev/null || echo 0)
+        NEXT_STATIC_CS=$((LOOP_START_CS + STATIC_REFRESH_INTERVAL * 100))
+    fi
+    RAM_USED=$(get_memory_stats)
     SWAP_STATS=$(get_swap_stats)
-    SWAP_TOTAL=$(echo "${SWAP_STATS}" | awk '{print $1}'); SWAP_TOTAL=${SWAP_TOTAL:-0}
-    SWAP_USED=$(echo "${SWAP_STATS}" | awk '{print $2}'); SWAP_USED=${SWAP_USED:-0}
+    SWAP_TOTAL=${SWAP_STATS%% *}
+    SWAP_USED=${SWAP_STATS##* }
 
     # 统计本地数据分区的总容量和使用量（缓存机制：每2分钟检测一次）
     if [ $((LOOP_START_TIME - LAST_DISK_CHECK)) -ge "${DISK_CHECK_INTERVAL}" ] || [ "${LAST_DISK_CHECK}" -eq 0 ]; then
@@ -1324,12 +1348,12 @@ while true; do
         LAST_DISK_CHECK="${LOOP_START_TIME}"
     fi
 
-    CPU=$(get_cpu_stat)
+    get_cpu_stat
 
     # 获取网络字节数（网速计算需要每次执行，流量统计也需要）
     NET_STAT=$(get_net_bytes)
-    RX_NOW=$(echo "${NET_STAT}" | awk '{print $1}'); RX_NOW=${RX_NOW:-0}
-    TX_NOW=$(echo "${NET_STAT}" | awk '{print $2}'); TX_NOW=${TX_NOW:-0}
+    RX_NOW=${NET_STAT%% *}; RX_NOW=${RX_NOW:-0}
+    TX_NOW=${NET_STAT##* }; TX_NOW=${TX_NOW:-0}
 
     # 状态检测缓存：进程数、连接数、GPU使用率、负载、当月累计流量（每STATUS_CHECK_INTERVAL检测一次）
     if [ $((LOOP_START_TIME - LAST_STATUS_CHECK)) -ge "${STATUS_CHECK_INTERVAL}" ] || [ "${LAST_STATUS_CHECK}" -eq 0 ]; then
@@ -1364,20 +1388,29 @@ while true; do
         LAST_STATUS_CHECK="${LOOP_START_TIME}"
     fi
     
-    TIME_DELTA=$((LOOP_START_TIME - PREV_LOOP_TIME))
-    [ "${TIME_DELTA}" -le 0 ] && TIME_DELTA="${ACTIVE_INTERVAL}"
+    TIME_DELTA_CS=$((LOOP_START_CS - PREV_LOOP_CS))
+    if [ "$PREV_LOOP_CS" -eq 0 ] || [ "$TIME_DELTA_CS" -le 0 ]; then
+        TIME_DELTA_CS=$((ACTIVE_INTERVAL * 100))
+    fi
     
     RX_DELTA=$((RX_NOW - RX_PREV))
     TX_DELTA=$((TX_NOW - TX_PREV))
     [ "${RX_DELTA}" -lt 0 ] && RX_DELTA=0
     [ "${TX_DELTA}" -lt 0 ] && TX_DELTA=0
     
-    RX_SPEED=$(safe_div "${RX_DELTA}" "${TIME_DELTA}" "0")
-    TX_SPEED=$(safe_div "${TX_DELTA}" "${TIME_DELTA}" "0")
+    RX_SPEED=$((RX_DELTA * 100 / TIME_DELTA_CS))
+    TX_SPEED=$((TX_DELTA * 100 / TIME_DELTA_CS))
     
     RX_PREV="${RX_NOW}"
     TX_PREV="${TX_NOW}"
-    PREV_LOOP_TIME="${LOOP_START_TIME}"
+    PREV_LOOP_CS=$LOOP_START_CS
+
+    SAMPLE_METRICS_JSON="{\"cpu\":\"${CPU}\",\"ram_total\":\"${RAM_TOTAL}\",\"ram_used\":\"${RAM_USED}\",\"swap_total\":\"${SWAP_TOTAL}\",\"swap_used\":\"${SWAP_USED}\",\"net_in_speed\":\"${RX_SPEED}\",\"net_out_speed\":\"${TX_SPEED}\"}"
+    append_sample "{\"ts\":$SAMPLE_TS,\"metrics\":$SAMPLE_METRICS_JSON}"
+    if [ "$LOOP_START_CS" -lt "$NEXT_REPORT_CS" ] || [ "$LOOP_START_CS" -lt "$RETRY_AFTER_CS" ]; then
+        wait_for_sample
+        continue
+    fi
 
     [ -f "${TEMP_DIR}/.cf_ipv4" ] && IPV4=$(cat "${TEMP_DIR}/.cf_ipv4") || IPV4="0"
     [ -f "${TEMP_DIR}/.cf_ipv6" ] && IPV6=$(cat "${TEMP_DIR}/.cf_ipv6") || IPV6="0"
@@ -1386,10 +1419,6 @@ while true; do
     if [ -f "${TEMP_DIR}/.cf_probe_cm" ]; then _p=$(cat "${TEMP_DIR}/.cf_probe_cm"); PING_CM=${_p%% *}; LOSS_CM=${_p##* }; else PING_CM=""; LOSS_CM=""; fi
     if [ -f "${TEMP_DIR}/.cf_probe_bd" ]; then _p=$(cat "${TEMP_DIR}/.cf_probe_bd"); PING_BD=${_p%% *}; LOSS_BD=${_p##* }; else PING_BD=""; LOSS_BD=""; fi
 
-    EOS=$(escape_json "${OS}")
-    EARCH=$(escape_json "${ARCH}")
-    ECPU=$(escape_json "${CPU_INFO}")
-    EKERNEL=$(escape_json "${KERNEL_VERSION}")
     ELOAD=$(escape_json "${LOAD_AVG}")
     PING_CT_JSON=$(json_probe_value "$CT_NODE" "$PING_CT")
     PING_CU_JSON=$(json_probe_value "$CU_NODE" "$PING_CU")
@@ -1400,61 +1429,60 @@ while true; do
     LOSS_CM_JSON=$(json_probe_value "$CM_NODE" "$LOSS_CM")
     LOSS_BD_JSON=$(json_probe_value "$BD_NODE" "$LOSS_BD")
     
+    # 单点首发与失败补报使用同一采样秒。
     METRICS_JSON=$(cat <<EOF
-{"cpu":"${CPU}","ram_total":"${RAM_TOTAL}","ram_used":"${RAM_USED}","swap_total":"${SWAP_TOTAL}","swap_used":"${SWAP_USED}","disk_total":"${DISK_TOTAL}","disk_used":"${DISK_USED}","load_avg":"${ELOAD}","boot_time":"${BOOT_TIME}","net_rx":"${RX_NOW}","net_tx":"${TX_NOW}","net_rx_monthly":"${RX_MONTHLY}","net_tx_monthly":"${TX_MONTHLY}","net_in_speed":"${RX_SPEED}","net_out_speed":"${TX_SPEED}","os":"${EOS}","arch":"${EARCH}","kernel_version":"${EKERNEL}","cpu_info":"${ECPU}","cpu_cores":"${CPU_CORES}","gpu_info":${GPU_INFO_VALUE},"processes":"${PROCESSES}","tcp_conn":"${TCP_CONN}","udp_conn":"${UDP_CONN}","ip_v4":"${IPV4}","ip_v6":"${IPV6}","ping_ct":${PING_CT_JSON},"ping_cu":${PING_CU_JSON},"ping_cm":${PING_CM_JSON},"ping_bd":${PING_BD_JSON},"loss_ct":${LOSS_CT_JSON},"loss_cu":${LOSS_CU_JSON},"loss_cm":${LOSS_CM_JSON},"loss_bd":${LOSS_BD_JSON}}
+{"timestamp":$SAMPLE_TS,"cpu":"${CPU}","ram_total":"${RAM_TOTAL}","ram_used":"${RAM_USED}","swap_total":"${SWAP_TOTAL}","swap_used":"${SWAP_USED}","disk_total":"${DISK_TOTAL}","disk_used":"${DISK_USED}","load_avg":"${ELOAD}","boot_time":"${BOOT_TIME}","net_rx":"${RX_NOW}","net_tx":"${TX_NOW}","net_rx_monthly":"${RX_MONTHLY}","net_tx_monthly":"${TX_MONTHLY}","net_in_speed":"${RX_SPEED}","net_out_speed":"${TX_SPEED}","os":"${EOS}","arch":"${EARCH}","kernel_version":"${EKERNEL}","cpu_info":"${ECPU}","cpu_cores":"${CPU_CORES}","gpu_info":${GPU_INFO_VALUE},"processes":"${PROCESSES}","tcp_conn":"${TCP_CONN}","udp_conn":"${UDP_CONN}","ip_v4":"${IPV4}","ip_v6":"${IPV6}","ping_ct":${PING_CT_JSON},"ping_cu":${PING_CU_JSON},"ping_cm":${PING_CM_JSON},"ping_bd":${PING_BD_JSON},"loss_ct":${LOSS_CT_JSON},"loss_cu":${LOSS_CU_JSON},"loss_cm":${LOSS_CM_JSON},"loss_bd":${LOSS_BD_JSON}}
 EOF
 )
-    SAMPLE_METRICS_JSON=$(cat <<EOF
-{"cpu":"${CPU}","ram_total":"${RAM_TOTAL}","ram_used":"${RAM_USED}","swap_total":"${SWAP_TOTAL}","swap_used":"${SWAP_USED}","net_in_speed":"${RX_SPEED}","net_out_speed":"${TX_SPEED}"}
-EOF
-)
-    if [ "${COLLECT_INTERVAL}" -gt 0 ]; then
-        SAMPLE_TS=$((LOOP_START_TIME * 1000))
-        SAMPLE_JSON="{\"ts\":${SAMPLE_TS},\"metrics\":${SAMPLE_METRICS_JSON}}"
-        if [ -z "${SAMPLES_JSON:-}" ]; then
-            SAMPLES_JSON="${SAMPLE_JSON}"
-        else
-            SAMPLES_JSON="${SAMPLES_JSON},${SAMPLE_JSON}"
-        fi
-        SAMPLE_COUNT=$((SAMPLE_COUNT + 1))
-    fi
-
-    if [ "${LAST_REPORT_TIME}" -eq 0 ] || [ $((LOOP_START_TIME - LAST_REPORT_TIME)) -ge "${REPORT_INTERVAL}" ]; then
-        if [ "${COLLECT_INTERVAL}" -gt 0 ]; then
-            PAYLOAD=$(cat <<EOF
+    # 关闭独立采样时保持原有单点格式，只在补报历史时追加 samples。
+    if [ "$COLLECT_INTERVAL" -gt 0 ] || [ "$SAMPLE_COUNT" -gt 1 ]; then
+        PAYLOAD=$(cat <<EOF
 {"id":"${SERVER_ID}","secret":"${SECRET}","metrics":${METRICS_JSON},"samples":[${SAMPLES_JSON}],"collect_interval":${COLLECT_INTERVAL},"report_interval":${REPORT_INTERVAL}}
 EOF
 )
-        else
-            PAYLOAD=$(cat <<EOF
+    else
+        PAYLOAD=$(cat <<EOF
 {"id":"${SERVER_ID}","secret":"${SECRET}","metrics":${METRICS_JSON},"collect_interval":${COLLECT_INTERVAL},"report_interval":${REPORT_INTERVAL}}
 EOF
 )
-        fi
-        REPORT_RESPONSE_FILE="${TEMP_DIR}/.cf_probe_response.$$"
-        REPORT_HEADER_FILE="${TEMP_DIR}/.cf_probe_headers.$$"
-        REPORT_HTTP_CODE=$(curl -skS -D "$REPORT_HEADER_FILE" -o "$REPORT_RESPONSE_FILE" -w "%{http_code}" -X POST \
-            -H "Content-Type: application/json" \
-            -H "X-Agent-Config-Schema: 3" \
-            -H "X-Agent-Version: ${AGENT_VERSION}" \
-            -H "X-Agent-Config-Md5: ${CONFIG_MD5:-none}" \
-            -d "${PAYLOAD}" -m 8 --connect-timeout 3 "${WORKER_URL}" 2>/dev/null || echo 000)
-        case "$REPORT_HTTP_CODE" in ''|*[!0-9]*) REPORT_HTTP_CODE=000 ;; esac
-        if [ "$REPORT_HTTP_CODE" = "200" ]; then
-            apply_remote_config "$REPORT_RESPONSE_FILE" "$REPORT_HEADER_FILE" || true
-        fi
-        rm -f "$REPORT_RESPONSE_FILE" "$REPORT_HEADER_FILE" 2>/dev/null || true
-        SAMPLES_JSON=""
-        SAMPLE_COUNT=0
-        LAST_REPORT_TIME="${LOOP_START_TIME}"
     fi
-    
-    sleep "${ACTIVE_INTERVAL}"
+    REPORT_RESPONSE_FILE="${TEMP_DIR}/.cf_probe_response.$$"
+    REPORT_HEADER_FILE="${TEMP_DIR}/.cf_probe_headers.$$"
+    REPORT_HTTP_CODE=$(printf '%s' "$PAYLOAD" | curl -skS -D "$REPORT_HEADER_FILE" -o "$REPORT_RESPONSE_FILE" -w "%{http_code}" -X POST \
+        -H "Content-Type: application/json" \
+        -H "X-Agent-Config-Schema: 3" \
+        -H "X-Agent-Version: ${AGENT_VERSION}" \
+        -H "X-Agent-Config-Md5: ${CONFIG_MD5:-none}" \
+        --data-binary @- --max-time "$REPORT_TOTAL_TIMEOUT" --connect-timeout "$REPORT_CONNECT_TIMEOUT" "$WORKER_URL" 2>/dev/null) || REPORT_HTTP_CODE=000
+    PAYLOAD=""
+    case "$REPORT_HTTP_CODE" in
+        2[0-9][0-9])
+            reset_samples
+            if [ "$REPORT_HTTP_CODE" = 200 ]; then
+                apply_remote_config "$REPORT_RESPONSE_FILE" "$REPORT_HEADER_FILE" || true
+            fi
+            ;;
+        *) defer_report ;;
+    esac
+    rm -f "$REPORT_RESPONSE_FILE" "$REPORT_HEADER_FILE" 2>/dev/null || true
+    # 单独维护下个计划点；失败只推迟重试，保留原样本。
+    if [ "$RETRY_AFTER_CS" -eq 0 ]; then
+        report_period=$((REPORT_INTERVAL * 100))
+        NEXT_REPORT_CS=$((NEXT_REPORT_CS + ((LOOP_START_CS - NEXT_REPORT_CS) / report_period + 1) * report_period))
+    fi
+    wait_for_sample
 done
 PROBE_EOF
-
-    chmod 755 "${SCRIPT_FILE}"
-    chown root:wheel "${SCRIPT_FILE}"
+    then
+        rm -f "$staged"
+        error "生成探针失败，已保留旧版本"
+    fi
+    if ! [ -s "$staged" ] || ! /bin/bash -n "$staged" ||
+       [ "$(tail -n 1 "$staged")" != done ] ||
+       ! chmod 755 "$staged" || ! chown root:wheel "$staged" || ! mv -f "$staged" "$SCRIPT_FILE"; then
+        rm -f "$staged"
+        error "探针校验或替换失败，已保留旧版本"
+    fi
     info "探针脚本注入完成: ${SCRIPT_FILE}"
 }
 
@@ -1604,7 +1632,6 @@ install_probe() {
     check_root
     detect_macos
     check_dependencies
-    stop_old_service
 
     if [ -f "${CONFIG_FILE}" ]; then
         step "检测到已有配置文件，执行二次安装..."
@@ -1731,6 +1758,7 @@ EOF
     fi
 
     create_script
+    stop_old_service
     create_service
     start_service
     verify_install
