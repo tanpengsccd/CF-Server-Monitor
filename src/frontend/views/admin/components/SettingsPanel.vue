@@ -527,7 +527,8 @@
 
         <div class="form-row">
           <div class="form-group flex-1">
-            <button type="button" @click="$emit('send-test-notification')" class="btn btn-primary" :disabled="testNotificationLoading">{{ testNotificationLoading ? '⏳' : '📨' }} {{ trans.sendTestNotification }}</button>
+            <small>将使用当前草稿向真实目标发送通知。先核对脱敏目标，再确认发送。</small>
+            <button type="button" @click="$emit('send-test-notification')" class="btn btn-primary" :disabled="testNotificationLoading">预览并测试通知</button>
           </div>
         </div>
 
@@ -701,6 +702,7 @@
 
       <div class="settings-section">
         <div class="section-title"><span>▸</span> {{ trans.cloudflareSettings }}</div>
+        <p class="text-sm">用量统计需要账号分析读取权限，涵盖整个账号，按 UTC 零点结算。DDNS 另需区域读取与 DNS 编辑权限，可使用独立 Token。</p>
 
         <div class="form-row">
           <div class="form-group flex-1">
@@ -724,6 +726,7 @@
 
         <div class="form-row">
           <div class="form-group  flex-1">
+            <p v-if="usageError" role="alert" class="text-red">{{ usageError }}</p>
             <button type="button" @click="$emit('query-d1-usage')" class="btn btn-primary btn-lg" :disabled="d1UsageLoading">{{ d1UsageLoading ? '⏳' : '🔍' }} {{ trans.queryD1Quota }}</button>
           </div>
         </div>
@@ -1014,6 +1017,7 @@ const props = defineProps({
   currentOrigin: { type: String, default: '' },
   saving: { type: Boolean, default: false },
   changeAdminPassword: { type: Boolean, default: false },
+  usageError: String,
   testNotificationLoading: { type: Boolean, default: false },
   d1UsageLoading: { type: Boolean, default: false }
 })

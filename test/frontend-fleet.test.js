@@ -41,3 +41,33 @@ test('detail replay holds latest 300 until ready and batches redraws', t => {
   assert.equal(samples[0].cpu, 1)
   stream.dispose()
 })
+
+import { usageRows, usageBreakdown } from '../src/frontend/utils/usage.js'
+import { notificationPreview } from '../src/frontend/utils/notificationPreview.js'
+
+test('legacy quota keeps zero distinct from missing, uses UTC and projects conservative range', () => {
+  const at = new Date('2026-01-01T12:00:00Z')
+  const legacy = usageRows({ workersRequests: 0 }, at, true)
+  assert.equal(legacy[2].used, 0)
+  assert.equal(legacy[2].forecast, 0)
+  assert.equal(legacy[2].remaining, 100000)
+  assert.equal(legacy[0].used, null)
+  const day = {
+    durableObjectsRequests: 1, estimated: { durableObjectsRequests: { low: 10, high: 20 } },
+    raw: { durableObjects: { invocations: 0 } }, scope: { project: { durableObjectsRequests: 0 } }
+  }
+  const estimate = usageRows(day, at, true)[3]
+  assert.equal(estimate.low, 10)
+  assert.equal(estimate.forecast, 40)
+  assert.equal(estimate.project, 0)
+  assert.equal(usageBreakdown(day)[0][1], 0)
+})
+
+test('notification draft validation never exposes credentials or full destinations', () => {
+  const bad = notificationPreview({ notification_webhook_enabled: 'true', notification_webhook_url: 'invalid' })
+  assert.ok(bad.errors.length)
+  const preview = notificationPreview({ tg_bot_token: '1:dummy', tg_chat_id: 'room-42' })
+  assert.equal(preview.channel, 'Telegram')
+  assert.ok(!JSON.stringify(preview).includes('dummy'))
+  assert.notEqual(preview.target, 'room-42')
+})

@@ -166,7 +166,8 @@
           :current-origin="currentOrigin"
           :saving="saving"
           :change-admin-password="changeAdminPassword"
-          :test-notification-loading="testNotificationLoading"
+          :test-notification-loading="!!notificationDraft"
+          :usage-error="usageError"
           :d1-usage-loading="d1UsageLoading"
           @toggle-password="togglePassword"
           @toggle-admin-password-change="toggleAdminPasswordChange"
@@ -174,7 +175,7 @@
           @upload-bg="uploadBg"
           @upload-bg-mobile="uploadBgMobile"
           @upload-favicon="uploadFavicon"
-          @send-test-notification="sendTestNotification"
+          @send-test-notification="previewNotification"
           @query-d1-usage="queryD1Usage"
           @alert-message="alertMessage = $event"
         />
@@ -424,164 +425,10 @@
         </div>
       </div>
 
-      <div v-if="d1UsageResult" id="d1UsageModal" class="modal-overlay active">
-        <div class="modal-dialog">
-          <div class="modal-header">
-            <div class="modal-title">$ D1, Workers & Durable Objects quota --utc</div>
-            <button class="modal-close" @click="d1UsageResult = null">✕</button>
-          </div>
-
-          <div v-if="d1UsageResult.success" class="mb-4">
-            <div class="warning-box mb-4">
-              {{ getMessage(d1UsageResult.message) || trans.d1UsageQueried }}
-            </div>
-            <div class="quota-section">
-              <div class="quota-section-title">{{ trans.todayUsage }}</div>
-              <div class="quota-progress-list">
-                <div class="quota-progress-item">
-                  <div class="flex-justify-between text-sm mb-1">
-                    <span>{{ trans.d1RowsRead }}：{{ formatNumber(d1UsageResult.usage.today.rowsRead) }} / {{ formatNumber(5000000) }}</span>
-                    <span>{{ getUsagePercent(d1UsageResult.usage.today.rowsRead, 5000000) }}%</span>
-                  </div>
-                  <div class="quota-progress-bar">
-                    <div class="quota-progress-fill" :style="{ width: getUsageBarPercent(d1UsageResult.usage.today.rowsRead, 5000000) + '%' }"></div>
-                  </div>
-                </div>
-                <div class="quota-progress-item">
-                  <div class="flex-justify-between text-sm mb-1">
-                    <span>{{ trans.d1RowsWritten }}：{{ formatNumber(d1UsageResult.usage.today.rowsWritten) }} / {{ formatNumber(100000) }}</span>
-                    <span>{{ getUsagePercent(d1UsageResult.usage.today.rowsWritten, 100000) }}%</span>
-                  </div>
-                  <div class="quota-progress-bar">
-                    <div class="quota-progress-fill" :style="{ width: getUsageBarPercent(d1UsageResult.usage.today.rowsWritten, 100000) + '%' }"></div>
-                  </div>
-                </div>
-                <div class="quota-progress-item">
-                  <div class="flex-justify-between text-sm mb-1">
-                    <span>{{ trans.workersRequests }}：{{ formatNumber(d1UsageResult.usage.today.workersRequests) }} / {{ formatNumber(100000) }}</span>
-                    <span>{{ getUsagePercent(d1UsageResult.usage.today.workersRequests, 100000) }}%</span>
-                  </div>
-                  <div v-if="d1UsageResult.usage.today.workersRequests" class="quota-progress-bar">
-                    <div class="quota-progress-fill" :style="{ width: getUsageBarPercent(d1UsageResult.usage.today.workersRequests, 100000) + '%' }"></div>
-                  </div>
-                </div>
-                <div class="quota-progress-item">
-                  <div class="flex-justify-between text-sm mb-1">
-                    <span class="quota-label-with-help">
-                      <span>{{ trans.durableObjectsRequests }}：{{ formatNumber(d1UsageResult.usage.today.durableObjectsRequests) }} / {{ formatNumber(100000) }}</span>
-                      <HelpTooltip>
-                        <template #default>
-                          <span v-for="row in getDurableObjectsUsageRows(d1UsageResult.usage.today)" :key="row.key" class="quota-help-row">
-                            <span class="quota-help-label">{{ row.label }}</span>
-                            <span class="quota-help-value">{{ row.value }}</span>
-                          </span>
-                        </template>
-                      </HelpTooltip>
-                    </span>
-                    <span>{{ getUsagePercent(d1UsageResult.usage.today.durableObjectsRequests, 100000) }}%</span>
-                  </div>
-                  <div class="quota-progress-bar">
-                    <div class="quota-progress-fill" :style="{ width: getUsageBarPercent(d1UsageResult.usage.today.durableObjectsRequests, 100000) + '%' }"></div>
-                  </div>
-                </div>
-                <div class="quota-progress-item">
-                  <div class="flex-justify-between text-sm mb-1">
-                    <span class="quota-label-with-help">
-                      <span>{{ trans.durableObjectsDuration }}：{{ formatNumber(d1UsageResult.usage.today.durableObjectsDuration, 2) }} / {{ formatNumber(13000) }}</span>
-                      <HelpTooltip :text="trans.durableObjectsDurationTip">
-                        <template #default>
-                          <span class="quota-help-row">{{ trans.durableObjectsDurationTip }}</span>
-                        </template>
-                      </HelpTooltip>
-                    </span>
-                    <span>{{ getUsagePercent(d1UsageResult.usage.today.durableObjectsDuration, 13000) }}%</span>
-                  </div>
-                  <div class="quota-progress-bar">
-                    <div class="quota-progress-fill" :style="{ width: getUsageBarPercent(d1UsageResult.usage.today.durableObjectsDuration, 13000) + '%' }"></div>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <div class="quota-section mt-4">
-              <div class="quota-section-title">{{ trans.yesterdayUsage }}</div>
-              <div class="quota-progress-list">
-                <div class="quota-progress-item">
-                  <div class="flex-justify-between text-sm mb-1">
-                    <span>{{ trans.d1RowsRead }}：{{ formatNumber(d1UsageResult.usage.yesterday.rowsRead) }} / {{ formatNumber(5000000) }}</span>
-                    <span>{{ getUsagePercent(d1UsageResult.usage.yesterday.rowsRead, 5000000) }}%</span>
-                  </div>
-                  <div class="quota-progress-bar">
-                    <div class="quota-progress-fill" :style="{ width: getUsageBarPercent(d1UsageResult.usage.yesterday.rowsRead, 5000000) + '%' }"></div>
-                  </div>
-                </div>
-                <div class="quota-progress-item">
-                  <div class="flex-justify-between text-sm mb-1">
-                    <span>{{ trans.d1RowsWritten }}：{{ formatNumber(d1UsageResult.usage.yesterday.rowsWritten) }} / {{ formatNumber(100000) }}</span>
-                    <span>{{ getUsagePercent(d1UsageResult.usage.yesterday.rowsWritten, 100000) }}%</span>
-                  </div>
-                  <div class="quota-progress-bar">
-                    <div class="quota-progress-fill" :style="{ width: getUsageBarPercent(d1UsageResult.usage.yesterday.rowsWritten, 100000) + '%' }"></div>
-                  </div>
-                </div>
-                <div v-if="d1UsageResult.usage.yesterday.workersRequests" class="quota-progress-item">
-                  <div class="flex-justify-between text-sm mb-1">
-                    <span>{{ trans.workersRequests }}：{{ formatNumber(d1UsageResult.usage.yesterday.workersRequests) }} / {{ formatNumber(100000) }}</span>
-                    <span>{{ getUsagePercent(d1UsageResult.usage.yesterday.workersRequests, 100000) }}%</span>
-                  </div>
-                  <div class="quota-progress-bar">
-                    <div class="quota-progress-fill" :style="{ width: getUsageBarPercent(d1UsageResult.usage.yesterday.workersRequests, 100000) + '%' }"></div>
-                  </div>
-                </div>
-                <div class="quota-progress-item">
-                  <div class="flex-justify-between text-sm mb-1">
-                    <span class="quota-label-with-help">
-                      <span>{{ trans.durableObjectsRequests }}：{{ formatNumber(d1UsageResult.usage.yesterday.durableObjectsRequests) }} / {{ formatNumber(100000) }}</span>
-                      <HelpTooltip>
-                        <template #default>
-                          <span v-for="row in getDurableObjectsUsageRows(d1UsageResult.usage.yesterday)" :key="row.key" class="quota-help-row">
-                            <span class="quota-help-label">{{ row.label }}</span>
-                            <span class="quota-help-value">{{ row.value }}</span>
-                          </span>
-                        </template>
-                      </HelpTooltip>
-                    </span>
-                    <span>{{ getUsagePercent(d1UsageResult.usage.yesterday.durableObjectsRequests, 100000) }}%</span>
-                  </div>
-                  <div class="quota-progress-bar">
-                    <div class="quota-progress-fill" :style="{ width: getUsageBarPercent(d1UsageResult.usage.yesterday.durableObjectsRequests, 100000) + '%' }"></div>
-                  </div>
-                </div>
-                <div class="quota-progress-item">
-                  <div class="flex-justify-between text-sm mb-1">
-                    <span class="quota-label-with-help">
-                      <span>{{ trans.durableObjectsDuration }}：{{ formatNumber(d1UsageResult.usage.yesterday.durableObjectsDuration, 2) }} / {{ formatNumber(13000) }}</span>
-                      <HelpTooltip :text="trans.durableObjectsDurationTip">
-                        <template #default>
-                          <span class="quota-help-row">{{ trans.durableObjectsDurationTip }}</span>
-                        </template>
-                      </HelpTooltip>
-                    </span>
-                    <span>{{ getUsagePercent(d1UsageResult.usage.yesterday.durableObjectsDuration, 13000) }}%</span>
-                  </div>
-                  <div class="quota-progress-bar">
-                    <div class="quota-progress-fill" :style="{ width: getUsageBarPercent(d1UsageResult.usage.yesterday.durableObjectsDuration, 13000) + '%' }"></div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div v-else class="danger-box mb-4">
-            {{ getMessage(d1UsageResult.error) }}
-          </div>
-
-          <div class="modal-footer flex-justify-between">
-            <div></div>
-            <button @click="d1UsageResult = null" class="btn">{{ trans.close }}</button>
-          </div>
-        </div>
-      </div>
+      <UsageModal v-if="d1UsageResult" :result="d1UsageResult" :trans="trans"
+        @close="d1UsageResult = null" @refresh="queryD1Usage" />
+      <NotificationTest v-if="notificationDraft" :draft="notificationDraft" :site="selectedApiIndex"
+        @close="notificationDraft = null" />
 
       <div v-if="validationError" id="validationErrorModal" class="modal-overlay active">
         <div class="modal-dialog">
@@ -661,6 +508,8 @@ import { useRoute, useRouter } from 'vue-router'
 import TerminalHeader from '../../components/TerminalHeader.vue'
 import Footer from '../../components/Footer.vue'
 import HelpTooltip from '../../components/HelpTooltip.vue'
+const UsageModal = defineAsyncComponent(() => import('./components/UsageModal.vue'))
+const NotificationTest = defineAsyncComponent(() => import('./components/NotificationTest.vue'))
 import AdminLogin from './components/AdminLogin.vue'
 import { useServerOperations } from './composables/useServerOperations.js'
 import SetupGuide from './components/SetupGuide.vue'
@@ -947,39 +796,6 @@ const parseThemeOptions = (value) => {
   }
 }
 
-const formatNumber = (value, maximumFractionDigits = 0) => (
-  Number(value || 0).toLocaleString(undefined, { maximumFractionDigits })
-)
-const getDurableObjectsUsageRows = (usage = {}) => ([
-  {
-    key: 'http',
-    label: trans.value.durableObjectsHttpRequests,
-    value: `${formatNumber(usage.durableObjectsHttpRequests)} · ${trans.value.billingRatioOneToOne}`
-  },
-  {
-    key: 'hibernation',
-    label: trans.value.durableObjectsHibernationWakeups,
-    value: `${formatNumber(usage.durableObjectsHibernationWakeups)} · ${trans.value.billingRatioOneToOne}`
-  },
-  {
-    key: 'inbound-ws',
-    label: trans.value.durableObjectsInboundWebSocketMessages,
-    value: `${formatNumber(usage.durableObjectsInboundWebSocketMessages)} · ${trans.value.billingRatioWebSocketIncoming}`
-  },
-  {
-    key: 'outbound-ws',
-    label: trans.value.durableObjectsOutboundWebSocketMessages,
-    value: `${formatNumber(usage.durableObjectsOutboundWebSocketMessages)} · ${trans.value.billingRatioNotBilled}`
-  }
-])
-const getUsagePercent = (used, limit) => {
-  if (!limit) return 0
-  return Number(((Number(used || 0) / Number(limit)) * 100).toFixed(2))
-}
-const getUsageBarPercent = (used, limit) => {
-  return Math.min(100, Math.max(0, getUsagePercent(used, limit)))
-}
-
 const isMultipleMode = computed(() => hasMultipleApiBases())
 const apiBases = getApiBases()
 const normalizeApiIndex = (value) => {
@@ -1204,7 +1020,8 @@ const alertMessage = ref(null)
 const showAutoUpdateWarning = ref(false)
 const autoUpdatePendingEnable = ref(false)
 
-const testNotificationLoading = ref(false)
+const notificationDraft = ref(null)
+const usageError = ref('')
 
 const saveResult = ref(null)
 
@@ -1381,6 +1198,9 @@ const resetAdminContext = () => {
   showBatchEditModal.value = false
   showAutoDiscoveryModal.value = false
   d1UsageResult.value = null
+  notificationDraft.value = null
+  usageError.value = ''
+  d1UsageLoading.value = false
   saveResult.value = null
   selectedServers.value = []
   showEditModal.value = false
@@ -2445,6 +2265,16 @@ const closeDbModal = () => {
 
 const queryD1Usage = async () => {
   if (d1UsageLoading.value) return
+  const generation = siteGeneration
+  usageError.value = ''
+  if (!/^[a-f0-9]{32}$/i.test(settings.value.cloudflare_account_id.trim())) {
+    usageError.value = '请填写 32 位十六进制账号 ID'
+    return
+  }
+  if (!settings.value.cloudflare_token.trim()) {
+    usageError.value = '请填写具备账号分析读取权限的 Token'
+    return
+  }
   d1UsageLoading.value = true
   d1UsageResult.value = null
   alertMessage.value = null
@@ -2452,52 +2282,36 @@ const queryD1Usage = async () => {
   try {
     const result = await adminApiForSite({
       action: 'd1_usage',
-      cloudflare_account_id: settings.value.cloudflare_account_id,
-      cloudflare_token: settings.value.cloudflare_token
+      cloudflare_account_id: settings.value.cloudflare_account_id.trim(),
+      cloudflare_token: settings.value.cloudflare_token.trim()
     })
-    if (!result.error) {
-      d1UsageResult.value = result.data
-    } else {
-      alertMessage.value = getMessage(result.error) || result.error || trans.value.operationFailed
-    }
-  } catch (e) {
-    alertMessage.value = getMessage(e.message) || e.message || trans.value.operationFailed
+    if (generation !== siteGeneration) return
+    if (!result.error && result.data) d1UsageResult.value = result.data
+    else usageError.value = /timeout|timed out/i.test(result.error) ? '上游超时，请稍后重试' :
+      '查询失败，请核对账号范围和账号分析读取权限，再重新查询。'
+  } catch {
+    if (generation === siteGeneration) usageError.value = '网络请求失败，请稍后重试'
   } finally {
-    d1UsageLoading.value = false
+    if (generation === siteGeneration) d1UsageLoading.value = false
   }
 }
 
-const sendTestNotification = async () => {
-  if (testNotificationLoading.value) return
-  if (settingsPanelRef.value && !settingsPanelRef.value.validateSmtpFields()) {
-    return
-  }
-  testNotificationLoading.value = true
-  try {
-    const result = await adminApiForSite({
-      action: 'send_test_notification',
-      tg_bot_token: settings.value.tg_bot_token,
-      tg_chat_id: settings.value.tg_chat_id,
-      notification_webhook_enabled: settings.value.notification_webhook_enabled ? 'true' : 'false',
-      notification_webhook_url: settings.value.notification_webhook_url,
-      notification_webhook_method: settings.value.notification_webhook_method,
-      notification_webhook_format: settings.value.notification_webhook_format,
-      notification_webhook_headers: settings.value.notification_webhook_headers,
-      notification_webhook_body: settings.value.notification_webhook_body,
-      notification_template: settings.value.notification_template,
-      notification_timezone: normalizeNotificationTimezoneSetting(settings.value.notification_timezone),
-      notification_language: normalizeNotificationLanguageSetting(settings.value.notification_language),
-      expire_notification_time: normalizeExpireNotificationTimeSetting(settings.value.expire_notification_time)
-    })
-    if (!result.error) {
-      alertMessage.value = getMessage(result.data.message) || trans.value.testNotificationSent
-    } else {
-      alertMessage.value = getMessage(result.error) || trans.value.testNotificationFailed
-    }
-  } catch (e) {
-    alertMessage.value = trans.value.testNotificationFailed + ': ' + e.message
-  } finally {
-    testNotificationLoading.value = false
+const previewNotification = () => {
+  if (notificationDraft.value || !settingsPanelRef.value?.validateSmtpFields()) return
+  notificationDraft.value = {
+    action: 'send_test_notification',
+    tg_bot_token: settings.value.tg_bot_token,
+    tg_chat_id: settings.value.tg_chat_id,
+    notification_webhook_enabled: settings.value.notification_webhook_enabled ? 'true' : 'false',
+    notification_webhook_url: settings.value.notification_webhook_url,
+    notification_webhook_method: settings.value.notification_webhook_method,
+    notification_webhook_format: settings.value.notification_webhook_format,
+    notification_webhook_headers: settings.value.notification_webhook_headers,
+    notification_webhook_body: settings.value.notification_webhook_body,
+    notification_template: settings.value.notification_template,
+    notification_timezone: normalizeNotificationTimezoneSetting(settings.value.notification_timezone),
+    notification_language: normalizeNotificationLanguageSetting(settings.value.notification_language),
+    expire_notification_time: normalizeExpireNotificationTimeSetting(settings.value.expire_notification_time)
   }
 }
 

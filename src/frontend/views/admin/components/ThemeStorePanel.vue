@@ -1,5 +1,19 @@
 <template>
   <div id="tab-theme-store" class="tab-content" :class="{ active: activeTab === 'themeStore' }">
+    <section class="settings-section">
+      <b>作用范围与恢复</b>
+      <div class="fleet-tools">
+        <span>访客 · {{ themeCacheLabel(currentThemeUrl) }}</span>
+        <button class="btn" :disabled="!canResetToDefault || !!applyingThemeId" @click="clearTheme">恢复访客内置主题</button>
+        <button class="btn" v-if="previous.visitor" :disabled="!!applyingThemeId" @click="restoreVisitor">回退访客上一版</button>
+      </div>
+      <div class="fleet-tools">
+        <span>管理 · {{ themeCacheLabel(activeAdminTheme) }}</span>
+        <button class="btn" :disabled="activeAdminTheme === 'builtin' || !!applyingAdminTheme" @click="applyAdminThemeChoice('builtin')">恢复管理内置主题</button>
+        <button class="btn" v-if="previous.admin" :disabled="!!applyingAdminTheme" @click="applyAdminThemeChoice(previous.admin)">回退管理上一版</button>
+      </div>
+      <small>按当前浏览器标签页保留上一版。管理端跟随时，切换访客主题也会影响管理入口。</small>
+    </section>
     <div class="settings-section admin-theme-section">
       <div class="section-title"><span>▸</span> {{ trans.adminThemeSectionTitle }}</div>
       <p class="admin-theme-intro">{{ trans.adminThemeSectionDesc }}</p>
@@ -76,6 +90,7 @@
           </div>
         </div>
         <div class="theme-custom-form">
+          <small v-if="customAdminThemeUrl">管理 · {{ themeCacheLabel(customAdminThemeUrl) }}</small>
           <input
             v-model.trim="customAdminThemeUrl"
             type="text"
@@ -295,6 +310,7 @@
               </div>
             </div>
 
+            <small v-if="getSelectedThemeUrl(theme)">访客{{ theme.supports_admin || theme.supports_admin_html ? ' / 管理' : '' }} · {{ themeCacheLabel(getSelectedThemeUrl(theme)) }}</small>
             <div class="theme-actions">
               <button
                 @click="previewTheme(theme)"
@@ -360,6 +376,7 @@
         <div v-show="customExpanded" class="theme-custom-body">
           <div class="theme-custom-desc">{{ trans.customThemeUrlDesc }}</div>
           <div class="theme-custom-form">
+            <small v-if="customThemeUrl">访客 · {{ themeCacheLabel(customThemeUrl) }}</small>
             <input
               v-model.trim="customThemeUrl"
               type="text"
@@ -391,6 +408,7 @@
 </template>
 
 <script setup>
+import { themeCacheLabel } from '../../../utils/themeOptions.js'
 import { computed, ref, watch, reactive } from 'vue'
 import http from '../../../utils/http'
 import { currentLang } from '../../../utils/i18n'
@@ -913,6 +931,25 @@ const previewCustomTheme = async () => {
   await previewThemeUrl(themeUrl, '__custom__')
 }
 
+const previousKey = 'theme-previous-' + props.selectedApiIndex
+const previous = reactive({ visitor: null, admin: null })
+try {
+  const saved = JSON.parse(sessionStorage.getItem(previousKey) || '{}')
+  if (saved.visitor && (!saved.visitor.url || normalizeThemeStoreUrl(saved.visitor.url))) previous.visitor = saved.visitor
+  if (['follow','builtin'].includes(saved.admin) || normalizeThemeStoreUrl(saved.admin)) previous.admin = saved.admin
+} catch {}
+function remember(scope, value) {
+  previous[scope] = value
+  try { sessionStorage.setItem(previousKey, JSON.stringify(previous)) } catch {}
+}
+function rememberVisitor() {
+  remember('visitor', { url: props.currentThemeUrl, mikus: isMikusThemeActive.value })
+}
+function restoreVisitor() {
+  const last = previous.visitor
+  return last.mikus ? saveMikusTheme(true, '__restore__') : saveThemeUrl(last.url || '', '__restore__')
+}
+
 const saveThemeUrl = async (themeUrl, applyingId) => {
   if (applyingThemeId.value) return
 
@@ -934,6 +971,7 @@ const saveThemeUrl = async (themeUrl, applyingId) => {
       return
     }
 
+    rememberVisitor()
     emit('theme-applied', themeUrl)
     emit('theme-options-applied', themeOptions)
     showThemeMessage(
@@ -971,6 +1009,7 @@ const saveMikusTheme = async (enabled, applyingId) => {
       return
     }
 
+    rememberVisitor()
     emit('theme-applied', '')
     emit('theme-options-applied', themeOptions)
     showThemeMessage(props.trans.themeApplied)
@@ -1024,6 +1063,7 @@ const saveAdminThemeChoice = async (targetValue, applyingKey) => {
     }
 
     const applied = result.data?.admin_theme || targetValue
+    remember('admin', activeAdminTheme.value)
     emit('admin-theme-applied', applied)
     showThemeMessage(props.trans.adminThemeApplied)
   } catch (e) {
