@@ -8,14 +8,17 @@
 // - 后端 /update WSS 由本 DO 接收 Agent 指标，并向所有订阅者广播。
 // - 兼容旧 POST 上报，/update 处理器在成功写入 DB 后会调用 /__do_push/<id>。
 //
-// - 前端订阅连接使用 DO WebSocket Hibernation API，闲置时休眠以节省资源。
+// - 前端订阅与 Agent 连接使用 DO WebSocket Hibernation API，闲置时休眠以节省资源。
 //   通过 setWebSocketAutoResponse 自动响应 ping，无需唤醒 DO。
-// - Agent 上报连接使用标准 WebSocket API，避免高频指标消息计为 hibernation wakeup。
 
-import { saveMetricsHistory } from '../database/schema.js';
-import { onMetricsPersisted } from '../services/metricsPersisted.js';
+import { AGENT_REPORT_KIND, isAgent, SessionRegistry, storeSubscription } from './metrics/sessionRegistry.js';
+import { withScheduling } from './metrics/subscriptionScheduler.js';
+import { withHistory } from './metrics/historyCheckpoint.js';
+import { withBroadcast } from './metrics/broadcastSerializer.js';
+import { withAlertWindows } from './metrics/alertWindowStore.js';
+import { ProtocolObservations } from './metrics/protocolObservations.js';
 import { ensureServerOptimization } from '../database/indexOptimization.js';
-import { getServerDetail, clearServerDetailCache, patchServerDetailCache } from '../utils/cache.js';
+import { getServerDetail, clearServerDetailCache } from '../utils/cache.js';
 import { getWssReportScheduleState, loadSiteSettings } from '../utils/settings.js';
 import {
   AGENT_CONFIG_MD5_HEADER,
@@ -24,33 +27,28 @@ import {
   AGENT_CONFIG_SCHEMA_VERSION,
   DEFAULT_WSS_REPORT_INTERVAL,
   describeAgentConfig,
+  normalizeConnectionMode,
+  wssFallback,
+  wssUnavailableResponse,
   normalizeWssReportInterval,
   normalizeAgentConfigSchemaVersion,
   serializeCorrection
 } from '../utils/agentConfig.js';
 import {
-  applyHistoryMetricAggregates,
   collectHistoryMetricAggregates,
   getReportMetrics,
-  mergeHistoryMetricAggregates,
   normalizeAgentVersion,
   normalizeCorrectionValue,
   normalizeMetricSamples,
   toBroadcastSamples
 } from '../utils/metricsIngestion.js';
 import {
-  applyClientIpFallback,
   resolveClientIpFromRequest
 } from '../utils/metrics.js';
 import {
   AGENT_DEFAULT_HISTORY_WRITE_INTERVAL_MS,
-  AGENT_MIN_IDLE_WSS_REPORT_INTERVAL_MS,
   AGENT_SERVER_DETAIL_TTL_MS,
-  AGENT_WSS_FRONTEND_BATCH_WINDOW_MS,
-  LATEST_REPORT_CACHE_MAX_SERVERS,
-  LATEST_REPORT_CACHE_TTL_MS,
-  RESOURCE_ALERT_COMPACT_RESULT_FORMAT,
-  UPDATE_MAX_BATCH_SAMPLES,
+  SERVER_DETAIL_CACHE_MAX_ENTRIES,
   UPDATE_MAX_REQUEST_BYTES
 } from '../utils/config.js';
 
@@ -60,29 +58,9 @@ const SERVER_ID_PATTERN = /^[A-Za-z0-9._:-]+$/;
 const WS_POLICY_VIOLATION = 1008;
 const WS_MESSAGE_TOO_BIG = 1009;
 const WS_TRY_AGAIN_LATER = 1013;
-const AGENT_REPORT_KIND = 'agent-report';
-const AGENT_WSS_MODE_HEADER = 'X-Agent-Wss-Mode';
-const AGENT_WSS_REASON_HEADER = 'X-Agent-Wss-Reason';
 const AGENT_WSS_SCHEDULE_INACTIVE = 'wss_schedule_inactive';
 const AGENT_WSS_SCHEDULE_DISABLED = 'wss_disabled';
 const ALLOWED_AGENT_REPORT_INTERVALS = new Set([30, 60, 120, 180]);
-const RESOURCE_ALERT_STORAGE_KEY = 'resource_alert_windows_v1';
-const RESOURCE_ALERT_BUCKET_MS = 60 * 1000;
-const RESOURCE_ALERT_MAX_BUCKETS = 10;
-const RESOURCE_ALERT_MAX_SERVERS = 1000;
-const RESOURCE_ALERT_EVALUATE_RULE_BATCH_MAX = 20;
-const RESOURCE_ALERT_SNAPSHOT_INTERVAL_MS = 60 * 1000;
-const RESOURCE_ALERT_CACHE_ACTIVE_GRACE_MS = 3 * 60 * 1000;
-const RESOURCE_ALERT_LATEST_TOLERANCE_MS = 2 * 60 * 1000;
-const RESOURCE_ALERT_MIN_SAMPLE_RATIO = 0.4;
-const RESOURCE_ALERT_MIN_SAMPLE_COUNT = 2;
-const RESOURCE_ALERT_MODE_AVERAGE = 'average';
-const RESOURCE_ALERT_MODE_CONTINUOUS = 'continuous';
-function getAlertCutoffMinute(now, buckets) {
-  return Math.floor(now / RESOURCE_ALERT_BUCKET_MS) * RESOURCE_ALERT_BUCKET_MS -
-    Math.max(0, buckets - 1) * RESOURCE_ALERT_BUCKET_MS;
-}
-
 function parseAllowedOrigins(corsAllowedOrigins) {
   if (!corsAllowedOrigins || corsAllowedOrigins.trim() === '') {
     return [];
@@ -93,24 +71,8 @@ function parseAllowedOrigins(corsAllowedOrigins) {
     .filter(o => o !== '');
 }
 
-function toFiniteNumber(value) {
-  const number = Number(value);
-  return Number.isFinite(number) ? number : null;
-}
-
-function normalizeMetricTimestamp(value, fallback = Date.now()) {
-  const number = Number(value);
-  if (!Number.isFinite(number) || number <= 0) return fallback;
-  return number < 10000000000 ? number * 1000 : number;
-}
-
-function toPublicIpReachability(value) {
-  const normalized = String(value ?? '').trim().toLowerCase();
-  return normalized && normalized !== '0' && normalized !== 'false' ? '1' : '0';
-}
-
 function normalizeConfigSchema(value) {
-  const raw = String(value ?? '').trim();
+  const raw = String(value ?? '').trim().slice(0, 12);
   if (!raw) return '';
   const number = Number(raw);
   return Number.isInteger(number) && number > 0 ? String(number) : raw;
@@ -118,7 +80,7 @@ function normalizeConfigSchema(value) {
 
 function normalizeConfigMd5(value) {
   const raw = String(value ?? '').trim().toLowerCase();
-  return raw || 'none';
+  return /^[a-f0-9]{32}$/.test(raw) ? raw : 'none';
 }
 
 function firstDefined(...values) {
@@ -128,202 +90,39 @@ function firstDefined(...values) {
   return undefined;
 }
 
-function maskPublicIpFields(data) {
-  if (!data || typeof data !== 'object') return data;
-  let masked = data;
-  const ensureMaskedCopy = () => {
-    if (masked === data) masked = { ...data };
-  };
 
-  if (Object.prototype.hasOwnProperty.call(data, 'ip_v4')) {
-    ensureMaskedCopy();
-    masked.ip_v4 = toPublicIpReachability(data.ip_v4);
-  }
-  if (Object.prototype.hasOwnProperty.call(data, 'ip_v6')) {
-    ensureMaskedCopy();
-    masked.ip_v6 = toPublicIpReachability(data.ip_v6);
-  }
-  for (const field of ['data', 'payload', 'metrics']) {
-    if (data[field] && typeof data[field] === 'object' && !Array.isArray(data[field])) {
-      const nested = maskPublicIpFields(data[field]);
-      if (nested !== data[field]) {
-        ensureMaskedCopy();
-        masked[field] = nested;
-      }
-    }
-  }
-  return masked;
-}
+const MetricsState = withScheduling(withHistory(withAlertWindows(withBroadcast(class {}))));
 
-function maskPublicIpSample(sample) {
-  if (!sample || typeof sample !== 'object') return sample;
-  if (sample.data && typeof sample.data === 'object') {
-    return { ...sample, data: maskPublicIpFields(sample.data) };
-  }
-  if (sample.payload && typeof sample.payload === 'object') {
-    return { ...sample, payload: maskPublicIpFields(sample.payload) };
-  }
-  if (sample.metrics && typeof sample.metrics === 'object') {
-    return { ...sample, metrics: maskPublicIpFields(sample.metrics) };
-  }
-  return sample;
-}
-
-function maskPublicIpUpdate(update) {
-  if (!update || !Array.isArray(update.samples)) return update;
-  return {
-    ...update,
-    samples: update.samples.map(maskPublicIpSample)
-  };
-}
-
-// 连接数缺失时必须保持 null：兜底成 0 会让不报该字段的旧 agent 被判为“已恢复”。
-function toOptionalCount(value) {
-  if (value === undefined || value === null || value === '') return null;
-  return toFiniteNumber(value);
-}
-
-function normalizeResourceAlertSample(sample) {
-  if (!sample || typeof sample !== 'object') {
-    return null;
-  }
-
-  const data = sample.data || sample.payload || sample.metrics;
-  if (!data || typeof data !== 'object' || Array.isArray(data)) {
-    return null;
-  }
-
-  const metrics = data.metrics || data.payload || data;
-  const ts = normalizeMetricTimestamp(sample.ts || sample.timestamp || metrics.sample_timestamp || metrics.last_updated || metrics.timestamp);
-  const cpu = toFiniteNumber(metrics.cpu);
-  const ramTotal = toFiniteNumber(metrics.ram_total);
-  const ramUsed = toFiniteNumber(metrics.ram_used);
-  const ram = ramTotal && ramTotal > 0 && ramUsed !== null
-    ? (ramUsed / ramTotal) * 100
-    : null;
-  const diskTotal = toFiniteNumber(metrics.disk_total);
-  const diskUsed = toFiniteNumber(metrics.disk_used);
-  const disk = diskTotal && diskTotal > 0 && diskUsed !== null
-    ? (diskUsed / diskTotal) * 100
-    : null;
-  const netIn = Math.max(0, toFiniteNumber(metrics.net_in_speed) ?? 0);
-  const netOut = Math.max(0, toFiniteNumber(metrics.net_out_speed) ?? 0);
-  const tcpConn = toOptionalCount(metrics.tcp_conn);
-  const udpConn = toOptionalCount(metrics.udp_conn);
-
-  return {
-    ts,
-    minuteTs: Math.floor(ts / RESOURCE_ALERT_BUCKET_MS) * RESOURCE_ALERT_BUCKET_MS,
-    cpu,
-    ram,
-    disk,
-    netIn,
-    netOut,
-    netTotal: netIn + netOut,
-    tcpConn,
-    udpConn
-  };
-}
-
-function normalizeThresholds(thresholds = {}) {
-  const normalize = value => {
-    const number = Number(value);
-    return Number.isFinite(number) && number > 0 ? number : 0;
-  };
-
-  return {
-    cpu: normalize(thresholds.cpuPercent),
-    ram: normalize(thresholds.ramPercent),
-    disk: normalize(thresholds.diskPercent),
-    netIn: normalize(thresholds.netInBps),
-    netOut: normalize(thresholds.netOutBps),
-    netTotal: normalize(thresholds.netTotalBps),
-    tcpConn: normalize(thresholds.tcpConn),
-    udpConn: normalize(thresholds.udpConn)
-  };
-}
-
-function normalizeResourceAlertMode(value) {
-  return String(value || '').trim().toLowerCase() === RESOURCE_ALERT_MODE_CONTINUOUS
-    ? RESOURCE_ALERT_MODE_CONTINUOUS
-    : RESOURCE_ALERT_MODE_AVERAGE;
-}
-
-function getMetricValue(sample, metric) {
-  const value = sample?.[metric];
-  return Number.isFinite(value) ? value : null;
-}
-
-function summarizeMetric(samples, metric) {
-  const values = samples
-    .map(sample => getMetricValue(sample, metric))
-    .filter(value => value !== null);
-  if (values.length === 0) return null;
-  const sum = values.reduce((total, value) => total + value, 0);
-  return {
-    current: values[values.length - 1],
-    min: Math.min(...values),
-    max: Math.max(...values),
-    avg: sum / values.length
-  };
-}
-
-function getResourceAlertSampleSpan(samples) {
-  if (!Array.isArray(samples) || samples.length < 2) return 0;
-  return Math.max(0, samples[samples.length - 1].minuteTs - samples[0].minuteTs);
-}
-
-function getResourceAlertLatestTolerance(samples) {
-  if (!Array.isArray(samples) || samples.length < 2) return RESOURCE_ALERT_LATEST_TOLERANCE_MS;
-  const avgSpacing = getResourceAlertSampleSpan(samples) / (samples.length - 1);
-  return Math.max(RESOURCE_ALERT_LATEST_TOLERANCE_MS, avgSpacing * 1.5);
-}
-
-function hasSufficientResourceAlertSamples(samples, windowMinutes) {
-  if (!Array.isArray(samples) || samples.length < RESOURCE_ALERT_MIN_SAMPLE_COUNT) return false;
-
-  const requiredByCount = Math.ceil(windowMinutes * RESOURCE_ALERT_MIN_SAMPLE_RATIO);
-  if (samples.length >= requiredByCount) return true;
-
-  const targetSpan = Math.max(1, windowMinutes - 1) *
-    RESOURCE_ALERT_BUCKET_MS *
-    RESOURCE_ALERT_MIN_SAMPLE_RATIO;
-  return getResourceAlertSampleSpan(samples) >= targetSpan;
-}
-
-export class MetricsBroadcaster {
+export class MetricsBroadcaster extends MetricsState {
   constructor(state, env) {
+    super();
     this.state = state;
     this.env = env;
-    // 仅用于新页面快速接上最近一包数据；DO 重启或休眠回收后允许自然丢失。
-    this.latestReportUpdates = new Map();
-    this.resourceAlertWindows = new Map();
-    this.resourceAlertSnapshotLoaded = false;
-    this.resourceAlertSnapshotLoad = null;
-    this.resourceAlertSnapshotSave = null;
-    this.resourceAlertGeneration = 0;
-    this.resourceAlertSnapshotDirty = false;
-    this.resourceAlertLastSnapshotSave = 0;
-    this.resourceAlertCacheActiveUntil = 0;
     this.agentServerDetails = new Map();
-    this.agentHistoryWrites = new Map();
-    this.standardAgentWebSocketCount = 0;
-    this.standardAgentWebSockets = new Set();
-    this.lastAgentRealtimeHintAt = 0;
-    this.pendingFrontendBroadcasts = new Map();
-    this.frontendBroadcastTimer = null;
-    this.pendingFrontendBroadcastTs = 0;
-
-    // 自动响应 ping 心跳，DO 无需被唤醒
-    // @ts-ignore - Cloudflare Workers 运行时提供 WebSocketRequestResponsePair
-    this.state.setWebSocketAutoResponse(
-      // @ts-ignore
-      new WebSocketRequestResponsePair(
-        JSON.stringify({ type: 'ping' }),
-        JSON.stringify({ type: 'pong' })
-      )
-    );
+    this.detailQueries = new Map();
+    this.protocols = new ProtocolObservations(state.storage);
+    this.batchStats = { requests: 0, hosts: 0, replayOnly: 0 };
+    this.closed = new WeakSet();
+    this.frames = new WeakMap();
+    this.state.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
   }
+
+  get sessions() {
+    return this.registry ??= new SessionRegistry(this);
+  }
+
+  async _ready(closing) {
+    this.registry ??= new SessionRegistry(this, closing);
+    await this.registry.ready(this.state.storage);
+    this.registry.activateLegacy();
+  }
+
+  get fullSubscribers() { return this.sessions.fullSubscribers; }
+  get subscribedServerRefCount() { return this.sessions.subscribedServerRefCount; }
+
+  _getFrontendSubscriberCount() { return this.sessions.subscribers; }
+  _getFrontendAllSubscriberCount() { return this.sessions.tables; }
+  _getAgentReportWebSockets() { return [...this.sessions.agents]; }
 
   _isValidServerId(id) {
     return (
@@ -363,69 +162,6 @@ export class MetricsBroadcaster {
     return { ok: true, ids: normalized };
   }
 
-  _normalizeResourceAlertServerIds(ids) {
-    if (!Array.isArray(ids) || ids.length > RESOURCE_ALERT_MAX_SERVERS) {
-      return { ok: false, ids: [] };
-    }
-
-    const seen = new Set();
-    const normalized = [];
-    for (const id of ids) {
-      if (typeof id !== 'string') {
-        return { ok: false, ids: [] };
-      }
-
-      const value = id.trim();
-      if (!this._isValidServerId(value)) {
-        return { ok: false, ids: [] };
-      }
-
-      if (seen.has(value)) continue;
-      seen.add(value);
-      normalized.push(value);
-    }
-    return { ok: true, ids: normalized };
-  }
-
-  _normalizeResourceAlertEvaluationRules(rules) {
-    if (
-      !Array.isArray(rules) ||
-      rules.length === 0 ||
-      rules.length > RESOURCE_ALERT_EVALUATE_RULE_BATCH_MAX
-    ) {
-      return { ok: false, rules: [] };
-    }
-
-    const normalized = [];
-    for (const rule of rules) {
-      if (!rule || typeof rule !== 'object' || Array.isArray(rule)) {
-        return { ok: false, rules: [] };
-      }
-
-      const ruleId = typeof rule.ruleId === 'string'
-        ? rule.ruleId.trim()
-        : String(rule.ruleId || '').trim();
-      if (!this._isValidServerId(ruleId)) {
-        return { ok: false, rules: [] };
-      }
-
-      const serverIds = this._normalizeResourceAlertServerIds(rule.serverIds);
-      if (!serverIds.ok) {
-        return { ok: false, rules: [] };
-      }
-
-      normalized.push({
-        ruleId,
-        serverIds: serverIds.ids,
-        mode: rule.mode,
-        windowMinutes: rule.windowMinutes,
-        thresholds: rule.thresholds
-      });
-    }
-
-    return { ok: true, rules: normalized };
-  }
-
   _closeInvalidSubscription(ws) {
     try {
       ws.close(WS_POLICY_VIOLATION, 'invalid subscription');
@@ -439,45 +175,6 @@ export class MetricsBroadcaster {
     return typeof msg.scope === 'string' ? msg.scope : null;
   }
 
-  // 根据 scope 和 serverIds 判断是否需要接收某台服务器的更新
-  _shouldDeliver(sessionScope, serverId, serverIds) {
-    if (!sessionScope) return false;
-    if (sessionScope === 'all') {
-      if (!serverIds || serverIds.length === 0) return false;
-      return serverIds.includes(serverId);
-    }
-    return sessionScope === serverId;
-  }
-
-  _getFrontendWebSockets() {
-    return this.state.getWebSockets().filter(ws => {
-      const attachment = ws.deserializeAttachment();
-      return !attachment || attachment.kind !== AGENT_REPORT_KIND;
-    });
-  }
-
-  _getFrontendSubscriberCount() {
-    return this._getFrontendWebSockets().length;
-  }
-
-  _getFrontendAllSubscriberCount() {
-    return this._getFrontendWebSockets().filter(ws => {
-      const attachment = ws.deserializeAttachment();
-      return attachment?.scope === 'all';
-    }).length;
-  }
-
-  _getAgentReportWebSockets() {
-    const sockets = new Set(this.standardAgentWebSockets);
-    for (const ws of this.state.getWebSockets()) {
-      const attachment = ws.deserializeAttachment();
-      if (attachment?.kind === AGENT_REPORT_KIND) {
-        sockets.add(ws);
-      }
-    }
-    return Array.from(sockets);
-  }
-
   _isWebSocketUpgrade(request) {
     const upgradeHeader = request.headers.get('Upgrade');
     return !!upgradeHeader && upgradeHeader.toLowerCase() === 'websocket';
@@ -487,46 +184,6 @@ export class MetricsBroadcaster {
     try {
       ws.send(JSON.stringify(payload));
     } catch (_) {}
-  }
-
-  _acceptStandardAgentWebSocket(server, initialAttachment) {
-    // Agent 上报连接使用标准 WebSocket API，避免每条业务消息都成为 hibernation wakeup。
-    // 代价是只要 Agent 长连接存在，本 DO 就不能休眠，会持续产生 duration。
-    server.accept();
-
-    const session = { attachment: initialAttachment || {} };
-    const ws = {
-      send: data => server.send(data),
-      close: (code, reason) => server.close(code, reason),
-      serializeAttachment(value) {
-        session.attachment = value || {};
-      },
-      deserializeAttachment() {
-        return session.attachment;
-      }
-    };
-
-    this.standardAgentWebSocketCount += 1;
-    this.standardAgentWebSockets.add(ws);
-    let cleaned = false;
-    const cleanup = () => {
-      if (cleaned) return;
-      cleaned = true;
-      this.standardAgentWebSocketCount = Math.max(0, this.standardAgentWebSocketCount - 1);
-      this.standardAgentWebSockets.delete(ws);
-    };
-
-    server.addEventListener('message', event => {
-      this._handleAgentReportMessage(ws, event.data, ws.deserializeAttachment())
-        .catch(error => {
-          console.warn('[update-ws] Agent standard WebSocket message failed:', error?.message || error);
-          this._closeWsWithError(ws, 'Internal error', 500);
-        });
-    });
-    server.addEventListener('close', cleanup);
-    server.addEventListener('error', cleanup);
-
-    return ws;
   }
 
   _closeWsWithError(ws, message, code = 400, extra = {}, closeCode = WS_POLICY_VIOLATION, closeReason = message) {
@@ -542,14 +199,22 @@ export class MetricsBroadcaster {
     } catch (_) {}
   }
 
+  _observeScheduleFallback(ws, reason) {
+    const a = ws.deserializeAttachment?.();
+    if (!a?.authenticated || !a.serverId) return;
+    const write = this.protocols.record(a.serverId, null, reason);
+    this.state.waitUntil?.(write);
+  }
+
   _closeWsForInactiveAgentSchedule(ws) {
+    this._observeScheduleFallback(ws, '409_window_closed');
     this._closeWsWithError(
       ws,
       'Agent WSS report outside active hours',
       409,
       {
         text: AGENT_WSS_SCHEDULE_INACTIVE,
-        connection_mode: 'http'
+        ...wssFallback({ mode: 'inactive', configured: true })
       },
       WS_TRY_AGAIN_LATER,
       AGENT_WSS_SCHEDULE_INACTIVE
@@ -557,51 +222,18 @@ export class MetricsBroadcaster {
   }
 
   _closeWsForDisabledAgentSchedule(ws) {
+    this._observeScheduleFallback(ws, '409_disabled');
     this._closeWsWithError(
       ws,
       'Agent WSS report disabled',
       409,
       {
         text: AGENT_WSS_SCHEDULE_DISABLED,
-        connection_mode: 'http'
+        ...wssFallback({ mode: 'disabled', configured: false })
       },
       WS_TRY_AGAIN_LATER,
       AGENT_WSS_SCHEDULE_DISABLED
     );
-  }
-
-  _createAgentWssUnavailableResponse(scheduleState) {
-    if (!scheduleState?.configured) {
-      return new Response(JSON.stringify({
-        error: 'Agent WSS report disabled',
-        code: 409,
-        text: AGENT_WSS_SCHEDULE_DISABLED,
-        connection_mode: 'http'
-      }), {
-        status: 409,
-        headers: {
-          'Cache-Control': 'no-store',
-          'Content-Type': 'application/json',
-          [AGENT_WSS_MODE_HEADER]: scheduleState.mode,
-          [AGENT_WSS_REASON_HEADER]: scheduleState.reason
-        }
-      });
-    }
-
-    return new Response(JSON.stringify({
-      error: 'Agent WSS report outside active hours',
-      code: 409,
-      text: AGENT_WSS_SCHEDULE_INACTIVE,
-      connection_mode: 'http'
-    }), {
-      status: 409,
-      headers: {
-        'Cache-Control': 'no-store',
-        'Content-Type': 'application/json',
-        [AGENT_WSS_MODE_HEADER]: scheduleState.mode,
-        [AGENT_WSS_REASON_HEADER]: scheduleState.reason
-      }
-    });
   }
 
   _decodeWsMessage(message) {
@@ -636,7 +268,7 @@ export class MetricsBroadcaster {
       return {
         ...payload,
         id: message.id ?? payload.id,
-        secret: message.secret ?? payload.secret
+        ...(message.secret !== undefined && { secret: message.secret ?? payload.secret })
       };
     }
     return message;
@@ -689,20 +321,31 @@ export class MetricsBroadcaster {
     return normalizeWssReportInterval(serverDetail?.wss_report_interval) * 1000;
   }
 
+  _cacheDetail(key, data) {
+    const now = Date.now();
+    this.agentServerDetails.delete(key);
+    this.agentServerDetails.set(key, { data, time: now });
+    for (const [id, entry] of this.agentServerDetails) {
+      if (this.agentServerDetails.size <= SERVER_DETAIL_CACHE_MAX_ENTRIES &&
+          now - entry.time < AGENT_SERVER_DETAIL_TTL_MS) break;
+      this.agentServerDetails.delete(id);
+    }
+  }
+
   async _getAgentServerDetail(serverId, forceRefresh = false) {
     const key = String(serverId || '');
-    const now = Date.now();
     const cached = this.agentServerDetails.get(key);
-    if (!forceRefresh && cached && now - cached.time < AGENT_SERVER_DETAIL_TTL_MS) {
-      return cached.data;
-    }
-
-    if (forceRefresh) {
-      clearServerDetailCache();
-    }
-    const server = await getServerDetail(this.env.DB, key, true);
-    this.agentServerDetails.set(key, { data: server, time: now });
-    return server;
+    if (!forceRefresh && cached && Date.now() - cached.time < AGENT_SERVER_DETAIL_TTL_MS) return cached.data;
+    if (!forceRefresh && this.detailQueries.has(key)) return this.detailQueries.get(key);
+    if (forceRefresh) clearServerDetailCache();
+    const lookup = getServerDetail(this.env.DB, key, true).then(data => {
+      if (this.detailQueries.get(key) === lookup) this._cacheDetail(key, data);
+      return data;
+    }).finally(() => {
+      if (this.detailQueries.get(key) === lookup) this.detailQueries.delete(key);
+    });
+    this.detailQueries.set(key, lookup);
+    return lookup;
   }
 
   async _resolveAgentContext(ws, attachment, data) {
@@ -721,15 +364,20 @@ export class MetricsBroadcaster {
     const hasSecret = Object.prototype.hasOwnProperty.call(data, 'secret');
     if (!attachment.authenticated || hasSecret) {
       if (data.secret !== this.env.API_SECRET) {
-        this._closeWsWithError(ws, 'Invalid secret', 401);
+        this._closeWsWithError(ws, 'Invalid secret', 401, { reason_code: 'auth_retry', retry_after_hint: 120 });
         return null;
       }
     }
 
     // 不永久信任附件：每次上报都走 120s 缓存复核，服务器删除后最多 120s 内自动断开。
     let serverDetail;
+    const validUntil = Number(attachment.verifiedUntil) || 0;
+    const canRestore = attachment.authenticated && attachment.historyPartitionId &&
+      validUntil > Date.now() && !this.agentServerDetails.has(serverId);
     try {
-      serverDetail = await this._getAgentServerDetail(serverId);
+      serverDetail = canRestore
+        ? { id: serverId, history_partition_id: attachment.historyPartitionId }
+        : await this._getAgentServerDetail(serverId);
     } catch (e) {
       // 查询异常不等于服务器被删除：已认证会话用附件续期，绝不因为 D1 抖动踢掉健康连接。
       // 未认证会话无法续期，用 503 + 1013 让 Agent 稍后重试。
@@ -737,14 +385,15 @@ export class MetricsBroadcaster {
       if (attachment.authenticated && attachment.historyPartitionId) {
         serverDetail = { id: serverId, history_partition_id: attachment.historyPartitionId };
       } else {
-        this._closeWsWithError(ws, 'Service unavailable', 503, { text: 'service_unavailable' }, WS_TRY_AGAIN_LATER, 'Service unavailable');
+        this._closeWsWithError(ws, 'Service unavailable', 503, { text: 'service_unavailable', reason_code: 'auth_retry', retry_after_hint: 1 + Math.floor(Math.random() * 60) }, WS_TRY_AGAIN_LATER, 'Service unavailable');
         return null;
       }
     }
 
     if (!serverDetail) {
       this.agentServerDetails.delete(serverId);
-      this.agentHistoryWrites.delete(serverId);
+      const state = this.agentHistoryWrites.get(serverId);
+      if (!state?.pendingHistoryAggregate && !state?.flushing) this.agentHistoryWrites.delete(serverId);
       this.latestReportUpdates.delete(serverId);
       this._closeWsWithError(ws, 'Server not found', 404, { text: 'server_not_found' });
       return null;
@@ -786,8 +435,16 @@ export class MetricsBroadcaster {
       (attachment.authenticated && Number.isFinite(attachedWssReportIntervalMs) && attachedWssReportIntervalMs > 0
         ? attachedWssReportIntervalMs
         : this._getWssReportIntervalMs(serverDetail));
+    if (!attachment.authenticated) await this._loadDisconnectedHistory(serverId);
+    const checkpoint = this.agentHistoryWrites.get(serverId);
+    const expiresAt = (this.agentServerDetails.get(serverId)?.time || 0) + AGENT_SERVER_DETAIL_TTL_MS;
     const nextAttachment = {
-      ...attachment,
+      ...attachment, ...ws.deserializeAttachment?.(), v: 1, role: 'agent',
+      lastD1WriteTs: Math.max(attachment.lastD1WriteTs || 0, checkpoint?.lastD1WriteTs || 0),
+      configuredMode: normalizeConnectionMode(serverDetail.connection_mode ?? attachment.configuredMode) || 'auto',
+      verifiedUntil: canRestore ? validUntil : expiresAt,
+      intervalExpiresAt: canRestore ? attachment.intervalExpiresAt : expiresAt,
+      onDisk: !!checkpoint?.onDisk,
       kind: AGENT_REPORT_KIND,
       authenticated: true,
       serverId,
@@ -799,6 +456,7 @@ export class MetricsBroadcaster {
       configMd5: agentConfig.md5
     };
     ws.serializeAttachment(nextAttachment);
+    this.sessions.trackAgent(ws, nextAttachment);
 
     return {
       attachment: nextAttachment,
@@ -907,7 +565,10 @@ export class MetricsBroadcaster {
         continue;
       }
 
-      const nextAttachment = { ...attachment };
+      const nextAttachment = {
+        ...attachment, intervalExpiresAt: Date.now() + AGENT_SERVER_DETAIL_TTL_MS,
+        reportIntervalMs: this._getReportIntervalMs(descriptor.config)
+      };
       if (Object.prototype.hasOwnProperty.call(descriptor.config, 'wss_report_interval')) {
         nextAttachment.wssReportIntervalMs = descriptor.config.wss_report_interval * 1000;
       } else {
@@ -968,22 +629,35 @@ export class MetricsBroadcaster {
     return { matched, closed };
   }
 
-  _nextUtcHourAlarmTime() {
-    const nextHour = new Date();
-    nextHour.setUTCMinutes(60, 0, 0);
-    return nextHour.getTime();
-  }
-
-  async _scheduleAgentWssHourAlarm() {
-    if (!this.state?.storage || typeof this.state.storage.setAlarm !== 'function') return;
+  async _scheduleAgentWssHourAlarm(settings) {
+    const storage = this.state.storage;
+    if (!storage?.setAlarm) return;
+    let next = null;
+    const now = Date.now();
+    if (this.sessions.agents.size && getWssReportScheduleState(settings, now).active) {
+      const hour = 3600000;
+      const start = Math.floor(now / hour) * hour;
+      for (let i = 1; i < 24; i++) {
+        if (!getWssReportScheduleState(settings, start + hour * i).active) {
+          next = start + hour * i;
+          break;
+        }
+      }
+    }
     try {
-      await this.state.storage.setAlarm(this._nextUtcHourAlarmTime());
-    } catch (e) {
-      console.warn('[update-ws] Failed to schedule WSS hour alarm:', e?.message || e);
+      const current = storage.getAlarm ? await storage.getAlarm() : this.scheduledAlarm;
+      if ((current ?? null) === next) return;
+      if (next) await storage.setAlarm(next);
+      else await storage.deleteAlarm?.();
+      this.scheduledAlarm = next;
+    } catch {
+      console.warn('[update-ws] schedule alarm unavailable');
     }
   }
 
   async alarm() {
+    await this._ready();
+    this.scheduledAlarm = null;
     const settings = await loadSiteSettings(this.env.DB, { forceRefresh: true });
     const scheduleState = getWssReportScheduleState(settings);
     if (!scheduleState.configured) {
@@ -995,7 +669,7 @@ export class MetricsBroadcaster {
       return;
     }
     if (this._getAgentReportWebSockets().length > 0) {
-      await this._scheduleAgentWssHourAlarm();
+      await this._scheduleAgentWssHourAlarm(settings);
     }
   }
 
@@ -1013,6 +687,7 @@ export class MetricsBroadcaster {
     if (body?.agentReportModeChanged === true) {
       const settings = await loadSiteSettings(this.env.DB, { forceRefresh: true });
       const scheduleState = getWssReportScheduleState(settings);
+      await this._scheduleAgentWssHourAlarm(settings);
       const result = scheduleState.active
         ? { matched: 0, closed: 0 }
         : (scheduleState.configured
@@ -1036,7 +711,10 @@ export class MetricsBroadcaster {
         return Response.json({ error: 'invalid serverIds' }, { status: 400 });
       }
       clearServerDetailCache();
-      for (const id of ids) this.agentServerDetails.delete(id);
+      for (const id of ids) {
+        this.agentServerDetails.delete(id);
+        this.detailQueries.delete(id);
+      }
       const targets = new Set(ids);
       const active = new Map();
       for (const ws of this._getAgentReportWebSockets()) {
@@ -1057,7 +735,7 @@ export class MetricsBroadcaster {
         const placeholders = chunk.map(() => '?').join(',');
         const rows = await this.env.DB.prepare(`SELECT * FROM servers WHERE id IN (${placeholders})`).bind(...chunk).all();
         for (const row of rows.results) {
-          this.agentServerDetails.set(row.id, { data: row, time: Date.now() });
+          this._cacheDetail(row.id, row);
           const { sockets, versions } = active.get(row.id);
           const descriptors = new Map();
           for (const version of versions) {
@@ -1123,272 +801,6 @@ export class MetricsBroadcaster {
     return { ok: true };
   }
 
-  async _ingestRealtimeUpdates(normalizedUpdates, reportTs = Date.now(), options = {}) {
-    if (!Array.isArray(normalizedUpdates) || normalizedUpdates.length === 0) return;
-    if (this._shouldCacheResourceAlertSamples(reportTs)) {
-      await this._ensureResourceAlertSnapshotLoaded();
-      await this._cacheResourceAlertSamples(normalizedUpdates, reportTs);
-    }
-    this._cacheLatestReportUpdates(normalizedUpdates, reportTs);
-    if (options.batchFrontend === true) {
-      this._broadcastBatch(normalizedUpdates, reportTs, 'single');
-      this._queueFrontendBroadcastBatch(normalizedUpdates, reportTs);
-    } else {
-      this._broadcastBatch(normalizedUpdates, reportTs);
-    }
-  }
-
-  _queueFrontendBroadcastBatch(updates, reportTs = Date.now()) {
-    if (!Array.isArray(updates) || updates.length === 0 || this._getFrontendAllSubscriberCount() === 0) return;
-
-    for (const update of updates) {
-      if (!update || !update.serverId || !Array.isArray(update.samples) || update.samples.length === 0) continue;
-      const serverId = String(update.serverId);
-      const existing = this.pendingFrontendBroadcasts.get(serverId);
-      const samples = existing
-        ? existing.samples.concat(update.samples)
-        : update.samples.slice();
-
-      this.pendingFrontendBroadcasts.delete(serverId);
-      this.pendingFrontendBroadcasts.set(serverId, {
-        serverId,
-        samples: samples
-          .sort((a, b) => Number(a?.ts || 0) - Number(b?.ts || 0))
-          .slice(-UPDATE_MAX_BATCH_SAMPLES)
-      });
-    }
-
-    while (this.pendingFrontendBroadcasts.size > LATEST_REPORT_CACHE_MAX_SERVERS) {
-      const oldestServerId = this.pendingFrontendBroadcasts.keys().next().value;
-      if (oldestServerId === undefined) break;
-      this.pendingFrontendBroadcasts.delete(oldestServerId);
-    }
-
-    if (this.pendingFrontendBroadcasts.size === 0) return;
-    this.pendingFrontendBroadcastTs = Math.max(
-      this.pendingFrontendBroadcastTs,
-      Number(reportTs) || Date.now()
-    );
-    if (this.frontendBroadcastTimer !== null) return;
-
-    this.frontendBroadcastTimer = setTimeout(() => {
-      this.frontendBroadcastTimer = null;
-      this._flushFrontendBroadcastBatch();
-    }, AGENT_WSS_FRONTEND_BATCH_WINDOW_MS);
-  }
-
-  _flushFrontendBroadcastBatch() {
-    if (this.frontendBroadcastTimer !== null) {
-      clearTimeout(this.frontendBroadcastTimer);
-      this.frontendBroadcastTimer = null;
-    }
-    if (this.pendingFrontendBroadcasts.size === 0) {
-      this.pendingFrontendBroadcastTs = 0;
-      return;
-    }
-
-    const updates = Array.from(this.pendingFrontendBroadcasts.values());
-    const ts = this.pendingFrontendBroadcastTs || Date.now();
-    this.pendingFrontendBroadcasts = new Map();
-    this.pendingFrontendBroadcastTs = 0;
-    this._broadcastBatch(updates, ts, 'all');
-  }
-
-  _getAgentRealtimeState(now = Date.now()) {
-    const frontendActive = this._getFrontendSubscriberCount() > 0;
-    const resourceAlertActive = this._shouldCacheResourceAlertSamples(now);
-    return {
-      frontendActive,
-      resourceAlertActive,
-      realtimeActive: frontendActive || resourceAlertActive
-    };
-  }
-
-  _normalizeRealtimeState(realtimeState) {
-    if (realtimeState && typeof realtimeState === 'object') {
-      return {
-        frontendActive: realtimeState.frontendActive === true,
-        resourceAlertActive: realtimeState.resourceAlertActive === true,
-        realtimeActive: realtimeState.realtimeActive === true ||
-          realtimeState.frontendActive === true ||
-          realtimeState.resourceAlertActive === true
-      };
-    }
-    return {
-      frontendActive: realtimeState === true,
-      resourceAlertActive: false,
-      realtimeActive: realtimeState === true
-    };
-  }
-
-  _getAgentNextWssReportAfterMs(wssReportIntervalMs, reportIntervalMs, realtimeState) {
-    const normalizedWssReportIntervalMs = Math.max(
-      1000,
-      Number(wssReportIntervalMs) || DEFAULT_WSS_REPORT_INTERVAL * 1000
-    );
-    const state = this._normalizeRealtimeState(realtimeState);
-    const normalizedReportIntervalMs = Math.max(
-      AGENT_MIN_IDLE_WSS_REPORT_INTERVAL_MS,
-      Number(reportIntervalMs) || AGENT_DEFAULT_HISTORY_WRITE_INTERVAL_MS
-    );
-    return state.frontendActive
-      ? normalizedWssReportIntervalMs
-      : normalizedReportIntervalMs;
-  }
-
-  async _getAgentHintReportIntervalMs(attachment) {
-    const attachedReportIntervalMs = Number(
-      attachment?.wssReportIntervalMs ?? attachment?.reportIntervalMs
-    );
-    if (attachment?.serverId) {
-      try {
-        const serverDetail = await this._getAgentServerDetail(attachment.serverId);
-        if (serverDetail) {
-          const configuredReportIntervalMs = this._getWssReportIntervalMs(serverDetail);
-          if (configuredReportIntervalMs) return configuredReportIntervalMs;
-        }
-      } catch (e) {
-        console.warn('[update-ws] Failed to load agent interval for realtime hint:', e?.message || e);
-      }
-    }
-    if (Number.isFinite(attachedReportIntervalMs) && attachedReportIntervalMs > 0) {
-      return attachedReportIntervalMs;
-    }
-    return DEFAULT_WSS_REPORT_INTERVAL * 1000;
-  }
-
-  async _hintAgentRealtimeIntervals(realtimeState = null) {
-    const now = Date.now();
-    const state = realtimeState || this._getAgentRealtimeState(now);
-    if (!state.frontendActive) return 0;
-    if (now - this.lastAgentRealtimeHintAt < 1000) return 0;
-    this.lastAgentRealtimeHintAt = now;
-
-    let hinted = 0;
-    for (const ws of this._getAgentReportWebSockets()) {
-      const attachment = ws.deserializeAttachment() || {};
-      if (
-        attachment.kind !== AGENT_REPORT_KIND ||
-        !attachment.authenticated ||
-        !attachment.serverId
-      ) {
-        continue;
-      }
-
-      const wssReportIntervalMs = await this._getAgentHintReportIntervalMs(attachment);
-      const nextWssReportAfterMs = this._getAgentNextWssReportAfterMs(
-        wssReportIntervalMs,
-        attachment.reportIntervalMs,
-        state
-      );
-      this._sendWsJson(ws, {
-        type: 'ack',
-        ts: Date.now(),
-        realtimeHint: true,
-        nextWssReportAfterMs
-      });
-      hinted += 1;
-    }
-
-    return hinted;
-  }
-
-  async _persistAgentHistoryIfDue(ws, attachment, payload) {
-    const serverId = String(payload.serverId || '');
-    const now = Date.now();
-    const state = this.agentHistoryWrites.get(serverId) || {};
-    const currentAggregate = payload.historyAggregate ||
-      collectHistoryMetricAggregates([{ metrics: payload.metrics }]);
-
-    if (state.flushing) {
-      state.pendingHistoryAggregate = mergeHistoryMetricAggregates(
-        state.pendingHistoryAggregate,
-        currentAggregate
-      );
-      this.agentHistoryWrites.set(serverId, state);
-      return { persisted: false, nextD1WriteAfterMs: 0 };
-    }
-
-    state.pendingHistoryAggregate = mergeHistoryMetricAggregates(
-      state.pendingHistoryAggregate,
-      currentAggregate
-    );
-    const intervalMs = Math.max(
-      1000,
-      Number(payload.reportIntervalMs) ||
-      Number(attachment.reportIntervalMs) ||
-      AGENT_DEFAULT_HISTORY_WRITE_INTERVAL_MS
-    );
-    const lastWriteTs = Math.max(
-      Number(state.lastD1WriteTs) || 0,
-      Number(attachment.lastD1WriteTs) || 0
-    );
-    const nextWriteTs = lastWriteTs + intervalMs;
-
-    if (lastWriteTs > 0 && now < nextWriteTs) {
-      state.lastD1WriteTs = lastWriteTs;
-      this.agentHistoryWrites.set(serverId, state);
-      return { persisted: false, nextD1WriteAfterMs: nextWriteTs - now };
-    }
-
-    state.flushing = true;
-    let committed = false;
-    const aggregateForWrite = state.pendingHistoryAggregate;
-    delete state.pendingHistoryAggregate;
-    this.agentHistoryWrites.set(serverId, state);
-    try {
-      // 探针没探到公网 IP 时用握手连接的来源 IP 按地址族补位。
-      // 只在真正落库的这一帧执行，避免每帧上报都做判空/正则。
-      const metrics = applyClientIpFallback(
-        applyHistoryMetricAggregates(payload.metrics, aggregateForWrite),
-        attachment.clientIp
-      );
-      const write = await saveMetricsHistory(
-        this.env.DB,
-        serverId,
-        payload.historyPartitionId,
-        metrics,
-        payload.regionCode,
-        payload.timestamp,
-        payload.agentVersion
-      );
-      if (!write.ok) throw new Error(write.status);
-      committed = true;
-      const persistedAt = Date.now();
-      state.lastD1WriteTs = persistedAt;
-      if (write.status === 'inserted' && typeof this.state?.waitUntil === 'function') {
-        this.state.waitUntil(this._getAgentServerDetail(serverId).then(detail => {
-          if (!detail) return;
-          return onMetricsPersisted(this.env, detail, metrics, (id, value) => {
-            const entry = this.agentServerDetails.get(id);
-            if (entry?.data) entry.data.traffic_alert_state = value;
-            patchServerDetailCache(id, { traffic_alert_state: value });
-          });
-        }).catch(() => console.warn('[metrics] post-write lookup failed')));
-      }
-      const currentAttachment = ws.deserializeAttachment() || attachment;
-      ws.serializeAttachment({
-        ...currentAttachment,
-        lastD1WriteTs: persistedAt
-      });
-      return {
-        persisted: true,
-        nextD1WriteAfterMs: intervalMs
-      };
-    } catch (e) {
-      // The peer can disconnect after D1 commits. Do not re-aggregate that write.
-      if (committed) return { persisted: true, nextD1WriteAfterMs: intervalMs };
-      state.pendingHistoryAggregate = mergeHistoryMetricAggregates(
-        aggregateForWrite,
-        state.pendingHistoryAggregate
-      );
-      throw e;
-    } finally {
-      state.flushing = false;
-      this.agentHistoryWrites.set(serverId, state);
-    }
-  }
-
   async _handleAgentReportMessage(ws, rawMessage, attachment = {}) {
     // 帧尺寸守卫必须在 decode/JSON.parse 之前：超大帧先复制再解析会白烧 DO 的 CPU 配额。
     const rawSize = typeof rawMessage === 'string'
@@ -1409,6 +821,7 @@ export class MetricsBroadcaster {
     }
 
     if (msg?.type === 'pong') return;
+    if (msg?.type === 'ping') return this._sendWsJson(ws, { type: 'pong' });
 
     const scheduleCheckAfter = Number(attachment.wssScheduleCheckAfter);
     if (Number.isFinite(scheduleCheckAfter) && Date.now() >= scheduleCheckAfter) {
@@ -1472,7 +885,9 @@ export class MetricsBroadcaster {
       serverId: context.serverId,
       samples: broadcastSamples
     }];
-    const realtimeState = this._getAgentRealtimeState(reportTs);
+    await this._ensureResourceAlertSnapshotLoaded();
+    const realtimeState = this._getAgentRealtimeState(reportTs, context.serverId);
+    const observation = this.protocols.record(context.serverId, 'wss', null, reportTs);
     if (realtimeState.realtimeActive) {
       await this._ingestRealtimeUpdates(normalizedUpdates, reportTs, { batchFrontend: true });
     } else {
@@ -1490,11 +905,15 @@ export class MetricsBroadcaster {
       reportIntervalMs: context.reportIntervalMs
     });
 
-    const configAck = await this._buildAgentConfigAck(context);
+    const [configAck] = await Promise.all([
+      this._buildAgentConfigAck(context),
+      observation,
+      (!realtimeState.frontendActive || persisted.persisted) && this._saveReplay([context.serverId])
+    ]);
     const nextWssReportAfterMs = this._getAgentNextWssReportAfterMs(
       context.wssReportIntervalMs,
       context.reportIntervalMs,
-      realtimeState
+      this.sessions.hasDemand(context.serverId)
     );
     this._sendWsJson(ws, {
       type: 'ack',
@@ -1521,7 +940,7 @@ export class MetricsBroadcaster {
     const settings = await loadSiteSettings(this.env.DB, { forceRefresh: true });
     const scheduleState = getWssReportScheduleState(settings);
     if (!scheduleState.active) {
-      return this._createAgentWssUnavailableResponse(scheduleState);
+      return wssUnavailableResponse(scheduleState);
     }
 
     // @ts-ignore - Cloudflare Workers runtime provides WebSocketPair
@@ -1529,12 +948,14 @@ export class MetricsBroadcaster {
     nextHour.setUTCMinutes(60, 0, 0);
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
-    const agentSocket = this._acceptStandardAgentWebSocket(server, {
+    this.state.acceptWebSocket(server, ['agent']);
+    const initial = {
+      v: 1, role: 'agent',
       kind: AGENT_REPORT_KIND,
       authenticated: false,
       serverId: '',
       historyPartitionId: 0,
-      region: request.headers.get('cf-ipcountry') || '',
+      region: (request.headers.get('cf-ipcountry') || '').slice(0, 3),
       agentVersion: normalizeAgentVersion(request.headers.get('X-Agent-Version')),
       // 握手请求头里的来源 IP 随连接保存：后续帧上报无法再拿到握手头，
       // 探针公网 IP 为空时用它按地址族补位。
@@ -1553,14 +974,15 @@ export class MetricsBroadcaster {
         url.searchParams.get('agent_config_md5'),
         request.headers.get(AGENT_CONFIG_MD5_HEADER)
       ))
-    });
-
-    this._sendWsJson(agentSocket, {
+    };
+    server.serializeAttachment(initial);
+    this.sessions.trackAgent(server, initial);
+    this._sendWsJson(server, {
       type: 'hello',
       ts: Date.now(),
       protocol: 'update'
     });
-    await this._scheduleAgentWssHourAlarm();
+    await this._scheduleAgentWssHourAlarm(settings);
 
     const responseHeaders = new Headers();
     if (origin && allowedOrigins.length > 0) {
@@ -1576,6 +998,7 @@ export class MetricsBroadcaster {
   }
 
   async fetch(request) {
+    await this._ready();
     const url = new URL(request.url);
     const path = url.pathname;
     const method = request.method;
@@ -1605,7 +1028,7 @@ export class MetricsBroadcaster {
       }
 
       const raw = url.searchParams.get('subscribe') || 'all';
-      const scope = raw.trim().toLowerCase();
+      const scope = raw.trim().toLowerCase() === 'all' ? 'all' : raw.trim();
       if (!this._isValidScope(scope)) {
         return new Response('Invalid subscription scope', { status: 400 });
       }
@@ -1615,10 +1038,20 @@ export class MetricsBroadcaster {
       const [client, server] = Object.values(pair);
 
       // 使用 DO WebSocket Hibernation API 接管连接
-      this.state.acceptWebSocket(server);
-
-      // 将订阅 scope 和空 serverIds 附加到 WebSocket（休眠后仍保留）
-      server.serializeAttachment({ scope, serverIds: [] });
+      this.state.acceptWebSocket(server, ['frontend']);
+      const initial = {
+        role: 'frontend', v: 1, scope, serverIds: [],
+        view: request.headers.get('X-CFSM-View') === 'admin' ? 'admin' : 'public',
+        // Wait for the explicit filter before raising a table's demand.
+        pending: scope === 'all' ? Date.now() + 1000 : false
+      };
+      server.serializeAttachment(initial);
+      const changed = this.sessions.replace(server, initial);
+      if (changed.length) {
+        const hints = this._applyDemandChanges(changed);
+        if (this.state.waitUntil) this.state.waitUntil(hints);
+        else await hints;
+      }
 
       // 立即发送 hello 让客户端确认连接成功
       try {
@@ -1668,20 +1101,12 @@ export class MetricsBroadcaster {
       }
 
       const reportTs = Date.now();
+      await this._ensureResourceAlertSnapshotLoaded();
       const subscribers = this._getFrontendSubscriberCount();
-      if (subscribers === 0) {
-        return new Response(JSON.stringify({ ok: true, skipped: true, subscribers: 0 }), {
-          headers: { 'Content-Type': 'application/json' }
-        });
-      }
-      if (this._shouldCacheResourceAlertSamples(reportTs)) {
-        await this._ensureResourceAlertSnapshotLoaded();
-        await this._cacheResourceAlertSamples([{
-          serverId,
-          samples: [{ ts: payload?.sample_timestamp || payload?.timestamp || payload?.last_updated || reportTs, data: payload }]
-        }], reportTs);
-      }
-      this._broadcast(serverId, payload);
+      const samples = [{ ts: payload?.sample_timestamp || payload?.timestamp || payload?.last_updated || reportTs, data: payload }];
+      await this._ingestRealtimeUpdates([{ serverId, samples }], reportTs);
+      await this._saveReplay([serverId]);
+      if (!subscribers) return Response.json({ ok: true, skipped: true, subscribers });
       return new Response(JSON.stringify({ ok: true, subscribers }), {
         headers: { 'Content-Type': 'application/json' }
       });
@@ -1716,29 +1141,25 @@ export class MetricsBroadcaster {
         });
       }
 
-      const maintainState = body?.maintainState === true;
-      const latestReportOnly = body?.latestReportOnly === true;
-      const subscribers = this._getFrontendSubscriberCount();
-      if (!maintainState && !latestReportOnly && subscribers === 0) {
-        return new Response(JSON.stringify({ ok: true, skipped: true, count: normalizedUpdates.length, subscribers: 0 }), {
-          headers: { 'Content-Type': 'application/json' }
-        });
-      }
-
+      await this._ensureResourceAlertSnapshotLoaded();
       const reportTs = Date.now();
-      if (latestReportOnly && subscribers === 0) {
+      this.batchStats.requests++;
+      this.batchStats.hosts += normalizedUpdates.length;
+      const reasons = new Map(updates.filter(Boolean).map(item => [String(item.serverId), item.reason]));
+      const observations = Promise.all(normalizedUpdates.map(({ serverId }) =>
+        this.protocols.record(serverId, 'http', reasons.get(serverId), reportTs)));
+      const subscribers = this._getFrontendSubscriberCount();
+      const replayOnly = !subscribers && !this._shouldCacheResourceAlertSamples(reportTs);
+      if (replayOnly) {
+        this.batchStats.replayOnly++;
         this._cacheLatestReportUpdates(normalizedUpdates, reportTs);
-        return new Response(JSON.stringify({
-          ok: true,
-          count: normalizedUpdates.length,
-          subscribers,
-          latestReportOnly: true
-        }), {
-          headers: { 'Content-Type': 'application/json' }
-        });
+      } else {
+        await this._ingestRealtimeUpdates(normalizedUpdates, reportTs);
       }
-
-      await this._ingestRealtimeUpdates(normalizedUpdates, reportTs);
+      await Promise.all([observations, this._saveReplay(normalizedUpdates.map(item => item.serverId))]);
+      if (replayOnly && body.latestReportOnly) {
+        return Response.json({ ok: true, count: normalizedUpdates.length, subscribers, latestReportOnly: true });
+      }
 
       return new Response(JSON.stringify({ ok: true, count: normalizedUpdates.length, subscribers }), {
         headers: { 'Content-Type': 'application/json' }
@@ -1765,6 +1186,7 @@ export class MetricsBroadcaster {
         });
       }
 
+      await this._restoreReplay(normalizedServerIds.ids);
       const updates = this._getLatestReportUpdates(normalizedServerIds.ids);
       const payload = { updates };
 
@@ -1811,420 +1233,43 @@ export class MetricsBroadcaster {
 
     // ── 3) 健康检查 ────────────────────────────────────
     if (method === 'GET' && (path === '/health' || path.endsWith('/health'))) {
-      const subscribers = this._getFrontendSubscriberCount();
-      const agentSockets = this.standardAgentWebSocketCount;
-      const sockets = this.state.getWebSockets().length + agentSockets;
-      return new Response(JSON.stringify({ ok: true, subscribers, sockets, agentSockets }), {
-        headers: { 'Content-Type': 'application/json' }
-      });
+      return Response.json({ ...this.sessions.health(), httpBatchesSinceWake: this.batchStats });
+    }
+
+    // Internal authenticated admin list enrichment. Public health is counts only.
+    if (method === 'POST' && path === '/agent-protocols') {
+      const ids = this._normalizeServerIds((await request.json()).serverIds);
+      if (!ids.ok) return new Response('invalid ids', { status: 400 });
+      const entries = await Promise.all(ids.ids.map(async id => [id, await this.protocols.read(id)]));
+      return Response.json(Object.fromEntries(entries));
     }
 
     return new Response('Not found', { status: 404 });
   }
 
-  // 向所有匹配 scope 的 WebSocket 广播推送
-  _broadcast(serverId, payload) {
-    const ts = Date.now();
-    const updates = [{
-      serverId,
-      samples: [{ ts, data: payload }]
-    }];
-    this._cacheLatestReportUpdates(updates, ts);
-    this._broadcastBatch(updates, ts);
-  }
-
-  _pruneLatestReportUpdates(now = Date.now()) {
-    for (const [serverId, update] of this.latestReportUpdates) {
-      if (!update || now - update.reportTs > LATEST_REPORT_CACHE_TTL_MS) {
-        this.latestReportUpdates.delete(serverId);
-      }
-    }
-  }
-
-  _cacheLatestReportUpdates(updates, reportTs = Date.now()) {
-    this._pruneLatestReportUpdates(reportTs);
-
-    for (const update of updates) {
-      if (!update || !update.serverId || !Array.isArray(update.samples) || update.samples.length === 0) continue;
-      const serverId = String(update.serverId);
-      // delete + set 让 Map 的插入顺序同时代表最近更新时间，便于限制内存上限。
-      this.latestReportUpdates.delete(serverId);
-      this.latestReportUpdates.set(serverId, maskPublicIpUpdate({
-        serverId,
-        reportTs,
-        samples: update.samples
-      }));
-    }
-
-    while (this.latestReportUpdates.size > LATEST_REPORT_CACHE_MAX_SERVERS) {
-      const oldestServerId = this.latestReportUpdates.keys().next().value;
-      if (oldestServerId === undefined) break;
-      this.latestReportUpdates.delete(oldestServerId);
-    }
-  }
-
-  _getLatestReportUpdates(serverIds) {
-    const now = Date.now();
-    this._pruneLatestReportUpdates(now);
-    const updates = [];
-    for (const serverId of serverIds) {
-      const update = this.latestReportUpdates.get(serverId);
-      if (update) {
-        updates.push(maskPublicIpUpdate({
-          ...update,
-          reportAgeMs: Math.max(0, now - update.reportTs)
-        }));
-      }
-    }
-    return updates;
-  }
-
-  _activateResourceAlertCache(now = Date.now()) {
-    this.resourceAlertCacheActiveUntil = Math.max(
-      this.resourceAlertCacheActiveUntil,
-      now + RESOURCE_ALERT_CACHE_ACTIVE_GRACE_MS
-    );
-  }
-
-  _shouldCacheResourceAlertSamples(now = Date.now()) {
-    return now <= this.resourceAlertCacheActiveUntil;
-  }
-
-  async _ensureResourceAlertSnapshotLoaded() {
-    if (this.resourceAlertSnapshotLoaded) return;
-
-    if (!this.resourceAlertSnapshotLoad) {
-      this.resourceAlertSnapshotLoad = this._loadResourceAlertSnapshot()
-        .finally(() => { this.resourceAlertSnapshotLoad = null; });
-    }
-    return this.resourceAlertSnapshotLoad;
-  }
-
-  async _loadResourceAlertSnapshot() {
-    try {
-      const snapshot = await this.state.storage.get(RESOURCE_ALERT_STORAGE_KEY);
-      const windows = Array.isArray(snapshot?.windows) ? snapshot.windows : [];
-      const now = Date.now();
-      const cutoffMinute = getAlertCutoffMinute(now, RESOURCE_ALERT_MAX_BUCKETS);
-
-      for (const item of windows) {
-        if (!item || !item.serverId || !Array.isArray(item.samples)) continue;
-        const samples = item.samples
-          .filter(sample => sample && Number(sample.minuteTs) >= cutoffMinute)
-          .sort((a, b) => a.minuteTs - b.minuteTs)
-          .slice(-RESOURCE_ALERT_MAX_BUCKETS);
-        if (samples.length > 0) {
-          const id = String(item.serverId);
-          const merged = new Map(samples.map(sample => [sample.minuteTs, sample]));
-          for (const sample of this.resourceAlertWindows.get(id)?.samples || []) {
-            if (!(merged.get(sample.minuteTs)?.ts > sample.ts)) merged.set(sample.minuteTs, sample);
-          }
-          this.resourceAlertWindows.set(id, {
-            samples: [...merged.values()].sort((a, b) => a.minuteTs - b.minuteTs).slice(-RESOURCE_ALERT_MAX_BUCKETS)
-          });
-        }
-      }
-
-      this.resourceAlertSnapshotLoaded = true;
-      this.resourceAlertLastSnapshotSave = Number(snapshot?.savedAt) || 0;
-    } catch (e) {
-      console.warn('[resource-alert] load snapshot failed:', e.message || e);
-    }
-  }
-
-  _markResourceAlertDirty() {
-    this.resourceAlertGeneration++;
-    this.resourceAlertSnapshotDirty = true;
-  }
-
-  _pruneResourceAlertWindows(now = Date.now()) {
-    const cutoffMinute = getAlertCutoffMinute(now, RESOURCE_ALERT_MAX_BUCKETS);
-    let changed = false;
-    for (const [serverId, window] of this.resourceAlertWindows) {
-      const originalSamples = Array.isArray(window?.samples) ? window.samples : [];
-      const samples = originalSamples
-        .filter(sample => sample && Number(sample.minuteTs) >= cutoffMinute)
-        .sort((a, b) => a.minuteTs - b.minuteTs)
-        .slice(-RESOURCE_ALERT_MAX_BUCKETS);
-
-      if (samples.length === 0) {
-        this.resourceAlertWindows.delete(serverId);
-        changed = true;
-      } else {
-        const sameSamples = samples.length === originalSamples.length &&
-          samples.every((sample, index) => sample === originalSamples[index]);
-        if (!sameSamples) changed = true;
-        this.resourceAlertWindows.set(serverId, { samples });
-      }
-    }
-
-    while (this.resourceAlertWindows.size > RESOURCE_ALERT_MAX_SERVERS) {
-      const oldestServerId = this.resourceAlertWindows.keys().next().value;
-      if (oldestServerId === undefined) break;
-      this.resourceAlertWindows.delete(oldestServerId);
-      changed = true;
-    }
-
-    if (changed) this._markResourceAlertDirty();
-    return changed;
-  }
-
-  async _cacheResourceAlertSamples(updates, now = Date.now()) {
-    this._pruneResourceAlertWindows(now);
-
-    for (const update of updates) {
-      if (!update || !update.serverId || !Array.isArray(update.samples)) continue;
-      const serverId = String(update.serverId);
-      const minuteMap = new Map(
-        (this.resourceAlertWindows.get(serverId)?.samples || []).map(sample => [sample.minuteTs, sample])
-      );
-
-      for (const sample of update.samples) {
-        const normalized = normalizeResourceAlertSample(sample);
-        if (!normalized || minuteMap.get(normalized.minuteTs)?.ts > normalized.ts) continue;
-        minuteMap.set(normalized.minuteTs, normalized);
-      }
-
-      const samples = Array.from(minuteMap.values())
-        .filter(sample => sample && Number(sample.minuteTs) >= getAlertCutoffMinute(now, RESOURCE_ALERT_MAX_BUCKETS))
-        .sort((a, b) => a.minuteTs - b.minuteTs)
-        .slice(-RESOURCE_ALERT_MAX_BUCKETS);
-
-      if (samples.length > 0) {
-        this.resourceAlertWindows.delete(serverId);
-        this.resourceAlertWindows.set(serverId, { samples });
-        this._markResourceAlertDirty();
-      }
-    }
-
-    await this._persistResourceAlertSnapshotIfNeeded(now);
-  }
-
-  async _persistResourceAlertSnapshotIfNeeded(now = Date.now(), force = false) {
-    // Never overwrite a snapshot we failed to read. Serialize puts across generations.
-    if (!this.resourceAlertSnapshotLoaded) return;
-    if (this.resourceAlertSnapshotSave) {
-      if (!force) return;
-      await this.resourceAlertSnapshotSave.catch(() => {});
-      return this._persistResourceAlertSnapshotIfNeeded(now, true);
-    }
-    if (!this.resourceAlertSnapshotDirty && !force) return;
-    if (!force && now - this.resourceAlertLastSnapshotSave < RESOURCE_ALERT_SNAPSHOT_INTERVAL_MS) return;
-
-    this._pruneResourceAlertWindows(now);
-    const generation = this.resourceAlertGeneration;
-    const windows = [];
-    for (const [serverId, window] of this.resourceAlertWindows) {
-      if (!window || !Array.isArray(window.samples) || window.samples.length === 0) continue;
-      windows.push({
-        serverId,
-        samples: window.samples
-      });
-    }
-
-    try {
-      this.resourceAlertSnapshotSave = this.state.storage.put(RESOURCE_ALERT_STORAGE_KEY, {
-        savedAt: now,
-        windows
-      });
-      await this.resourceAlertSnapshotSave;
-      if (generation === this.resourceAlertGeneration) this.resourceAlertSnapshotDirty = false;
-      this.resourceAlertLastSnapshotSave = now;
-    } catch (e) {
-      console.warn('[resource-alert] persist snapshot failed:', e.message || e);
-    } finally {
-      this.resourceAlertSnapshotSave = null;
-    }
-  }
-
-  _evaluateResourceAlertRule(rule = {}, now = Date.now(), options = {}) {
-    const compact = options.resultFormat === RESOURCE_ALERT_COMPACT_RESULT_FORMAT;
-    const windowMinutesNumber = Number(rule.windowMinutes);
-    const windowMinutes = Number.isInteger(windowMinutesNumber)
-      ? Math.max(5, Math.min(10, windowMinutesNumber))
-      : 5;
-    const cutoffMinute = getAlertCutoffMinute(now, windowMinutes);
-    const mode = normalizeResourceAlertMode(rule.mode);
-    const thresholds = normalizeThresholds(rule.thresholds);
-    const metricThresholds = [
-      ['cpu', thresholds.cpu],
-      ['ram', thresholds.ram],
-      ['disk', thresholds.disk],
-      ['netIn', thresholds.netIn],
-      ['netOut', thresholds.netOut],
-      ['netTotal', thresholds.netTotal],
-      ['tcpConn', thresholds.tcpConn],
-      ['udpConn', thresholds.udpConn]
-    ].filter(([, threshold]) => threshold > 0);
-
-    const alerts = [];
-    const evaluatedServerIds = [];
-    const evaluations = [];
-    if (metricThresholds.length === 0) {
-      return { ruleId: rule.ruleId, now, mode, windowMinutes, alerts, evaluatedServerIds, evaluations };
-    }
-
-    for (const serverId of rule.serverIds || []) {
-      const samples = (this.resourceAlertWindows.get(serverId)?.samples || [])
-        .filter(sample => sample && Number(sample.minuteTs) >= cutoffMinute)
-        .sort((a, b) => a.minuteTs - b.minuteTs);
-      if (!hasSufficientResourceAlertSamples(samples, windowMinutes)) continue;
-
-      const latestSample = samples[samples.length - 1];
-      if (!latestSample || now - latestSample.ts > getResourceAlertLatestTolerance(samples)) continue;
-
-      const metrics = [];
-      const evaluationMetrics = [];
-      let canEvaluateAllMetrics = true;
-      for (const [metric, threshold] of metricThresholds) {
-        const metricSamples = samples
-          .map(sample => ({ sample, value: getMetricValue(sample, metric) }))
-          .filter(item => item.value !== null);
-        if (!hasSufficientResourceAlertSamples(metricSamples.map(item => item.sample), windowMinutes)) {
-          canEvaluateAllMetrics = false;
-          break;
-        }
-        const summary = summarizeMetric(metricSamples.map(item => item.sample), metric);
-        if (!summary) {
-          canEvaluateAllMetrics = false;
-          break;
-        }
-
-        const triggerValue = mode === RESOURCE_ALERT_MODE_AVERAGE ? summary.avg : summary.current;
-        const isTriggered = mode === RESOURCE_ALERT_MODE_AVERAGE
-          ? triggerValue > threshold
-          : metricSamples.every(item => item.value > threshold);
-
-        if (compact && !isTriggered) {
-          // compact-v1：规则级定义只返回一次，节点仅返回 triggerValue/current/min/max/avg。
-          evaluationMetrics.push([triggerValue, summary.current, summary.min, summary.max, summary.avg]);
-        } else {
-          const metricEvaluation = {
-            metric,
-            mode,
-            threshold,
-            triggerValue,
-            triggered: isTriggered,
-            ...summary
-          };
-          evaluationMetrics.push(metricEvaluation);
-          if (isTriggered) metrics.push(metricEvaluation);
-        }
-      }
-
-      if (!canEvaluateAllMetrics) continue;
-      if (compact) {
-        // 告警节点保留完整 alerts 即可；只有未触发节点才可能需要恢复判断。
-        if (metrics.length === 0) evaluations.push({ serverId, metrics: evaluationMetrics });
-      } else {
-        evaluatedServerIds.push(serverId);
-        evaluations.push({
-          serverId,
-          mode,
-          windowMinutes,
-          sampleCount: samples.length,
-          minSampleRatio: RESOURCE_ALERT_MIN_SAMPLE_RATIO,
-          latestTs: latestSample.ts,
-          metrics: evaluationMetrics
-        });
-      }
-
-      if (metrics.length > 0) {
-        alerts.push({
-          serverId,
-          mode,
-          windowMinutes,
-          sampleCount: samples.length,
-          minSampleRatio: RESOURCE_ALERT_MIN_SAMPLE_RATIO,
-          latestTs: latestSample.ts,
-          metrics
-        });
-      }
-    }
-
-    if (compact && (alerts.length > 0 || evaluations.length > 0)) {
-      return {
-        ruleId: rule.ruleId,
-        format: RESOURCE_ALERT_COMPACT_RESULT_FORMAT,
-        metricDefinitions: evaluations.length > 0
-          ? metricThresholds.map(([metric, threshold]) => ({ metric, mode, threshold }))
-          : [],
-        alerts,
-        evaluations
-      };
-    }
-    return { ruleId: rule.ruleId, now, mode, windowMinutes, alerts, evaluatedServerIds, evaluations };
-  }
-
-  async _evaluateResourceAlertRules(rules = [], options = {}) {
-    const now = Date.now();
-    this._pruneResourceAlertWindows(now);
-    const results = [];
-
-    for (const rule of rules) {
-      results.push(this._evaluateResourceAlertRule(rule, now, options));
-    }
-
-    await this._persistResourceAlertSnapshotIfNeeded(now);
-    return { now, results };
-  }
-
-  // WebSocket 收到消息（ping 已被自动响应拦截，不会到达此处）
-  _normalizeBatchUpdates(updates) {
-    const now = Date.now();
-    return updates.map(item => {
-      if (!item || !item.serverId) return null;
-      const serverId = String(item.serverId);
-      const rawSamples = Array.isArray(item.samples)
-        ? item.samples
-        : (item.payload ? [{ ts: now, payload: item.payload }] : []);
-
-      const samples = rawSamples.map(sample => {
-        if (!sample || typeof sample !== 'object') return null;
-        const data = sample.data || sample.payload || sample.metrics;
-        if (!data || typeof data !== 'object') return null;
-        const ts = normalizeMetricTimestamp(sample.ts || sample.timestamp || data.sample_timestamp || data.last_updated || data.timestamp, now);
-        return { ts, data };
-      }).filter(Boolean);
-
-      if (samples.length === 0) return null;
-      samples.sort((a, b) => a.ts - b.ts);
-      return { serverId, samples };
-    }).filter(Boolean);
-  }
-
-  _broadcastBatch(updates, ts = Date.now(), targetScope = null) {
-    const websockets = this._getFrontendWebSockets();
-
-    for (const ws of websockets) {
-      const attachment = ws.deserializeAttachment();
-      if (!attachment) continue;
-      if (targetScope === 'all' && attachment.scope !== 'all') continue;
-      if (targetScope === 'single' && attachment.scope === 'all') continue;
-
-      const scopedUpdates = updates
-        .filter(item => this._shouldDeliver(attachment.scope, item.serverId, attachment.serverIds))
-        .map(maskPublicIpUpdate);
-      if (scopedUpdates.length === 0) continue;
-
-      const message = JSON.stringify({
-        type: 'batchUpdate',
-        ts,
-        updates: scopedUpdates
-      });
-
-      try {
-        ws.send(message);
-      } catch (_) {
-        // WebSocket 已异常关闭，DO 会自动清理
-      }
-    }
-  }
-
   async webSocketMessage(ws, message) {
+    // Keep first authentication, subscribe replacements and close ordered on
+    // one socket. Other hosts and independent D1 work remain concurrent.
+    const previous = this.frames.get(ws);
+    const frame = previous
+      ? previous.then(() => this._dispatchMessage(ws, message))
+      : this._dispatchMessage(ws, message);
+    this.frames.set(ws, frame);
+    try {
+      await frame;
+    } finally {
+      if (this.frames.get(ws) === frame) this.frames.delete(ws);
+    }
+  }
+
+  async _dispatchMessage(ws, message) {
+    await this._ready();
+    if (message === '{"type":"ping"}') {
+      this._sendWsJson(ws, { type: 'pong' });
+      return;
+    }
     const attachment = ws.deserializeAttachment() || {};
-    if (attachment.kind === AGENT_REPORT_KIND) {
-      // 与标准 WebSocket 路径保持一致：未捕获异常会直接抛给 DO runtime，可能重置整个对象。
+    if (isAgent(attachment)) {
       try {
         await this._handleAgentReportMessage(ws, message, attachment);
       } catch (error) {
@@ -2236,15 +1281,15 @@ export class MetricsBroadcaster {
     // 保留处理扩展消息的入口
     try {
       const msg = JSON.parse(message || '{}');
-      if (msg && msg.type === 'subscribe') {
-        const current = ws.deserializeAttachment() || {};
+      if (msg && (msg.type === 'subscribe' || msg.type === 'unsubscribe')) {
+        const current = attachment;
         const rawScope = this._getSubscribeScope(msg, current);
         if (rawScope === null) {
           this._closeInvalidSubscription(ws);
           return;
         }
 
-        const scope = rawScope.trim().toLowerCase();
+        const scope = rawScope.trim().toLowerCase() === 'all' ? 'all' : rawScope.trim();
         if (!this._isValidScope(scope)) {
           this._closeInvalidSubscription(ws);
           return;
@@ -2257,35 +1302,64 @@ export class MetricsBroadcaster {
         }
 
         const serverIds = normalizedServerIds.ids;
-        ws.serializeAttachment({ scope, serverIds });
-        try {
-          ws.send(JSON.stringify({
-            type: 'subscribed',
-            ts: Date.now(),
-            subscribed: scope,
-            count: serverIds.length
-          }));
-        } catch (_) {}
-        try {
-          await this._hintAgentRealtimeIntervals({
-            frontendActive: true,
-            resourceAlertActive: this._shouldCacheResourceAlertSamples(),
-            realtimeActive: true
-          });
-        } catch (e) {
-          console.warn('[ws] Failed to hint agent realtime interval:', e?.message || e);
-        }
-        return;
+
+        const previous = this.sessions.frontends.get(ws);
+        const cleared = scope === 'all' && msg.ids?.length === 0 && previous?.ids.size;
+        const value = await storeSubscription(ws, this.state.storage, {
+          view: current.view, scope, serverIds,
+          visible: msg.type !== 'unsubscribe' && msg.visible !== false && !cleared
+        });
+        const changed = this.sessions.replace(ws, value);
+        this._sendWsJson(ws, { type: 'subscribed', ts: Date.now(), subscribed: scope, count: serverIds.length });
+        if (current.idsKey) await this.state.storage.delete(current.idsKey);
+        await this._applyDemandChanges(changed);
       }
-      if (msg && msg.type === 'pong') return;
-    } catch (_) {}
+    } catch {
+      this._closeInvalidSubscription(ws);
+    }
   }
 
-  // WebSocket 关闭 — DO 自动清理，无需手动移除
-  webSocketClose(ws, code, reason) {}
+  async _applyDemandChanges(changed) {
+    if (!this.sessions.tables) this._flushFrontendBroadcastBatch();
+    if (!changed.length) return;
+    const released = changed.filter(id => !this.sessions.hasDemand(id));
+    await Promise.all([
+      this._hintAgentRealtimeIntervals(null, changed),
+      this._saveReplay(released)
+    ]);
+  }
 
-  // WebSocket 错误 — DO 自动处理
-  webSocketError(ws, error) {}
+  async webSocketClose(ws, code, reason) {
+    if (this.closed.has(ws)) return;
+    this.closed.add(ws);
+    if (code && code !== 1006) {
+      try {
+        if (code === 1000 || (code >= 3000 && code < 5000)) ws.close(code, reason);
+        else ws.close();
+      } catch { /* Already closed locally. */ }
+    }
+    await this.frames.get(ws)?.catch(() => {});
+    await this._ready(ws);
+    const a = ws.deserializeAttachment() || {};
+    if (isAgent(a)) {
+      this.sessions.forgetAgent(ws, a.serverId);
+      if (a.authenticated) {
+        await this._ensureResourceAlertSnapshotLoaded();
+        await this._releaseHistory(a.serverId);
+        if (this.resourceAlertSnapshotDirty) await this._persistResourceAlertSnapshotIfNeeded(Date.now(), true);
+      }
+      if (!this.sessions.agents.size) await this._scheduleAgentWssHourAlarm({});
+    } else {
+      const changed = this.sessions.replace(ws, null);
+      if (a.idsKey) await this.state.storage.delete(a.idsKey);
+      await this._applyDemandChanges(changed);
+    }
+  }
+
+  async webSocketError(ws, error) {
+    try { ws.close(1011, 'socket error'); } catch {}
+    await this.webSocketClose(ws);
+  }
 }
 
 export default MetricsBroadcaster;

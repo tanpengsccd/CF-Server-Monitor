@@ -149,7 +149,7 @@ function seedSamples(broadcaster, serverId, values, now = Date.now()) {
   });
 }
 
-test('minute cron shares one settings read, preserves refresh cadence and adds no requests or writes', async t => {
+test('minute cron shares one settings read, persists the DO alert lease and adds no D1 writes', async t => {
   const messages = setup(t);
   const db = makeDb(makeSettings(), [makeServer(1), makeServer(2, { offline_notify_disabled: '1' })]);
   const { env, calls, storage } = makeEnv(db);
@@ -157,7 +157,7 @@ test('minute cron shares one settings read, preserves refresh cadence and adds n
   assert.deepEqual(db.stats, { settings: 1, legacy: 0, servers: 1, history: 1, batches: 1, offline: 1, resource: 1, writes: 0 });
   assert.equal(calls.length, 1);
   assert.equal(calls[0].resultFormat, RESOURCE_ALERT_COMPACT_RESULT_FORMAT);
-  assert.deepEqual(storage, { reads: 1, writes: 0 });
+  assert.deepEqual(storage, { reads: 1, writes: 1 }, 'checkpoint the first active lease');
 
   t.mock.timers.tick(MINUTE);
   db.timestamps.set('server-1', Date.now());
@@ -368,7 +368,7 @@ for (const mode of ['average', 'continuous']) {
       assert.equal(db.stats.settings, 0);
       assert.equal(db.stats.resource, 12);
       assert.equal(calls.length, 12);
-      assert.equal(storage.writes, 0);
+      assert.equal(storage.writes, 12, 'one persisted alert lease per evaluation minute');
       runs.push({ snapshots, messages: structuredClone(messages), stats: db.stats });
     }
     assert.deepEqual(runs[0], runs[1], 'formats must produce identical persisted state, notifications and D1 work');

@@ -5,7 +5,7 @@ import { routeSampleSnapshot } from '../utils/routeSamples.js';
 import { buildAuthCookie, buildClearAuthCookie, buildUaCookie, buildClearUaCookie, checkAuth, simpleAuthResponse, validateCredentials, generateToken, hasAppPasswordAccess } from '../middleware/auth.js';
 import { getLatestMetricsForAllServers } from '../database/schema.js';
 import { getAllServers, getServerDetail, clearServersListCache } from '../utils/cache.js';
-import { clearAppearanceSettingsCache, isValidThemeOptions, isWssReportConfigured, isWssReportEnabled, normalizeAdminTheme, normalizeBooleanSetting, normalizeDefaultLanguage, normalizeDisplayMode, normalizeExpireNotificationTime, normalizeExpireReminder, normalizeFrontendWsTimeoutMinutes, normalizeLongHistoryPoints, normalizeNotificationLanguage, normalizeNotificationTemplate, normalizeNotificationTimezone, normalizeNotificationWebhookBody, normalizeNotificationWebhookFormat, normalizeNotificationWebhookHeaders, normalizeNotificationWebhookMethod, normalizePreferredTheme, normalizeResourceAlertRules, normalizeTgNotify, normalizeWssReportHours, saveSiteOptions, saveAppearanceOptions, saveThemeOptions, validateAdminTheme, validateAppPassword, validateUserAgent, SITE_FIELDS, APPEARANCE_FIELDS, IMPORTABLE_SITE_FIELDS, IMPORTABLE_APPEARANCE_FIELDS, loadSiteSettings, loadAppearanceOptions } from '../utils/settings.js';
+import { getWssReportScheduleState, clearAppearanceSettingsCache, isValidThemeOptions, isWssReportConfigured, isWssReportEnabled, normalizeAdminTheme, normalizeBooleanSetting, normalizeDefaultLanguage, normalizeDisplayMode, normalizeExpireNotificationTime, normalizeExpireReminder, normalizeFrontendWsTimeoutMinutes, normalizeLongHistoryPoints, normalizeNotificationLanguage, normalizeNotificationTemplate, normalizeNotificationTimezone, normalizeNotificationWebhookBody, normalizeNotificationWebhookFormat, normalizeNotificationWebhookHeaders, normalizeNotificationWebhookMethod, normalizePreferredTheme, normalizeResourceAlertRules, normalizeTgNotify, normalizeWssReportHours, saveSiteOptions, saveAppearanceOptions, saveThemeOptions, validateAdminTheme, validateAppPassword, validateUserAgent, SITE_FIELDS, APPEARANCE_FIELDS, IMPORTABLE_SITE_FIELDS, IMPORTABLE_APPEARANCE_FIELDS, loadSiteSettings, loadAppearanceOptions } from '../utils/settings.js';
 import { mergeMetricsIntoServer } from '../utils/metrics.js';
 import { normalizePctOrNull, normalizeTrafficOveragePolicy } from '../utils/traffic.js';
 import { verifyTurnstileToken, hashPassword } from '../utils/common.js';
@@ -14,7 +14,7 @@ import { addServerColumns } from '../database/updateDatabase.js';
 import { clearResourceAlertState, isSmtpNotificationTarget, sendNotification } from '../services/notification.js';
 import { getNotificationMessages } from '../services/notificationMessages.js';
 import { HISTORY_PARTITION_PICK_SQL, insertServerWithPartition } from '../database/indexOptimization.js';
-import { normalizeConnectionMode, normalizePingMode, normalizeWssReportInterval, validatePingNode, validateNetworkInterfaces } from '../utils/agentConfig.js';
+import { agentProtocolState, normalizeConnectionMode, normalizePingMode, normalizeWssReportInterval, validatePingNode, validateNetworkInterfaces } from '../utils/agentConfig.js';
 import { scheduleAgentReportModeChanged } from '../utils/agentConfigNotify.js';
 import { detectBillingCycle, detectCurrencySymbol, normalizeBillingCycle, normalizeCurrency, normalizePrice, renewExpireDateIfNeeded } from '../utils/serverBilling.js';
 import { THEME_PREVIEW_AUTH_TTL_SECONDS } from '../utils/config.js';
@@ -552,7 +552,27 @@ async function handleSaveThemeOptionsAction({ env, sys, data }) {
   });
 }
 
-async function handleListAction({ env, data }) {
+async function loadProtocolObservations(env, servers) {
+  const binding = env.METRICS_BROADCASTER;
+  const observations = new Map();
+  if (!binding || !servers.length) return observations;
+  try {
+    const stub = binding.get(binding.idFromName('global'));
+    for (let i = 0; i < servers.length; i += 500) {
+      const serverIds = servers.slice(i, i + 500).map(server => String(server.id));
+      const response = await stub.fetch('http://internal/agent-protocols', {
+        method: 'POST', body: JSON.stringify({ serverIds })
+      });
+      if (!response.ok) continue;
+      for (const [id, value] of Object.entries(await response.json())) observations.set(id, value);
+    }
+  } catch {
+    console.warn('[admin] protocol observations unavailable');
+  }
+  return observations;
+}
+
+async function handleListAction({ env, sys, data }) {
   // 管理后台「刷新缓存」会带 refresh: true，跳过本 isolate 的 120 秒列表缓存直接读 D1
   if (data?.refresh === true) {
     clearServersListCache();
@@ -561,10 +581,12 @@ async function handleListAction({ env, data }) {
   }
 
   const servers = await getAllServers(env.DB);
-  const [latestMetricsMap, assetMetaMap, ddnsMap] = await Promise.all([
+  const schedule = getWssReportScheduleState(sys);
+  const [latestMetricsMap, assetMetaMap, ddnsMap, observations] = await Promise.all([
     getLatestMetricsForAllServers(env.DB),
     getAssetMetaMap(env.DB),
-    loadCachedDdnsMap(env.DB)
+    loadCachedDdnsMap(env.DB),
+    loadProtocolObservations(env, servers)
   ]);
 
   const now = Date.now();
@@ -584,6 +606,7 @@ async function handleListAction({ env, data }) {
     const ddnsCfg = ddnsMap.get(String(server.id)) || createEmptyDdnsConfig(String(server.id));
     const item = {
       ...server,
+      ...agentProtocolState(server, schedule, observations.get(String(server.id)), now),
       region_override: server.region || '',
       asset_meta: assetMetaMap.get(String(server.id)) || createEmptyAssetMeta()
     };

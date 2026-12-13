@@ -19,7 +19,7 @@ export function createBroadcastQueue({ delay, realtime, intent, maxHosts = 64, m
     const current = pending.get(id)?.entries || [];
     const entries = (retry ? incoming.concat(current) : current.concat(incoming))
       .sort((a, b) => a.sample.ts - b.sample.ts).slice(-UPDATE_MAX_BATCH_SAMPLES);
-    let size = bytes({ serverId: id, samples: [] }) + 1;
+    let size = bytes({ serverId: id, samples: [], reason: entries.at(-1)?.reason }) + 1;
     let start = entries.length;
     while (start && size + entries[start - 1].size <= maxBytes - 128) {
       size += entries[--start].size;
@@ -45,7 +45,7 @@ export function createBroadcastQueue({ delay, realtime, intent, maxHosts = 64, m
       const flags = await intent(env);
       if (!flags) return;
       const updates = Array.from(batch, ([serverId, item]) => ({
-        serverId, samples: item.entries.map(entry => entry.sample)
+        serverId, reason: item.entries.at(-1)?.reason, samples: item.entries.map(entry => entry.sample)
       }));
       const binding = env.METRICS_BROADCASTER;
       const response = await binding.get(binding.idFromName('global')).fetch('http://internal/batch-push', {
@@ -90,8 +90,8 @@ export function createBroadcastQueue({ delay, realtime, intent, maxHosts = 64, m
   }
 
   return {
-    enqueue(env, id, samples) {
-      merge(id, samples.map(sample => ({ sample, size: bytes(sample) + 1 })));
+    enqueue(env, id, samples, reason) {
+      merge(id, samples.map(sample => ({ sample, reason, size: bytes(sample) + 1 })));
       if (!pending.size) return draining || Promise.resolve();
       if (!draining) draining = drain(env);
       else if (wake && realtime() && dueAt > Date.now() + UPDATE_REALTIME_BATCH_WINDOW_MS) {

@@ -392,3 +392,42 @@ export async function describeAgentConfig(server, settings = null, schemaVersion
   // ua 不参与 md5/body，只作为独立通道下发（HTTP 响应头 / WSS ack），复用已加载的 settings，不产生额外查询。
   return { config, serialized, md5, correction, ua: sanitizeUserAgent(settings?.ua) };
 }
+
+// Transport diagnostics are separate from the versioned, MD5-covered config.
+export function agentProtocolState(server, schedule, observation = {}, now = Date.now()) {
+  const configured_mode = normalizeConnectionMode(server?.connection_mode) || CONNECTION_MODE_AUTO;
+  const cutoff = now - 86400000;
+  const http = observation.http > cutoff;
+  const wss = observation.wss > cutoff;
+  const legacy = http && !wss && observation.legacy;
+  return {
+    configured_mode,
+    effective_mode: configured_mode === CONNECTION_MODE_AUTO && schedule.active && !legacy ? 'wss' : 'http',
+    observed_protocol: http && wss ? 'mixed' : wss ? 'wss' : http ? 'http' : null,
+    last_fallback_reason: observation.reasonAt > cutoff ? observation.reason : null
+  };
+}
+
+export function wssFallback(schedule) {
+  return {
+    connection_mode: 'http',
+    window_state: schedule.mode,
+    reason_code: schedule.configured ? '409_window_closed' : '409_disabled',
+    // Seconds, with per-response jitter. POST continues at the original cadence.
+    retry_after_hint: 60 + Math.floor(Math.random() * 61)
+  };
+}
+
+export function wssUnavailableResponse(schedule) {
+  const fallback = wssFallback(schedule);
+  return Response.json({
+    error: schedule.configured ? 'Agent WSS report outside active hours' : 'Agent WSS report disabled',
+    code: 409, text: schedule.configured ? 'wss_schedule_inactive' : 'wss_disabled',
+    ...fallback
+  }, { status: 409, headers: {
+    'Cache-Control': 'no-store',
+    'X-Agent-Wss-Mode': schedule.mode,
+    'X-Agent-Wss-Reason': schedule.reason,
+    'Retry-After': String(fallback.retry_after_hint)
+  } });
+}

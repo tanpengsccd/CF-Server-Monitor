@@ -24,18 +24,16 @@ export const DASHBOARD_LATEST_REPORT_ID_CHUNK_SIZE = 500;
 export const LATEST_REPORT_CACHE_TTL_MS = 5 * 60 * 1000;
 export const LATEST_REPORT_CACHE_MAX_SERVERS = 1000;
 
-// /update 上报后的实时广播批处理参数；资源告警无前端订阅时使用较长窗口降低 DO 请求。
+// /update 的实时与回放共用短批处理窗口，跨 isolate 订阅状态由 DO 复核。
 export const UPDATE_REALTIME_BATCH_WINDOW_MS = 5 * 1000;
-export const UPDATE_RESOURCE_ALERT_BATCH_WINDOW_MS = 25 * 1000;
 export const UPDATE_MAX_BATCH_SAMPLES = 300;
 
 // /update 请求体上限：正常 300 样本约 60KB，512KB 留足余量。
 // 超过上限在 JSON 解析前直接拒绝，避免超大 payload 打满 Worker CPU。
 export const UPDATE_MAX_REQUEST_BYTES = 512 * 1024;
-export const UPDATE_FRONTEND_SUBSCRIBER_CHECK_INTERVAL_MS = 5 * 60 * 1000;
 
 // Agent WSS 上报策略：默认历史写入间隔、服务器配置缓存，以及无前端订阅时的最小上报间隔。
-export const AGENT_WSS_FRONTEND_BATCH_WINDOW_MS = 250;
+export const AGENT_WSS_FRONTEND_BATCH_WINDOW_MS = 16;
 export const AGENT_DEFAULT_HISTORY_WRITE_INTERVAL_MS = 60 * 1000;
 export const AGENT_SERVER_DETAIL_TTL_MS = 120 * 1000;
 export const AGENT_MIN_IDLE_WSS_REPORT_INTERVAL_MS = 60 * 1000;

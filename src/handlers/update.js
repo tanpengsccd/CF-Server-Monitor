@@ -7,7 +7,7 @@ import { normalizeAgentVersion, normalizeCorrectionValue, normalizeMetricSamples
 export * from '../utils/metricsIngestion.js';
 import { createErrorResponse, createUnauthorizedResponse, createBadRequestResponse } from '../utils/errors.js';
 import { ensureServerOptimization } from '../database/indexOptimization.js';
-import { getResourceAlertConfig, getWssReportScheduleState, isWssReportConfigured, loadSiteSettings, normalizeBooleanSetting } from '../utils/settings.js';
+import { getWssReportScheduleState, loadSiteSettings } from '../utils/settings.js';
 import { cacheLatestReportUpdate } from '../utils/latestReportCache.js';
 import {
   hasRecentFrontendRealtimeActivity,
@@ -19,6 +19,9 @@ import {
   AGENT_CONFIG_SCHEMA_HEADER,
   AGENT_UA_HEADER,
   describeAgentConfig,
+  agentProtocolState,
+  wssUnavailableResponse,
+  wssFallback,
   normalizeAgentConfigSchemaVersion,
   serializeCorrection
 } from '../utils/agentConfig.js';
@@ -31,17 +34,12 @@ import {
   isAutoDiscoveryEnabled
 } from '../utils/autoDiscovery.js';
 import {
-  UPDATE_FRONTEND_SUBSCRIBER_CHECK_INTERVAL_MS,
   UPDATE_MAX_REQUEST_BYTES,
-  UPDATE_REALTIME_BATCH_WINDOW_MS,
-  UPDATE_RESOURCE_ALERT_BATCH_WINDOW_MS
+  UPDATE_REALTIME_BATCH_WINDOW_MS
 } from '../utils/config.js';
 
 const AGENT_WSS_MODE_HEADER = 'X-Agent-Wss-Mode';
 const AGENT_WSS_REASON_HEADER = 'X-Agent-Wss-Reason';
-const AGENT_WSS_SCHEDULE_INACTIVE = 'wss_schedule_inactive';
-const AGENT_WSS_SCHEDULE_DISABLED = 'wss_disabled';
-let frontendSubscriberSnapshot = { checkedAt: 0, count: 0 };
 
 function logUpdateBadRequest(reason, details = {}) {
   console.warn('[Update] 400 Bad Request:', reason, details);
@@ -90,133 +88,15 @@ function createServerNotFoundResponse() {
   });
 }
 
-async function getCachedFrontendSubscriberCount(env) {
-  const now = Date.now();
-  if (now - frontendSubscriberSnapshot.checkedAt < UPDATE_FRONTEND_SUBSCRIBER_CHECK_INTERVAL_MS) {
-    return frontendSubscriberSnapshot.count;
-  }
-
-  let count = 0;
-  try {
-    const id = env.METRICS_BROADCASTER.idFromName('global');
-    const stub = env.METRICS_BROADCASTER.get(id);
-    const response = await stub.fetch('http://internal/health', {
-      headers: { 'Cache-Control': 'no-store' }
-    });
-    if (response.ok) {
-      const data = await response.json();
-      count = Math.max(0, Number(data?.subscribers) || 0);
-    }
-  } catch (e) {
-    console.warn('[broadcast] subscriber check failed:', e?.message || e);
-  }
-
-  frontendSubscriberSnapshot = { checkedAt: now, count };
-  return count;
-}
-
-function hasResourceAlertNotificationTarget(settings = {}) {
-  if (normalizeBooleanSetting(settings.notification_webhook_enabled) === 'true') {
-    return String(settings.notification_webhook_url || '').trim().length > 0;
-  }
-  return String(settings.tg_bot_token || '').trim().length > 0;
-}
-
+// No isolate has authoritative subscription state. Always send the replay
+// batch, and let the receiving DO recheck demand and alert activity at delivery.
 async function getRealtimeBatchIntent(env) {
-  if (!env?.METRICS_BROADCASTER) return null;
-
-  let resourceAlertEnabled = false;
-  try {
-    const settings = await loadSiteSettings(env.DB);
-    resourceAlertEnabled = hasResourceAlertNotificationTarget(settings) && getResourceAlertConfig(settings).enabled;
-  } catch (e) {
-    console.warn('[broadcast] failed to load realtime gate settings:', e?.message || e);
-  }
-
-  const frontendActive = hasRecentFrontendRealtimeActivity();
-  if (frontendActive) {
-    return {
-      maintainState: resourceAlertEnabled
-    };
-  }
-
-  if (resourceAlertEnabled) {
-    return {
-      maintainState: true
-    };
-  }
-
-  const subscribers = await getCachedFrontendSubscriberCount(env);
-  if (subscribers > 0) {
-    return {
-      maintainState: false
-    };
-  }
-
-  return {
-    maintainState: false,
-    latestReportOnly: true
-  };
-}
-
-async function getBatchFlushDelayMs(env, now = Date.now()) {
-  if (hasRecentFrontendRealtimeActivity(now)) return UPDATE_REALTIME_BATCH_WINDOW_MS;
-
-  try {
-    const settings = await loadSiteSettings(env.DB);
-    if (hasResourceAlertNotificationTarget(settings) && getResourceAlertConfig(settings).enabled) {
-      return UPDATE_RESOURCE_ALERT_BATCH_WINDOW_MS;
-    }
-  } catch (e) {
-    console.warn('[broadcast] failed to load batch delay settings:', e?.message || e);
-  }
-
-  return UPDATE_REALTIME_BATCH_WINDOW_MS;
-}
-
-function buildAgentWssStateHeaders(settings = {}, now = Date.now()) {
-  const state = getWssReportScheduleState(settings, now);
-  return {
-    [AGENT_WSS_MODE_HEADER]: state.mode,
-    [AGENT_WSS_REASON_HEADER]: state.reason
-  };
-}
-
-function createAgentWssScheduleInactiveResponse(settings = {}) {
-  return new Response(JSON.stringify({
-    error: 'Agent WSS report outside active hours',
-    code: 409,
-    text: AGENT_WSS_SCHEDULE_INACTIVE,
-    connection_mode: 'http'
-  }), {
-    status: 409,
-    headers: {
-      'Cache-Control': 'no-store',
-      'Content-Type': 'application/json',
-      ...buildAgentWssStateHeaders(settings)
-    }
-  });
-}
-
-function createAgentWssDisabledResponse() {
-  return new Response(JSON.stringify({
-    error: 'Agent WSS report disabled',
-    code: 409,
-    text: AGENT_WSS_SCHEDULE_DISABLED,
-    connection_mode: 'http'
-  }), {
-    status: 409,
-    headers: {
-      'Cache-Control': 'no-store',
-      'Content-Type': 'application/json',
-      [AGENT_WSS_MODE_HEADER]: 'disabled',
-      [AGENT_WSS_REASON_HEADER]: AGENT_WSS_SCHEDULE_DISABLED
-    }
-  });
+  if (!env.METRICS_BROADCASTER) return null;
+  return { latestReportOnly: true };
 }
 
 const broadcastQueue = createBroadcastQueue({
-  delay: getBatchFlushDelayMs,
+  delay: () => UPDATE_REALTIME_BATCH_WINDOW_MS,
   realtime: hasRecentFrontendRealtimeActivity,
   intent: getRealtimeBatchIntent
 });
@@ -417,16 +297,29 @@ async function handleUpdateCore(request, env, ctx, discovery, authState = null) 
       return Response.json({ error: 'History write failed', code: status, text: write.status }, { status });
     }
 
+    const clientConfigSchema = normalizeAgentConfigSchemaVersion(request.headers.get(AGENT_CONFIG_SCHEMA_HEADER));
+    let schedule;
+    let settings;
+    try {
+      if (clientConfigSchema) settings = await loadSiteSettings(env.DB);
+      if (settings) schedule = getWssReportScheduleState(settings);
+    } catch {
+      console.warn('[Update] protocol settings unavailable');
+    }
+    const fallback = schedule && !schedule.active ? wssFallback(schedule) : null;
+    const retry = request.headers.get('X-Agent-Fallback-Reason') === 'auth_retry';
+    const reason = !clientConfigSchema || clientConfigSchema < 4
+      ? 'client_legacy_schema'
+      : fallback?.reason_code || (retry ? 'auth_retry' : undefined);
     const broadcastSamples = toBroadcastSamples(id, samples, regionCode, agentVersion, latestMetrics);
     cacheLatestReportUpdate(id, broadcastSamples, Date.now());
     // 加入批量队列，由后台定时任务统一推送到 DO
-    if (env.METRICS_BROADCASTER) ctx.waitUntil(broadcastQueue.enqueue(env, id, broadcastSamples));
+    if (env.METRICS_BROADCASTER) ctx.waitUntil(broadcastQueue.enqueue(env, id, broadcastSamples, reason));
     if (write.status === 'inserted') {
       ctx.waitUntil(onMetricsPersisted(env, serverDetail, historyMetrics,
         (serverId, value) => patchServerDetailCache(serverId, { traffic_alert_state: value })));
     }
 
-    const clientConfigSchema = normalizeAgentConfigSchemaVersion(request.headers.get(AGENT_CONFIG_SCHEMA_HEADER));
     if (!clientConfigSchema) {
       return new Response('OK', {
         status: 200,
@@ -435,9 +328,19 @@ async function handleUpdateCore(request, env, ctx, discovery, authState = null) 
     }
 
     try {
-      const settings = await loadSiteSettings(env.DB);
+      settings ??= await loadSiteSettings(env.DB);
+      schedule ??= getWssReportScheduleState(settings);
       if (authState) authState.ua = settings.ua;
-      const wssStateHeaders = buildAgentWssStateHeaders(settings);
+      const status = agentProtocolState(serverDetail, schedule, { http: Date.now(), legacy: clientConfigSchema < 4 });
+      const wssStateHeaders = {
+        [AGENT_WSS_MODE_HEADER]: schedule.mode,
+        [AGENT_WSS_REASON_HEADER]: schedule.reason,
+        'X-Agent-Configured-Mode': status.configured_mode,
+        'X-Agent-Effective-Mode': status.effective_mode,
+        'X-Agent-Observed-Protocol': 'http',
+        ...(reason && { 'X-Agent-Fallback-Reason': reason }),
+        ...(fallback && { 'X-Agent-Retry-After-Hint': String(fallback.retry_after_hint) })
+      };
       const descriptor = await describeAgentConfig(serverDetail, settings, clientConfigSchema);
       const clientConfigMd5 = (request.headers.get(AGENT_CONFIG_MD5_HEADER) || '').trim().toLowerCase();
       const hasCorrection = descriptor.correction !== null;
@@ -483,7 +386,7 @@ function isWebSocketUpgradeRequest(request) {
   return !!upgradeHeader && upgradeHeader.toLowerCase() === 'websocket';
 }
 
-async function forwardWebSocketUpgrade(request, env, internalPath, logPrefix) {
+async function forwardWebSocketUpgrade(request, env, internalPath, logPrefix, admin = false) {
   if (!env || !env.METRICS_BROADCASTER) {
     return new Response(JSON.stringify({ error: 'WebSocket not enabled', code: 503 }), {
       status: 503,
@@ -503,6 +406,7 @@ async function forwardWebSocketUpgrade(request, env, internalPath, logPrefix) {
     const realOrigin = new URL(request.url).origin;
     const headers = new Headers(request.headers);
     headers.set('X-Real-Origin', realOrigin);
+    headers.set('X-CFSM-View', admin ? 'admin' : 'public');
     if (request.cf?.country && !headers.get('cf-ipcountry')) {
       headers.set('cf-ipcountry', request.cf.country);
     }
@@ -524,8 +428,8 @@ async function forwardWebSocketUpgrade(request, env, internalPath, logPrefix) {
 export async function handleWebSocketUpgrade(request, env) {
   const settings = await loadSiteSettings(env.DB, { forceRefresh: true });
   // 私有站点的实时订阅：登录态或第三方 App 口令任一通过即可。
-  const authorized = settings?.is_public === 'true'
-    || await checkWebSocketAuth(request, env, settings)
+  const admin = await checkWebSocketAuth(request, env, settings);
+  const authorized = settings?.is_public === 'true' || admin
     || hasAppPasswordAccess(request, settings);
   if (!authorized) {
     return new Response(JSON.stringify({ error: 'Unauthorized', code: 401 }), {
@@ -534,7 +438,7 @@ export async function handleWebSocketUpgrade(request, env) {
     });
   }
 
-  const response = await forwardWebSocketUpgrade(request, env, '/ws', '[ws]');
+  const response = await forwardWebSocketUpgrade(request, env, '/ws', '[ws]', admin);
   if (response?.status === 101) {
     markFrontendRealtimeActive();
   }
@@ -543,12 +447,7 @@ export async function handleWebSocketUpgrade(request, env) {
 
 export async function handleUpdateWebSocketUpgrade(request, env) {
   const settings = await loadSiteSettings(env.DB);
-  if (!isWssReportConfigured(settings)) {
-    return createAgentWssDisabledResponse();
-  }
-  const scheduleState = getWssReportScheduleState(settings);
-  if (!scheduleState.active) {
-    return createAgentWssScheduleInactiveResponse(settings);
-  }
+  const schedule = getWssReportScheduleState(settings);
+  if (!schedule.active) return wssUnavailableResponse(schedule);
   return forwardWebSocketUpgrade(request, env, '/update', '[update-ws]');
 }

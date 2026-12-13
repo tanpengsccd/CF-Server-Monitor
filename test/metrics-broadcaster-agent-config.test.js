@@ -165,6 +165,10 @@ test('Agent WSS upgrade rejects disabled state with fast-switch envelope', async
   const body = await response.json();
   assert.equal(body.code, 409);
   assert.equal(body.text, 'wss_disabled');
+  assert.equal(body.window_state, 'disabled');
+  assert.equal(body.reason_code, '409_disabled');
+  assert.ok(body.retry_after_hint >= 60 && body.retry_after_hint <= 120);
+  assert.equal(Number(response.headers.get('Retry-After')), body.retry_after_hint);
   assert.equal(body.connection_mode, 'http');
   assert.equal(forwarded, false);
 });
@@ -262,8 +266,10 @@ test('Durable Object rechecks Agent WSS schedule before accepting a socket', asy
   assert.equal(response.headers.get('X-Agent-Wss-Reason'), 'wss_schedule_inactive');
   const body = await response.json();
   assert.equal(body.text, 'wss_schedule_inactive');
+  assert.equal(body.reason_code, '409_window_closed');
+  assert.equal(body.window_state, 'inactive');
   assert.equal(body.connection_mode, 'http');
-  assert.equal(broadcaster.standardAgentWebSocketCount, 0);
+  assert.equal(broadcaster.sessions.agents.size, 0);
 });
 
 test('Durable Object rejects Agent WSS upgrade when report is disabled', async () => {
@@ -285,8 +291,12 @@ test('Durable Object rejects Agent WSS upgrade when report is disabled', async (
   const body = await response.json();
   assert.equal(body.code, 409);
   assert.equal(body.text, 'wss_disabled');
+  assert.equal(body.window_state, 'disabled');
+  assert.equal(body.reason_code, '409_disabled');
+  assert.ok(body.retry_after_hint >= 60 && body.retry_after_hint <= 120);
+  assert.equal(Number(response.headers.get('Retry-After')), body.retry_after_hint);
   assert.equal(body.connection_mode, 'http');
-  assert.equal(broadcaster.standardAgentWebSocketCount, 0);
+  assert.equal(broadcaster.sessions.agents.size, 0);
 });
 
 test('WSS agent config state only requests ack for fields in current report', () => {
@@ -301,48 +311,49 @@ test('WSS agent config state only requests ack for fields in current report', ()
   );
 });
 
-test('WSS agent standard WebSocket adapter preserves attachment state', async () => {
-  const broadcaster = makeBroadcaster();
-  const listeners = {};
-  const sent = [];
-  let accepted = false;
-  const server = {
-    accept() {
-      accepted = true;
-    },
-    send(message) {
-      sent.push(message);
-    },
-    close() {},
-    addEventListener(type, handler) {
-      listeners[type] = handler;
-    }
-  };
-
-  let finish;
-  const handled = new Promise(resolve => {
-    finish = resolve;
+test('Agent upgrade is owned by the hibernation runtime and does not set an all-day alarm', async t => {
+  clearSiteSettingsCache();
+  const sockets = [];
+  const broadcaster = makeBroadcaster(sockets, { DB: makeSettingsDb({ wss_report_enabled: 'true' }) });
+  const originalResponse = globalThis.Response;
+  const originalPair = globalThis.WebSocketPair;
+  t.after(() => {
+    globalThis.Response = originalResponse;
+    globalThis.WebSocketPair = originalPair;
+    clearSiteSettingsCache();
   });
-  broadcaster._handleAgentReportMessage = async (ws, rawMessage, attachment) => {
-    assert.equal(rawMessage, '{"metrics":{}}');
-    assert.equal(attachment.kind, 'agent-report');
-    ws.serializeAttachment({ ...attachment, authenticated: true, serverId: 'server-1' });
-    ws.send('ok');
-    finish();
+  let attachment;
+  let standard = 0;
+  const sent = [];
+  const server = {
+    accept() { standard++; },
+    serializeAttachment(value) { attachment = structuredClone(value); },
+    deserializeAttachment() { return structuredClone(attachment); },
+    send(value) { sent.push(JSON.parse(value)); }
   };
-
-  const ws = broadcaster._acceptStandardAgentWebSocket(server, { kind: 'agent-report' });
-  assert.equal(accepted, true);
-  assert.equal(broadcaster.standardAgentWebSocketCount, 1);
-
-  listeners.message({ data: '{"metrics":{}}' });
-  await handled;
-
-  assert.equal(ws.deserializeAttachment().serverId, 'server-1');
-  assert.deepEqual(sent, ['ok']);
-
-  listeners.close();
-  assert.equal(broadcaster.standardAgentWebSocketCount, 0);
+  globalThis.WebSocketPair = class {
+    constructor() { return { client: {}, server }; }
+  };
+  globalThis.Response = class {
+    constructor(_, init) { Object.assign(this, init); }
+  };
+  broadcaster.state.acceptWebSocket = (ws, tags) => {
+    assert.equal(ws, server);
+    assert.deepEqual(tags, ['agent']);
+    sockets.push(ws);
+  };
+  let alarms = 0;
+  broadcaster.state.storage.setAlarm = async () => { alarms++; };
+  const result = await broadcaster.fetch(makeWebSocketUpgradeRequest('http://internal/update'));
+  assert.equal(result.status, 101);
+  assert.equal(standard, 0);
+  assert.equal(alarms, 0);
+  assert.equal(sockets.length, 1);
+  assert.equal(attachment.role, 'agent');
+  assert.equal(attachment.authenticated, false);
+  assert.equal(sent[0].protocol, 'update');
+  await broadcaster.webSocketMessage(server, '{"type":"ping"}');
+  assert.deepEqual(sent[1], { type: 'pong' });
 });
 
 test('WSS agent ack suggests configured realtime or idle report interval', () => {
