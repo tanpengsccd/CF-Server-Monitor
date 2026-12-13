@@ -124,10 +124,14 @@ const doFetch = async (url, init, timeoutMs = null) => {
     return fetch(url, init)
   }
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  const abort = () => controller.abort()
+  if (init.signal?.aborted) abort()
+  init.signal?.addEventListener('abort', abort)
+  const timer = setTimeout(abort, timeoutMs)
   try {
     return await fetch(url, { ...init, signal: controller.signal })
   } finally {
+    init.signal?.removeEventListener('abort', abort)
     clearTimeout(timer)
   }
 }
@@ -142,6 +146,7 @@ const request = async (method, url, body, options = {}) => {
       method,
       headers,
       body: body != null ? JSON.stringify(body) : undefined,
+      signal: options.signal,
       credentials: 'include'
     }, timeoutMs)
     return { ...(await handleResponse(res, { autoRedirect, baseUrl: base })), baseUrl: base }
@@ -162,6 +167,7 @@ const fetchWithBase = async (baseUrl, url, options, method = 'GET', body = null)
       method,
       headers,
       body,
+      signal: options.signal,
       credentials: 'include'
     }, timeoutMs)
     const result = await handleResponse(res, { autoRedirect, baseUrl })

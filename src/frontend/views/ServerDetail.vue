@@ -2,6 +2,8 @@
   <div class="container">
     <TerminalHeader :title="server.name || 'Loading...'" />
     
+    <ConnectionBar :statuses="[connection]" :total="1" :now="now" :sample="sampleTime(server)" @retry="continueLiveConnection" />
+    <div class="fleet-tools" v-if="statusError" role="alert">获取主机状态失败<button class="btn" @click="fetchCurrentStatus()">重试</button></div>
     <div v-if="loading" class="loading-state">
       <div class="loading-spinner"></div>
       <div class="loading-text">$ {{ trans.loading }}</div>
@@ -9,6 +11,10 @@
 
     <template v-else>
     
+    <div class="fleet-tools" role="status">
+      {{ timeOptions.find(option => option.hours === currentHours)?.label }} · {{ historyStatus }}
+      <button v-if="historyFailed" class="btn" @click="loadAllHistory(currentHours)">重试</button>
+    </div>
     <div class="nav-bar">
       <router-link to="/" class="back-btn">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -396,7 +402,7 @@
 </template>
 
 <script setup>
-import { ref, computed, inject, onMounted, onUnmounted, watch, nextTick, h } from 'vue'
+import { ref, computed, inject, onMounted, onUnmounted, nextTick, h } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import TerminalHeader from '../components/TerminalHeader.vue'
 import Footer from '../components/Footer.vue'
@@ -406,14 +412,20 @@ import { fetchServerDetail, fetchAllHistory, fetchConfig, formatBytes, createLiv
 import { isAdminLoggedIn } from '../utils/http'
 import { getTrafficUsageBytes } from '../composables/useServerCardData'
 import { getPublicAssetUrl } from '../utils/config.js'
-import Chart from 'chart.js/auto'
+import { Chart, LineController, LineElement, PointElement, CategoryScale, LinearScale, Tooltip, Legend, Filler } from 'chart.js'
+import { latestRequest, detailStream, uniqueHistory } from '../utils/detailStream.js'
+import { sampleTime } from '../utils/fleet.js'
+import ConnectionBar from '../components/ConnectionBar.vue'
 import { t, useTranslation } from '../utils/i18n'
-import { CHART, HISTORY } from '../utils/constants'
+import { historySeries, syncChartLabels, createChartPoint, getChartTimestamp } from '../utils/historySeries.js'
+import { CHART } from '../utils/constants'
 import { formatDateTime, normalizeTimestamp as normalizeMetricTimestamp } from '../utils/time.js'
 import useTheme from '../composables/useTheme'
 import { isDisabledProbeMetric } from '../utils/server.js'
-import { resolvePlaybackCursor } from '../utils/playback.js'
+
 import { applyMikusThemeOptions } from '../utils/themeOptions.js'
+
+Chart.register(LineController, LineElement, PointElement, CategoryScale, LinearScale, Tooltip, Legend, Filler)
 
 const route = useRoute()
 const router = useRouter()
@@ -437,7 +449,29 @@ if (indexParam !== undefined && indexParam !== null && !isNaN(parseInt(indexPara
 
 const server = ref({})
 const REALTIME_HISTORY_HOURS = 0.167
-const LATEST_REPORT_MAX_REPLAY_DELAY = 120000
+const historyRequest = latestRequest()
+const statusRequest = latestRequest()
+const configRequest = latestRequest()
+const historyStatus = ref('')
+const historyFailed = ref(false)
+const statusError = ref(false)
+const connection = ref({ state: 'snapshot' })
+const now = ref(Date.now())
+let disposed = false
+let clock
+let lastReport = 0
+let initialized = false
+let readingHistory = false
+const stream = detailStream(serverId, data => {
+  // A recent report may contain older samples. Only move report time forward.
+  const report = Math.max(lastReport, data.last_updated)
+  lastReport = report
+  fetchCurrentStatus({ ...data, report_timestamp: report, last_updated: report })
+}, chart => {
+  syncChartLabels(chart)
+  chart.update('none')
+})
+const markChart = chart => stream.mark(chart)
 const REPORT_CHART_UPDATE_INTERVAL_MS = 30000
 const currentHours = ref(REALTIME_HISTORY_HOURS)
 const lastUpdateText = ref('')
@@ -525,9 +559,9 @@ const hasValidDiskIoPayload = (source) => {
 const isDiskIoField = (key) => key === 'disk'
 
 const getDiskIoNumber = (source, field) => {
-  if (!source || typeof source !== 'object' || !isValidDiskIoObject(source.disk)) return 0
+  if (!source || typeof source !== 'object' || !isValidDiskIoObject(source.disk)) return null
   const raw = hasOwn(source.disk, field) ? source.disk[field] : null
-  return parseDiskIoValue(raw) ?? 0
+  return parseDiskIoValue(raw)
 }
 
 const normalizeDiskIo = (source) => Object.fromEntries(
@@ -563,7 +597,7 @@ const timeOptions = computed(() => {
   ]
 })
 
-const isOnline = computed(() => isServerOnline(server.value))
+const isOnline = computed(() => isServerOnline(server.value, now.value))
 
 const cpuPercent = computed(() => (parseFloat(server.value.cpu) || 0).toFixed(1))
 
@@ -706,22 +740,19 @@ const avgLossNode1 = ref(null)
 const avgLossNode2 = ref(null)
 const avgLossNode3 = ref(null)
 const avgLossNode4 = ref(null)
-let isInitializingCharts = false
+
 let databaseUpgradeAlertShown = false
 let lastReportChartUpdateTime = 0
 
 const isChartExpanded = (key) => !!expandedCharts.value[key]
 
-const resizeChartAfterLayout = (key) => {
-  nextTick(() => {
-    requestAnimationFrame(() => {
-      const chart = charts[key]
-      if (!chart) return
-      if (typeof chart.resize === 'function') chart.resize()
-      chart.update('none')
-    })
-  })
-}
+const resizeChartAfterLayout = key => nextTick(() => {
+  const chart = charts[key]
+  if (!disposed && chart) {
+    chart.resize()
+    markChart(chart)
+  }
+})
 
 const toggleChartExpanded = (key) => {
   expandedCharts.value = {
@@ -737,7 +768,7 @@ const showDiskIoChart = () => {
   nextTick(() => {
     if (!charts.diskIo) return
     if (typeof charts.diskIo.resize === 'function') charts.diskIo.resize()
-    charts.diskIo.update('none')
+    markChart(charts.diskIo)
   })
 }
 
@@ -801,13 +832,9 @@ const safeDestroyCharts = () => {
   } catch (e) { /* ignore */ }
 }
 
-const parseLoadAvg = (loadAvgStr) => {
-  if (!loadAvgStr) return [0, 0, 0]
-  const parts = String(loadAvgStr).trim().split(/\s+/)
-  const load1 = parseFloat(parts[0]) || 0
-  const load5 = parseFloat(parts[1]) || 0
-  const load15 = parseFloat(parts[2]) || 0
-  return [load1, load5, load15]
+const parseLoadAvg = value => {
+  const parts = String(value ?? '').trim().split(/\s+/)
+  return [0, 1, 2].map(i => parseDiskIoValue(parts[i]))
 }
 
 const isLossValid = (value) => !isDisabledProbeMetric(value) && value !== null && value !== undefined && value !== '' && !Number.isNaN(parseFloat(value))
@@ -868,16 +895,6 @@ const hexToRgba = (hex, alpha) => {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`
 }
 
-const getChartTimestamp = (point) => {
-  const ts = Number(point?.x ?? point)
-  return Number.isFinite(ts) ? ts : 0
-}
-
-const createChartPoint = (timestamp, y) => ({
-  x: String(timestamp),
-  y
-})
-
 const formatChartAxisTime = (value) => {
   const ts = Number(value)
   if (!Number.isFinite(ts)) return String(value || '')
@@ -887,25 +904,6 @@ const formatChartAxisTime = (value) => {
   if (currentHours.value <= 1) return `${time}:${pad(date.getSeconds())}`
   if (currentHours.value <= 3) return time
   return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${time}`
-}
-
-const syncChartLabels = (chart) => {
-  if (!chart) return
-  const seen = new Set()
-  const labels = []
-  for (const dataset of chart.data.datasets || []) {
-    for (const point of dataset.data || []) {
-      const ts = getChartTimestamp(point)
-      if (!ts) continue
-      const label = String(ts)
-      if (!seen.has(label)) {
-        seen.add(label)
-        labels.push(label)
-      }
-    }
-  }
-  labels.sort((a, b) => Number(a) - Number(b))
-  chart.data.labels = labels
 }
 
 const ds = (label, color, opts = {}) => ({
@@ -999,7 +997,7 @@ const syncProbeChartVisibility = () => {
         }
       }
     }
-    chart.update('none')
+    markChart(chart)
   }
 }
 
@@ -1026,7 +1024,7 @@ const rebuildGpuChartDatasets = () => {
       newDatasets.push(ds('GPU', '#ff7b72', { fill: true }))
     }
     chart.data.datasets = newDatasets
-    chart.update('none')
+    markChart(chart)
   }
 }
 
@@ -1212,141 +1210,15 @@ const updateChartsTheme = () => {
       }
     }
 
-    chart.update('none')
+    markChart(chart)
   })
 }
 
 const { onThemeChange } = useTheme()
 onThemeChange(updateChartsTheme)
 
-// ≤1h: gap超过5分钟断线; >1h: 按 long_history_points 计算采样间隔，允许点落在桶内不同位置造成的正常漂移
-const getHistoryGapBreakMs = (hours = currentHours.value) => {
-  if (hours <= 1) return 5 * 60 * 1000
-  const configuredPoints = Number(config.value?.long_history_points)
-  const samplePoints = HISTORY.LONG_RANGE_POINT_OPTIONS.includes(configuredPoints)
-    ? configuredPoints
-    : HISTORY.DEFAULT_LONG_RANGE_POINTS
-  const expectedIntervalMs = Math.ceil(hours * 60 * 60 * 1000 / samplePoints)
-  return Math.max(5 * 60 * 1000, expectedIntervalMs * 1.9)
-}
-
-const shouldBreakGap = (prevPoint, nextPoint) => {
-  if (!prevPoint || !nextPoint) return false
-  const prevTime = Number(prevPoint.x)
-  const nextTime = Number(nextPoint.x)
-  if (!Number.isFinite(prevTime) || !Number.isFinite(nextTime)) return false
-  const gap = nextTime - prevTime
-  const breakThreshold = getHistoryGapBreakMs()
-  return gap > breakThreshold
-}
-
-const applyGapBreak = (data) => {
-  if (!data || data.length < 2) return data
-  
-  const result = []
-  for (let i = 0; i < data.length; i++) {
-    result.push(data[i])
-    if (i < data.length - 1) {
-      if (shouldBreakGap(data[i], data[i + 1])) {
-        const currentTime = getChartTimestamp(data[i])
-        const nextTime = getChartTimestamp(data[i + 1])
-        const gap = nextTime - currentTime
-        result.push(createChartPoint(currentTime + gap / 2, null))
-      }
-    }
-  }
-  return result
-}
-
-const appendPointWithGapBreak = (data, point) => {
-  if (!Array.isArray(data)) return [point]
-  let lastPoint = null
-  for (let i = data.length - 1; i >= 0; i--) {
-    const item = data[i]
-    if (item && item.y !== null && item.y !== undefined) {
-      lastPoint = item
-      break
-    }
-  }
-  if (lastPoint && shouldBreakGap(lastPoint, point)) {
-    const lastTime = getChartTimestamp(lastPoint)
-    const pointTime = getChartTimestamp(point)
-    data.push(createChartPoint(lastTime + (pointTime - lastTime) / 2, null))
-  }
-  data.push(point)
-  return data
-}
-
-const getLastDatasetTimestamp = (data) => {
-  if (!Array.isArray(data)) return 0
-  for (let i = data.length - 1; i >= 0; i--) {
-    const x = getChartTimestamp(data[i])
-    if (Number.isFinite(x)) return x
-  }
-  return 0
-}
-
-const updateChartDataset = (chart, datasetIndex, dataPoints, yAccessor) => {
-  if (!chart) return
-
-  const dataset = chart.data.datasets[datasetIndex]
-  if (!dataset) return
-
-  let processedData = []
-  if (dataPoints && dataPoints.length > 0) {
-    processedData = dataPoints.map(d => {
-      return createChartPoint(new Date(d.timestamp).getTime(), yAccessor(d))
-    })
-
-    processedData.sort((a, b) => getChartTimestamp(a) - getChartTimestamp(b))
-    processedData = applyGapBreak(processedData)
-  }
-
-  dataset.data = processedData
-  syncChartLabels(chart)
-  chart.update('none')
-}
-
-const percentAccessor = (usedField, totalField) => (d) => {
-  const total = parseFloat(d[totalField]) || 0
-  return total === 0 ? 0 : (parseFloat(d[usedField]) / total) * 100
-}
-
-const fieldAccessor = (field, allowZero = false) => (d) => {
-  const val = parseFloat(d[field])
-  if (Number.isNaN(val)) return null
-  return allowZero ? val : (val > 0 ? val : null)
-}
-
-const updateLoadChart = (chart, dataPoints) => {
-  if (!chart) return
-
-  let processedData = []
-  if (dataPoints && dataPoints.length > 0) {
-    processedData = dataPoints.map(d => {
-      const loadVal = d.load_avg || '0 0 0'
-      const loads = parseLoadAvg(loadVal)
-      return { 
-        x: new Date(d.timestamp).getTime(), 
-        load1: loads[0],
-        load5: loads[1],
-        load15: loads[2]
-      }
-    })
-
-    processedData.sort((a, b) => a.x - b.x)
-  }
-
-  const load1Data = processedData.map(d => createChartPoint(d.x, d.load1))
-  const load5Data = processedData.map(d => createChartPoint(d.x, d.load5))
-  const load15Data = processedData.map(d => createChartPoint(d.x, d.load15))
-  
-  chart.data.datasets[0].data = applyGapBreak(load1Data)
-  chart.data.datasets[1].data = applyGapBreak(load5Data)
-  chart.data.datasets[2].data = applyGapBreak(load15Data)
-  syncChartLabels(chart)
-  chart.update('none')
-}
+const { appendPointWithGapBreak, getLastDatasetTimestamp, updateChartDataset, percentAccessor, fieldAccessor } =
+  historySeries(currentHours, config, markChart)
 
 const clearDiskIoChart = () => {
   const chart = charts.diskIo
@@ -1355,12 +1227,24 @@ const clearDiskIoChart = () => {
     dataset.data = []
   }
   chart.data.labels = []
-  chart.update('none')
+  markChart(chart)
 }
 
-const loadAllHistory = async (hours) => {
+const loadAllHistory = async (hours, chartsAvailable = Promise.resolve()) => {
+  readingHistory = true
+  stream.hold()
+  const signal = historyRequest.start()
+  historyStatus.value = '正在读取历史数据…'
+  historyFailed.value = false
   try {
-    const allData = await fetchAllHistory(serverId, hours, apiIndex.value)
+    const [rows] = await Promise.all([
+      fetchAllHistory(serverId, hours, apiIndex.value, { signal, timeoutMs: 60000 }),
+      chartsAvailable
+    ])
+    if (signal.aborted || disposed || currentHours.value !== hours) return
+    const allData = uniqueHistory(rows)
+    historyStatus.value = allData.length ? `${allData.length} 个采样点` : '暂无历史数据'
+
     lastReportChartUpdateTime = 0
     lossHistoryFields.value = Object.fromEntries(PING_FIELD_DEFS.map(item => [
       item.lossField,
@@ -1405,75 +1289,43 @@ const loadAllHistory = async (hours) => {
       updateChartDataset(charts.net, 1, allData, fieldAccessor('net_out_speed', true))
       updateChartDataset(charts.conn, 0, allData, fieldAccessor('tcp_conn', true))
       updateChartDataset(charts.conn, 1, allData, fieldAccessor('udp_conn', true))
-      updateChartDataset(charts.ping, 0, allData, fieldAccessor('ping_ct', true))
-      updateChartDataset(charts.ping, 1, allData, fieldAccessor('ping_cu', true))
-      updateChartDataset(charts.ping, 2, allData, fieldAccessor('ping_cm', true))
-      updateChartDataset(charts.ping, 3, allData, fieldAccessor('ping_bd', true))
-      updateChartDataset(charts.ping, 4, allData, fieldAccessor('ping_node_1', true))
-      updateChartDataset(charts.ping, 5, allData, fieldAccessor('ping_node_2', true))
-      updateChartDataset(charts.ping, 6, allData, fieldAccessor('ping_node_3', true))
-      updateChartDataset(charts.ping, 7, allData, fieldAccessor('ping_node_4', true))
-      updateChartDataset(charts.loss, 0, allData, fieldAccessor('loss_ct', true))
-      updateChartDataset(charts.loss, 1, allData, fieldAccessor('loss_cu', true))
-      updateChartDataset(charts.loss, 2, allData, fieldAccessor('loss_cm', true))
-      updateChartDataset(charts.loss, 3, allData, fieldAccessor('loss_bd', true))
-      updateChartDataset(charts.loss, 4, allData, fieldAccessor('loss_node_1', true))
-      updateChartDataset(charts.loss, 5, allData, fieldAccessor('loss_node_2', true))
-      updateChartDataset(charts.loss, 6, allData, fieldAccessor('loss_node_3', true))
-      updateChartDataset(charts.loss, 7, allData, fieldAccessor('loss_node_4', true))
-      updateLoadChart(charts.load, allData)
-
-      const avg = (arr, field, skipZero = true) => {
-        const vals = arr.map(d => parseFloat(d[field])).filter(v => !isNaN(v) && (skipZero ? v !== 0 : true))
-        return vals.length ? Math.round(vals.reduce((s, v) => s + v, 0) / vals.length) : null
+      const loads = allData.map(row => ({ timestamp: row.timestamp, values: parseLoadAvg(row.load_avg) }))
+      for (let i = 0; i < 3; i++) updateChartDataset(charts.load, i, loads, row => row.values[i])
+      const avg = (field, min) => {
+        const values = allData.map(row => parseFloat(row[field])).filter(value => value >= min)
+        return values.length ? Math.round(values.reduce((a,b) => a + b, 0) / values.length) : null
       }
-      avgPingCt.value = avg(allData, 'ping_ct')
-      avgPingCu.value = avg(allData, 'ping_cu')
-      avgPingCm.value = avg(allData, 'ping_cm')
-      avgPingBd.value = avg(allData, 'ping_bd')
-      avgPingNode1.value = avg(allData, 'ping_node_1')
-      avgPingNode2.value = avg(allData, 'ping_node_2')
-      avgPingNode3.value = avg(allData, 'ping_node_3')
-      avgPingNode4.value = avg(allData, 'ping_node_4')
-      avgLossCt.value = avg(allData, 'loss_ct', false)
-      avgLossCu.value = avg(allData, 'loss_cu', false)
-      avgLossCm.value = avg(allData, 'loss_cm', false)
-      avgLossBd.value = avg(allData, 'loss_bd', false)
-      avgLossNode1.value = avg(allData, 'loss_node_1', false)
-      avgLossNode2.value = avg(allData, 'loss_node_2', false)
-      avgLossNode3.value = avg(allData, 'loss_node_3', false)
-      avgLossNode4.value = avg(allData, 'loss_node_4', false)
+      for (const { field, lossField, datasetIndex } of PING_FIELD_DEFS) {
+        updateChartDataset(charts.ping, datasetIndex, allData, fieldAccessor(field, true))
+        updateChartDataset(charts.loss, datasetIndex, allData, fieldAccessor(lossField, true))
+        avgPingRefs[field].value = avg(field, Number.MIN_VALUE)
+        avgLossRefs[lossField].value = avg(lossField, 0)
+      }
       syncProbeChartVisibility()
-    }
-
-    updateAllChartTimeUnits(hours)
-    historyLoaded.value = true
-
-    await nextTick()
-
-    requestAnimationFrame(() => {
-      Object.values(charts).forEach(chart => {
-        chart.resize()
-        chart.update('none')
-      })
-    })
-  } catch (e) {
-    if (e && e.status === 401) {
-      showLoginModal.value = true
-      currentHours.value = REALTIME_HISTORY_HOURS
-      historyLoaded.value = true
-      return
-    }
-
-    if (e && e.message === 'databaseUpgradeRequired') {
-      if (!databaseUpgradeAlertShown) {
-        databaseUpgradeAlertShown = true
-        alert(t(e.message))
+    } else {
+      for (const chart of Object.values(charts)) {
+        if (!chart) continue
+        for (const dataset of chart.data.datasets) dataset.data = []
       }
-      return
+      for (const value of [...Object.values(avgPingRefs), ...Object.values(avgLossRefs)]) value.value = null
     }
-    historyLoaded.value = true
-    console.error('[ERROR] Load history failed:', e)
+    updateAllChartTimeUnits(hours)
+  } catch (e) {
+    if (signal.aborted || disposed || currentHours.value !== hours) return
+    historyFailed.value = true
+    historyStatus.value = e.status === 401 ? '需要登录' : e.message === 'timeout' ? '请求超时' :
+      e.status === 403 ? '历史记录未启用或无权限' : '历史请求失败，保留上次图表'
+    if (e.status === 401) showLoginModal.value = true
+    if (e.message === 'databaseUpgradeRequired' && !databaseUpgradeAlertShown) {
+      databaseUpgradeAlertShown = true
+      alert(t(e.message))
+    }
+  } finally {
+    if (!signal.aborted && !disposed) {
+      readingHistory = false
+      historyLoaded.value = true
+      if (initialized) stream.ready()
+    }
   }
 }
 
@@ -1487,8 +1339,7 @@ const updateAllChartTimeUnits = (hours) => {
       delete chart.options.scales.x.max
     }
     if (chart) {
-      syncChartLabels(chart)
-      chart.update('none')
+      markChart(chart)
     }
   })
 }
@@ -1512,7 +1363,7 @@ const appendDataToChart = (chart, datasetIndex, timestamp, value, isPing = false
   } else if (emptyAsNull && !isLossValid(value)) {
     yVal = null
   } else {
-    yVal = parseFloat(value) || 0
+    yVal = parseDiskIoValue(value)
   }
   
   dataset.data = appendPointWithGapBreak(dataset.data, createChartPoint(time, yVal))
@@ -1522,18 +1373,11 @@ const appendDataToChart = (chart, datasetIndex, timestamp, value, isPing = false
   }
   
   dataset.data = dataset.data.filter(d => getChartTimestamp(d) >= startTime)
-  syncChartLabels(chart)
   
-  chart.update('none')
+  markChart(chart)
 }
 
 const STATIC_FIELDS = ['id', 'name', 'region', 'arch', 'os', 'kernel_version', 'cpu_info', 'cpu_cores', 'gpu_info', 'expire_date', 'server_group', 'traffic_limit', 'net_rx_monthly', 'net_tx_monthly', 'boot_time', 'timestamp', 'ip_v4', 'ip_v6']
-const REALTIME_SAMPLE_FIELDS = new Set([
-  'cpu', 'ram_total', 'ram_used', 'swap_total', 'swap_used',
-  'net_in_speed', 'net_out_speed', 'disk'
-])
-const TIMING_FIELDS = new Set(['last_updated', 'sample_timestamp'])
-
 const appendLoadChartData = (timestamp, loadAvg) => {
   const chart = charts.load
   if (!chart) return
@@ -1553,129 +1397,16 @@ const appendLoadChartData = (timestamp, loadAvg) => {
     chart.data.datasets[i].data = chart.data.datasets[i].data.filter(d => getChartTimestamp(d) >= startTime)
   }
 
-  syncChartLabels(chart)
-  chart.update('none')
+  markChart(chart)
 }
 
 const isRealtimeHistoryRange = () => Math.abs(Number(currentHours.value) - REALTIME_HISTORY_HOURS) < 0.001
 
-let latestReportReplayTimers = new Set()
-
-const clearLatestReportReplayTimers = () => {
-  latestReportReplayTimers.forEach(timer => clearTimeout(timer))
-  latestReportReplayTimers.clear()
-}
-
-const getReplaySampleData = (sample) => {
-  if (!sample || typeof sample !== 'object') return null
-  return sample.data || sample.payload || sample.metrics || null
-}
-
-const buildLiveStatusData = (event) => {
-  const receiveTs = Date.now()
-  // last_updated 必须使用上报方的时间戳，不能用浏览器接收时间，
-  // 否则离线重放缓存上报时会把「最后更新」显示成当前时间。
-  const reportTs = normalizeMetricTimestamp(
-    event?.data?.last_updated ?? event?.data?.timestamp ?? event?.ts,
-    receiveTs
-  )
-  return {
-    ...event.data,
-    sample_timestamp: reportTs,
-    last_updated: reportTs,
-    timestamp: receiveTs
-  }
-}
-
-const scheduleLatestReportReplay = (event, delay) => {
-  const timer = setTimeout(() => {
-    latestReportReplayTimers.delete(timer)
-    fetchCurrentStatus(buildLiveStatusData(event), {
-      mergeMode: 'sample',
-      chartMode: 'sample'
-    })
-  }, delay)
-  latestReportReplayTimers.add(timer)
-}
-
-const toReplayEvents = (update, messageTs = Date.now()) => {
-  if (!update || String(update.serverId) !== String(serverId)) return []
-  const samples = Array.isArray(update.samples) ? update.samples : []
-  return samples
-    .map(sample => {
-      const data = getReplaySampleData(sample)
-      if (!data) return null
-      const ts = normalizeMetricTimestamp(
-        sample.ts ?? sample.timestamp ?? data.sample_timestamp ?? data.last_updated ?? data.timestamp ?? update.ts ?? messageTs,
-        null
-      )
-      return ts ? { ts, data } : null
-    })
-    .filter(Boolean)
-    .sort((a, b) => a.ts - b.ts)
-}
-
-const replayReportUpdate = (update, { messageTs = Date.now(), replayCachedReport = false, includeReportUpdate = true } = {}) => {
-  const events = toReplayEvents(update, messageTs)
-  if (events.length === 0) return
-
-  const shouldReplaySamples = isRealtimeHistoryRange()
-  if (includeReportUpdate) {
-    const latestEvent = events[events.length - 1]
-    fetchCurrentStatus(buildLiveStatusData(latestEvent), {
-      mergeMode: shouldReplaySamples ? 'report' : 'all',
-      chartMode: 'report'
-    })
-  }
-  if (!shouldReplaySamples) return
-
-  const reportTs = normalizeMetricTimestamp(update.reportTs ?? update.report_timestamp, messageTs)
-  const reportAge = Number(update.reportAgeMs)
-  const reportAgeMs = Math.max(0, Number.isFinite(reportAge)
-    ? reportAge
-    : (reportTs ? Date.now() - reportTs : 0))
-  const playbackStartTs = replayCachedReport
-    ? resolvePlaybackCursor(events[0].ts, null, { replayCachedReport: true, reportAgeMs })
-    : events[0].ts
-  if (playbackStartTs === null) return
-
-  let immediateEvent = null
-  const futureEvents = []
-  for (const event of events) {
-    if (event.ts <= playbackStartTs) {
-      immediateEvent = event
-    } else {
-      futureEvents.push(event)
-    }
-  }
-
-  if (immediateEvent) {
-    scheduleLatestReportReplay(immediateEvent, 0)
-  }
-
-  for (const event of futureEvents) {
-    const delay = Math.max(0, Math.min(event.ts - playbackStartTs, LATEST_REPORT_MAX_REPLAY_DELAY))
-    scheduleLatestReportReplay(event, delay)
-  }
-}
-
-const replayLatestReportUpdates = (detailData) => {
-  clearLatestReportReplayTimers()
-  const updates = Array.isArray(detailData?.latestReportUpdates) ? detailData.latestReportUpdates : []
-  for (const update of updates) {
-    replayReportUpdate(update, {
-      messageTs: Date.now(),
-      replayCachedReport: true,
-      includeReportUpdate: false
-    })
-  }
-}
-
 const appendRealtimeSampleCharts = (data, dataTimestamp) => {
   appendDataToChart(charts.cpu, 0, dataTimestamp, data.cpu)
-  const ramPercent = (parseFloat(data.ram_total) > 0) ? (parseFloat(data.ram_used) / parseFloat(data.ram_total)) * 100 : 0
+  const ramPercent = (parseFloat(data.ram_total) > 0) ? (parseFloat(data.ram_used) / parseFloat(data.ram_total)) * 100 : null
   appendDataToChart(charts.ram, 0, dataTimestamp, ramPercent)
-  const swapPercent = (parseFloat(data.swap_total) > 0) ? (parseFloat(data.swap_used) / parseFloat(data.swap_total)) * 100 : 0
+  const swapPercent = (parseFloat(data.swap_total) > 0) ? (parseFloat(data.swap_used) / parseFloat(data.swap_total)) * 100 : null
   appendDataToChart(charts.ram, 1, dataTimestamp, swapPercent)
   appendDataToChart(charts.net, 0, dataTimestamp, data.net_in_speed)
   appendDataToChart(charts.net, 1, dataTimestamp, data.net_out_speed)
@@ -1707,7 +1438,7 @@ const appendReportCharts = (data, dataTimestamp) => {
       }
     }
   }
-  const diskPercent = (parseFloat(data.disk_total) > 0) ? (parseFloat(data.disk_used) / parseFloat(data.disk_total)) * 100 : 0
+  const diskPercent = (parseFloat(data.disk_total) > 0) ? (parseFloat(data.disk_used) / parseFloat(data.disk_total)) * 100 : null
   appendDataToChart(charts.disk, 0, dataTimestamp, diskPercent)
   appendDiskIoChart(data, dataTimestamp)
   appendDataToChart(charts.proc, 0, dataTimestamp, data.processes)
@@ -1738,23 +1469,17 @@ const appendReportChartsThrottled = (data, dataTimestamp) => {
   lastReportChartUpdateTime = dataTimestamp
 }
 
-const shouldMergeIncomingField = (key, mergeMode) => {
-  if (STATIC_FIELDS.includes(key)) return false
-  if (mergeMode === 'sample') return REALTIME_SAMPLE_FIELDS.has(key) || TIMING_FIELDS.has(key)
-  if (mergeMode === 'report') return isDiskIoField(key) || !REALTIME_SAMPLE_FIELDS.has(key)
-  return true
-}
-
-const fetchCurrentStatus = async (incomingData, options = {}) => {
+const fetchCurrentStatus = async incomingData => {
   try {
-    const {
-      mergeMode = 'all',
-      chartMode = 'all'
-    } = options
     let data = incomingData
     if (!data) {
-      data = await fetchServerDetail(serverId, apiIndex.value)
+      const signal = statusRequest.start()
+      data = await fetchServerDetail(serverId, apiIndex.value, { signal, timeoutMs: 15000 })
+      if (disposed || signal.aborted) return
+      loading.value = false
+      statusError.value = !data
       if (!data) return
+      lastReport = normalizeMetricTimestamp(data.report_timestamp ?? data.last_updated, 0)
     }
     if (!data) return
 
@@ -1762,7 +1487,7 @@ const fetchCurrentStatus = async (incomingData, options = {}) => {
       const newServer = { ...server.value }
       const hasValidIncomingDiskIo = markDiskIoDataAvailable(data)
       for (const key of Object.keys(data)) {
-        if (!shouldMergeIncomingField(key, mergeMode)) {
+        if (STATIC_FIELDS.includes(key)) {
           continue
         }
         if (isDiskIoField(key) && !hasValidIncomingDiskIo) {
@@ -1773,16 +1498,18 @@ const fetchCurrentStatus = async (incomingData, options = {}) => {
       server.value = newServer
     } else {
       config.value = data.sysConfig || null
-      server.value = data
+      server.value = { ...data, snapshotAt: connection.value.connected ? null : Date.now() }
       markDiskIoDataAvailable(data)
       loading.value = false
     }
-    syncProbeChartVisibility()
+    if (!incomingData || PING_FIELD_DEFS.some(item => hasOwn(data, item.field) || hasOwn(data, item.lossField))) {
+      syncProbeChartVisibility()
+    }
 
     if (data.last_updated && chartsReady.value && isRealtimeHistoryRange()) {
-      const dataTimestamp = new Date(data.last_updated).getTime()
-      if (chartMode === 'sample' || chartMode === 'all') appendRealtimeSampleCharts(data, dataTimestamp)
-      if (chartMode === 'report' || chartMode === 'all') appendReportChartsThrottled(data, dataTimestamp)
+      const dataTimestamp = sampleTime(data)
+      appendRealtimeSampleCharts(data, dataTimestamp)
+      appendReportChartsThrottled(data, normalizeMetricTimestamp(data.last_updated))
     }
 
     if (data.last_updated) {
@@ -1790,17 +1517,17 @@ const fetchCurrentStatus = async (incomingData, options = {}) => {
     }
     return data
   } catch (e) {
-    console.error('[ERROR] Update status failed:', e)
+    if (!disposed) { statusError.value = true; loading.value = false }
     return null
   }
 }
 
 const setTimeRange = (hours) => {
-  clearLatestReportReplayTimers()
   if (hours > 24 && !isAdminLoggedIn()) {
     showLoginModal.value = true
     return
   }
+  stream.reset()
   currentHours.value = hours
   loadAllHistory(hours)
 }
@@ -1814,65 +1541,30 @@ const goToLogin = () => {
 }
 
 let liveSocket = null
-let liveConnectionClosedByUser = false
 
-const initChartsOnMount = async () => {
-  if (isInitializingCharts || chartsReady.value) return
-  isInitializingCharts = true
-
-  await nextTick()
-  
-  const allRefsReady = cpuChartRef.value && gpuChartRef.value && gpuMemChartRef.value && gpuClockChartRef.value && gpuPowerChartRef.value && ramChartRef.value && diskChartRef.value && diskIoChartRef.value &&
-    netChartRef.value && procChartRef.value && connChartRef.value && pingChartRef.value && lossChartRef.value && loadChartRef.value
-  
-  if (allRefsReady) {
-    try {
-      initCharts()
-      chartsReady.value = true
-    } finally {
-      isInitializingCharts = false
-    }
-  } else {
-    isInitializingCharts = false
-    setTimeout(initChartsOnMount, 30)
-  }
-}
 
 const handleVisibility = () => {
-  if (!liveSocket) return
-  if (document.hidden) {
-    clearLatestReportReplayTimers()
-    liveSocket.close()
-  } else if (showLiveTimeoutModal.value || liveConnectionClosedByUser) {
-    return
-  } else {
-    liveSocket.reconnect()
-  }
+  clearInterval(clock)
+  stream.pause(document.hidden)
+  if (document.hidden) return
+  now.value = Date.now()
+  clock = setInterval(() => { now.value = Date.now() }, 1000)
 }
 
 const closeLiveConnection = () => {
   showLiveTimeoutModal.value = false
-  liveConnectionClosedByUser = true
   liveSocket?.close()
+  stream.reset()
 }
 
 const continueLiveConnection = () => {
   showLiveTimeoutModal.value = false
-  liveConnectionClosedByUser = false
   liveSocket?.reconnect()
 }
 
-const handleLiveMessage = (msg) => {
-  if (!msg || msg.type !== 'batchUpdate') return
-  const updates = Array.isArray(msg.updates) ? msg.updates : []
-  const matchedUpdates = updates.filter(update => update && String(update.serverId) === String(serverId))
-  if (matchedUpdates.length === 0) return
-
-  clearLatestReportReplayTimers()
-  const messageTs = normalizeMetricTimestamp(msg.ts, Date.now())
-  for (const update of matchedUpdates) {
-    replayReportUpdate(update, { messageTs })
-  }
+const handleLiveMessage = msg => {
+  if (msg?.type !== 'batchUpdate' || !Array.isArray(msg.updates)) return
+  stream.enqueue(msg.updates, normalizeMetricTimestamp(msg.ts, Date.now()))
 }
 
 const getInjectedRuntimeConfig = () => {
@@ -1880,12 +1572,13 @@ const getInjectedRuntimeConfig = () => {
   if (Array.isArray(appConfig.site_configs) && appConfig.site_configs[apiIndex.value]) {
     return appConfig.site_configs[apiIndex.value]
   }
-  return apiIndex.value === 0 ? appConfig : null
+  return apiIndex.value === (appConfig.startupApiIndex ?? 0) ? appConfig : null
 }
 
 const loadThemeOptionsFromConfig = async () => {
   try {
-    const runtimeConfig = getInjectedRuntimeConfig() || await fetchConfig(apiIndex.value)
+    const runtimeConfig = getInjectedRuntimeConfig() || await fetchConfig(apiIndex.value, { signal: configRequest.start(), timeoutMs: 15000 })
+    if (disposed) return
     frontendWsTimeoutMinutes.value = normalizeLiveSocketTimeoutMinutes(runtimeConfig?.frontend_ws_timeout_minutes)
     if (runtimeConfig && Object.prototype.hasOwnProperty.call(runtimeConfig, 'theme_options')) {
       applyMikusThemeOptions(runtimeConfig.theme_options)
@@ -1895,16 +1588,19 @@ const loadThemeOptionsFromConfig = async () => {
   }
 }
 
-const init = async () => {
-  const [initialData] = await Promise.all([
-    fetchCurrentStatus(),
-    loadThemeOptionsFromConfig()
-  ])
-  await initChartsOnMount()
-
-  await loadAllHistory(currentHours.value)
-  replayLatestReportUpdates(initialData)
-
+onMounted(async () => {
+  document.addEventListener('visibilitychange', handleVisibility)
+  handleVisibility()
+  const status = fetchCurrentStatus()
+  const chartsAvailable = status.then(async () => {
+    await nextTick()
+    if (disposed) return
+    initCharts()
+    chartsReady.value = true
+  })
+  const history = loadAllHistory(currentHours.value, chartsAvailable)
+  await loadThemeOptionsFromConfig()
+  if (disposed) return
   liveSocket = createLiveSocket(String(serverId), {
     replay: false,
     timeoutMinutes: frontendWsTimeoutMinutes.value,
@@ -1912,26 +1608,31 @@ const init = async () => {
     onTimeout: () => {
       showLiveTimeoutModal.value = true
     },
-    onStatus: ({ connected }) => {}
+    onStatus: value => {
+      connection.value = value
+      if (value.connected) server.value.snapshotAt = null
+      else server.value.snapshotAt ??= Date.now()
+    }
   }, apiIndex.value)
 
-  document.addEventListener('visibilitychange', handleVisibility)
-}
-
-watch([cpuChartRef, gpuChartRef, gpuMemChartRef, gpuClockChartRef, gpuPowerChartRef, ramChartRef, diskChartRef, diskIoChartRef, netChartRef, procChartRef, connChartRef, pingChartRef, lossChartRef, loadChartRef], () => {
-  if (!chartsReady.value) {
-    initChartsOnMount()
+  const [data] = await Promise.all([status, chartsAvailable, history])
+  if (disposed) return
+  if (Array.isArray(data?.latestReportUpdates) && isRealtimeHistoryRange()) {
+    stream.enqueue(data.latestReportUpdates, lastReport || Date.now(), true)
   }
-})
-
-onMounted(() => {
-  init()
+  initialized = true
+  if (!readingHistory) stream.ready()
 })
 
 onUnmounted(() => {
+  disposed = true
   document.removeEventListener('visibilitychange', handleVisibility)
+  clearInterval(clock)
+  stream.dispose()
+  statusRequest.cancel()
+  configRequest.cancel()
+  historyRequest.cancel()
   if (liveSocket) liveSocket.close()
-  clearLatestReportReplayTimers()
   lastGpuSignature = ''
   safeDestroyCharts()
 })

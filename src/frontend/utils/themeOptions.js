@@ -214,3 +214,12 @@ export const isAdminThemeBypassRequested = (loc = typeof window !== 'undefined' 
   } catch (_) {}
   return false
 }
+
+export function themeCacheLabel(value) {
+  if (!value || value === 'builtin') return '内置主题'
+  if (value === 'follow') return '跟随访客主题'
+  const ref = String(value).split('/tree/')[1]?.split('/')[0]
+  return /^[0-9a-f]{40}$/i.test(ref)
+    ? '固定提交 · Worker 缓存 24 小时'
+    : '可变分支或标签 · HTML 缓存 60 秒，资源缓存 1 小时'
+}

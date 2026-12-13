@@ -324,3 +324,22 @@ test('uninstall-all hides the instance warning while the input is disabled', () 
     'warning should not show while uninstall-all disables the instance input'
   )
 })
+
+import { setupSteps, reportingPlan, nextSwitch } from '../src/frontend/utils/onboarding.js'
+
+test('setup progress derives from saved settings and first report independently of the clipboard', () => {
+  assert.deepEqual(setupSteps({}, [], false), [false,false,false,false,false])
+  assert.deepEqual(setupSteps({ password_configured: true }, [{}], true), [true,true,true,false,false])
+  assert.deepEqual(setupSteps({ password_configured: true, tg_bot_token: true, cloudflare_account_id: true, cloudflare_token: true },
+    [{ last_updated: Date.now() }], false), [true,true,true,true,true])
+})
+
+test('WSS preference survives HTTP periods and estimates honor UTC and agent compatibility', () => {
+  const now = new Date('2026-05-03T23:33:00Z')
+  const settings = { wss_report_enabled: true, wss_report_hours: [23] }
+  assert.equal(nextSwitch([23], now).getUTCHours(), 0)
+  assert.equal(nextSwitch([], now), null)
+  assert.equal(reportingPlan(settings, 'auto', 60, 2, '1.0.10', now).messages, 1800)
+  assert.equal(reportingPlan(settings, 'auto', 60, 2, '1.0.9', now).http, 1440)
+  assert.equal(reportingPlan(settings, 'http', 30, 2, '', now).http, 2880)
+})

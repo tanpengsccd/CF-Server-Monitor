@@ -159,8 +159,8 @@
                   {{ row.last_trigger === 'manual' ? trans.cfDdnsTriggerManual : trans.cfDdnsTriggerAuto }}
                 </span>
               </div>
-              <small v-if="row.last_synced_ipv4 || row.last_synced_ipv6" class="ddns-synced-ip">
-                {{ row.last_synced_ipv4 || row.last_synced_ipv6 }}
+              <small v-for="family in ['A', 'AAAA']" :key="family" class="ddns-synced-ip">
+                {{ family }} · {{ familyStatus(row, family) }}
               </small>
               <small v-if="row.last_synced_at" class="ddns-synced-time">
                 {{ formatTime(row.last_synced_at) }}
@@ -211,6 +211,13 @@ const props = defineProps({
 defineEmits(['toggle-password'])
 
 const rows = ref([])
+function familyStatus(row, family) {
+  if (!row.enabled || (row.record_types !== 'both' && row.record_types !== family)) return '未启用'
+  const key = family === 'A' ? 'ipv4' : 'ipv6'
+  const current = row['current_' + key]
+  const last = row['last_synced_' + key]
+  return !current ? '等待上报' : !last ? '尚未同步' : (last === current ? '已同步 ' : '待更新，上次 ') + last
+}
 const loading = ref(false)
 const testing = ref(false)
 const syncingAll = ref(false)

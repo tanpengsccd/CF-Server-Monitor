@@ -282,3 +282,12 @@ test('Moving-branch theme HTML uses short Worker TTL, no-cache browser header, a
     globalThis.caches = originalCaches;
   }
 });
+
+import { themeCacheLabel } from '../src/frontend/utils/themeOptions.js'
+
+test('theme labels distinguish built-in, follow, mutable ref and full commit cache durations', () => {
+  assert.match(themeCacheLabel('builtin'), /内置/)
+  assert.match(themeCacheLabel('follow'), /跟随/)
+  assert.match(themeCacheLabel('/tree/main'), /60 秒/)
+  assert.match(themeCacheLabel('/tree/' + 'a'.repeat(40) + '/site'), /固定提交.*24 小时/)
+})

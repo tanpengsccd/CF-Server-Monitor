@@ -35,12 +35,15 @@ class FakeWebSocket {
 
 test('frontend WebSocket closes at its lifetime limit without reconnecting', async () => {
   const vite = await createServer({
+    configFile: false,
     appType: 'custom',
     logLevel: 'silent',
     server: { middlewareMode: true }
   })
   const { createLiveSocket, normalizeLiveSocketTimeoutMinutes } = await vite.ssrLoadModule('/src/frontend/utils/api.js')
   const originalWindow = globalThis.window
+  const originalRandom = Math.random
+  const originalNow = Date.now
   const originalLocalStorage = globalThis.localStorage
   const originalWebSocket = globalThis.WebSocket
   const originalSetTimeout = globalThis.setTimeout
@@ -55,6 +58,8 @@ test('frontend WebSocket closes at its lifetime limit without reconnecting', asy
   }
   globalThis.localStorage = { getItem: () => '' }
   globalThis.WebSocket = FakeWebSocket
+  const originalDocument = globalThis.document
+  const page = globalThis.document = Object.assign(new EventTarget(), { hidden: false })
   const timers = []
   globalThis.setTimeout = (callback, delay) => {
     const timer = { callback, delay, cleared: false }
@@ -92,6 +97,8 @@ test('frontend WebSocket closes at its lifetime limit without reconnecting', asy
     assert.deepEqual(timeouts, [{ durationMs: 60 * 1000 }])
     assert.deepEqual(statuses.at(-1), {
       connected: false,
+      state: 'snapshot',
+      nextAttemptAt: null,
       reason: 'connection lifetime exceeded'
     })
 
@@ -104,14 +111,155 @@ test('frontend WebSocket closes at its lifetime limit without reconnecting', asy
     assert.equal(normalizeLiveSocketTimeoutMinutes(20), 20)
     assert.equal(normalizeLiveSocketTimeoutMinutes(-1), 0)
     assert.equal(normalizeLiveSocketTimeoutMinutes(1441), 0)
+
+    unlimitedWebSocket.close()
+    const stale = timers.at(-1)
+    assert.ok(stale.delay >= 0 && stale.delay < 1000)
+    unlimitedSocket.close()
+    assert.ok(stale.cleared)
+    stale.callback()
+    assert.equal(FakeWebSocket.instances.length, 2)
+
+    liveSocket.reconnect()
+    FakeWebSocket.instances.at(-1).close()
+    assert.equal(statuses.at(-1).state, 'reconnecting')
+    assert.ok(statuses.at(-1).nextAttemptAt)
+    page.hidden = true
+    page.dispatchEvent(new Event('visibilitychange'))
+    assert.equal(statuses.at(-1).state, 'paused')
+    for (const timer of timers.filter(t => t.delay <= 60000)) timer.callback()
+    assert.equal(FakeWebSocket.instances.length, 3)
+    page.hidden = false
+    page.dispatchEvent(new Event('visibilitychange'))
+    timers.at(-1).callback()
+    socket.emit('open')
+    assert.equal(FakeWebSocket.instances.length, 4)
+    assert.equal(liveSocket.isConnected, false)
+    for (let i = 0; i <= 10; i++) {
+      const current = FakeWebSocket.instances.at(-1)
+      current.emit('open')
+      current.close()
+      if (i < 10) timers.at(-1).callback()
+    }
+    assert.equal(statuses.at(-1).state, 'disconnected')
+    liveSocket.reconnect()
+    FakeWebSocket.instances.at(-1).emit('open')
+    assert.equal(statuses.at(-1).state, 'live')
+
+    // Short-lived connections increase the backoff. Only a stable one resets it.
+    let now = originalNow()
+    Date.now = () => now
+    Math.random = () => 0.5
+    for (const [uptime, expected] of [[1, 500], [1, 1000], [30000, 500]]) {
+      now += uptime
+      FakeWebSocket.instances.at(-1).close()
+      assert.equal(timers.at(-1).delay, expected)
+      timers.at(-1).callback()
+      FakeWebSocket.instances.at(-1).emit('open')
+    }
   } finally {
+    Math.random = originalRandom
+    Date.now = originalNow
     liveSocket?.close()
     unlimitedSocket?.close()
+    globalThis.document = originalDocument
     globalThis.window = originalWindow
     globalThis.localStorage = originalLocalStorage
     globalThis.WebSocket = originalWebSocket
     globalThis.setTimeout = originalSetTimeout
     globalThis.clearTimeout = originalClearTimeout
+    await vite.close()
+  }
+})
+
+test('multi-site reads distinguish empty, partial failures and all-site failures', async () => {
+  const vite = await createServer({ configFile: false, appType: 'custom', logLevel: 'silent', server: { middlewareMode: true } })
+  const originalWindow = globalThis.window
+  try {
+    const api = await vite.ssrLoadModule('/src/frontend/utils/api.js')
+    const report = Date.now()
+    const row = { last_updated: report, snapshotAt: report + 1000 }
+    assert.equal(api.isServerOnline(row, report + 86400000), true)
+    row.snapshotAt = null
+    assert.equal(api.isServerOnline(row, report + 86400000), false)
+    const { http } = await vite.ssrLoadModule('/src/frontend/utils/http.js')
+    globalThis.window = { __APP_API_BASES__: ['first', 'second'] }
+    const good = { baseUrl: 'first', data: { servers: [], latestReportUpdates: [] } }
+    const bad = { baseUrl: 'second', error: 'timeout' }
+    http.getAll = async () => [good, bad]
+    const partial = await api.fetchServersAll()
+    assert.deepEqual(partial.loadedSites, ['first'])
+    assert.deepEqual(partial.failedSites, [{ source: 'second', reason: 'timeout' }])
+    http.getAll = async () => [{ baseUrl: 'first', error: 'offline' }, bad]
+    const failed = await api.fetchServersAll()
+    assert.equal(failed.loadedSites.length, 0)
+    assert.equal(failed.failedSites.length, 2)
+  } finally {
+    globalThis.window = originalWindow
+    await vite.close()
+  }
+})
+
+test('theme listeners are removable and leaving the Vue scope releases remaining listeners', async () => {
+  const vite = await createServer({ configFile: false, appType: 'custom', logLevel: 'silent', server: { middlewareMode: true } })
+  const originalDocument = globalThis.document
+  try {
+    const { useTheme } = await vite.ssrLoadModule('/src/frontend/composables/useTheme.js')
+    const { effectScope } = await import('vue')
+    globalThis.document = {
+      documentElement: { style: {} },
+      head: { querySelector: () => null },
+      body: { classList: { add() {}, remove() {} } }
+    }
+    const scope = effectScope()
+    let count = 0
+    const { applyTheme, onThemeChange } = useTheme()
+    const listen = () => count++
+    scope.run(() => {
+      const remove = onThemeChange(listen)
+      onThemeChange(listen)
+      applyTheme('light')
+      remove()
+      applyTheme('light')
+      onThemeChange(listen)
+    })
+    scope.stop()
+    applyTheme('light')
+    assert.equal(count, 1)
+  } finally {
+    globalThis.document = originalDocument
+    await vite.close()
+  }
+})
+
+test('in-flight http request aborts immediately when caller signal aborts', async () => {
+  const vite = await createServer({ configFile: false, appType: 'custom', logLevel: 'silent', server: { middlewareMode: true } })
+  const originalWindow = globalThis.window
+  const originalLocalStorage = globalThis.localStorage
+  const originalFetch = globalThis.fetch
+  try {
+    globalThis.window = { __APP_API_BASES__: ['https://example.com'], location: { origin: 'https://example.com' } }
+    globalThis.localStorage = { getItem: () => '', setItem() {}, removeItem() {} }
+    let observedSignal = null
+    globalThis.fetch = (_url, init) => new Promise((_resolve, reject) => {
+      observedSignal = init.signal
+      init.signal.addEventListener('abort', () => {
+        const err = new Error('Aborted')
+        err.name = 'AbortError'
+        reject(err)
+      })
+    })
+    const { http } = await vite.ssrLoadModule('/src/frontend/utils/http.js')
+    const controller = new AbortController()
+    const pending = http.getByIndex('/api/servers', 0, { signal: controller.signal, timeoutMs: 15000, autoRedirect: false })
+    controller.abort()
+    const result = await pending
+    assert.equal(observedSignal.aborted, true)
+    assert.equal(result.timeout, true)
+  } finally {
+    globalThis.fetch = originalFetch
+    globalThis.localStorage = originalLocalStorage
+    globalThis.window = originalWindow
     await vite.close()
   }
 })

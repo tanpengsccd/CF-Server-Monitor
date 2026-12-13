@@ -26,6 +26,7 @@
 
         <div class="form-group flex-1">
           <label class="form-label">{{ trans.region }} CN/US/GB</label>
+          <small>自动识别来源地区，可手动指定展示代码 · {{ editForm.region?.toUpperCase() || '自动' }}</small>
           <input type="text" name="edit_region" autocomplete="off" v-model.trim="editForm.region" class="form-input" :placeholder="trans.regionPlaceholder">
         </div>
       </div>
@@ -147,6 +148,8 @@
         </div>
       </div>
 
+      <ReportPlan v-if="show" :settings="settings" :preference="editForm.connection_mode"
+        :collect="editForm.collect_interval" :interval="editForm.report_interval" :wss="editForm.wss_report_interval" />
       <div class="form-row mobile-two-row">
         <div class="form-group flex-1">
           <label class="form-label">
@@ -175,10 +178,13 @@
             {{ trans.connectionMode }}
             <HelpTooltip v-if="!isWssReportEnabled" :text="trans.wssReportDisabledConnectionHint" />
           </label>
-          <select v-model="editForm.connection_mode" class="form-select" :disabled="!isWssReportEnabled">
-            <option value="auto">{{ trans.connectionModeAuto }}</option>
-            <option value="http">{{ trans.connectionModeHttp }}</option>
-          </select>
+          <div class="fleet-tools">
+            <button type="button" v-for="mode in ['auto', 'http']" :key="mode" class="btn"
+              :aria-pressed="editForm.connection_mode === mode" @click="editForm.connection_mode = mode">
+              {{ mode === 'auto' ? '自动' : '仅 HTTP' }}
+            </button>
+          </div>
+          <small v-if="!isWssReportEnabled">总开关已关，当前使用 HTTP。表单保留单机偏好，部分服务端保存时会改为 HTTP。</small>
         </div>
         <div v-if="isWssReportEnabled && editForm.connection_mode === 'auto'" class="form-group flex-1">
           <label class="form-label">{{ trans.wssReportInterval }}</label>
@@ -328,6 +334,7 @@
 
 <script setup>
 import { computed, ref, watch } from 'vue'
+import ReportPlan from './ReportPlan.vue'
 import HelpTooltip from '../../../components/HelpTooltip.vue'
 import ServerAssetMetaSection from './ServerAssetMetaSection.vue'
 import ServerDdnsSection from './ServerDdnsSection.vue'
@@ -465,16 +472,6 @@ watch(
       editForm.value.expire_date = renewal.expire_date
     }
   }
-)
-
-watch(
-  isWssReportEnabled,
-  (enabled) => {
-    if (!enabled) {
-      editForm.value.connection_mode = 'http'
-    }
-  },
-  { immediate: true }
 )
 
 const emit = defineEmits(['save', 'close', 'toggle-auto-update'])

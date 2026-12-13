@@ -10,6 +10,9 @@
       :password-visible="passwordVisible"
       :login-error="loginError"
       :login-loading="loginLoading"
+      :ready="loginConfigReady"
+      :verification="verification"
+      @reload="loadTurnstileConfig()"
       :passkey-available="passkeyAvailable"
       :passkey-status="passkeyLoginStage"
       :turnstile-site-key="turnstileSiteKey"
@@ -37,6 +40,7 @@
             <span class="prompt">$</span> {{ trans.sudoStatus }}
           </div>
           <div class="header-actions">
+            <SettingsSearch v-if="settingsReady" @jump="jumpToSetting" />
             <button @click="refreshServers" class="btn" :disabled="adminSiteLoading">↻ {{ trans.refresh }}</button>
             <select
               v-if="isMultipleMode"
@@ -68,7 +72,7 @@
             <div class="stat-label">{{ trans.online }}</div>
           </div>
           <div class="stat-card">
-            <div class="stat-main-value" id="stat-offline">{{ stats.offline }}</div>
+            <button class="stat-main-value fleet-count" id="stat-offline" @click="showOffline">{{ stats.offline }}</button>
             <div class="stat-label">{{ trans.offline }}</div>
           </div>
           <div class="stat-card">
@@ -112,7 +116,9 @@
           >{{ trans.donation }}</button>
         </div>
 
-        <ServerTable
+        <SetupGuide v-if="activeTab === 'servers' && settingsReady" :key="'setup-' + selectedApiIndex"
+          :site="selectedApiIndex" :settings="savedSetup" :servers="servers" :copied="commandCopied" @go="guide" />
+        <ServerTable ref="table" :key="'servers-' + selectedApiIndex" :failed="listError" :loading="listLoading"
           v-model:new-server-name="newServerName"
           v-model:new-server-group="newServerGroup"
           :trans="trans"
@@ -130,9 +136,10 @@
           @auto-discovery-cmd="openAutoDiscoveryModal"
           @batch-edit="openBatchEditModal"
           @batch-delete="batchDelete"
-          @toggle-select-all="toggleSelectAll"
+          @select-visible="selectedServers = $event"
+          :sorting="sorting"
+          @move="moveServer"
           @refresh-cache="refreshServersCache"
-          @select-all="handleSelectAll"
           @drag-start="handleDragStart"
           @drop="handleDrop"
           @toggle-server="toggleServer"
@@ -143,7 +150,11 @@
           @delete="openDeleteModal"
         />
 
+        <div v-if="!settingsReady && activeTab === 'settings'" class="fleet-tools">
+          正在等待站点设置 <button class="btn" @click="loadSettings">重新加载</button>
+        </div>
         <SettingsPanel
+          v-if="settingsReady" :key="'settings-' + selectedApiIndex"
           ref="settingsPanelRef"
           :trans="trans"
           :settings="settings"
@@ -156,7 +167,8 @@
           :current-origin="currentOrigin"
           :saving="saving"
           :change-admin-password="changeAdminPassword"
-          :test-notification-loading="testNotificationLoading"
+          :test-notification-loading="!!notificationDraft"
+          :usage-error="usageError"
           :d1-usage-loading="d1UsageLoading"
           @toggle-password="togglePassword"
           @toggle-admin-password-change="toggleAdminPasswordChange"
@@ -164,18 +176,18 @@
           @upload-bg="uploadBg"
           @upload-bg-mobile="uploadBgMobile"
           @upload-favicon="uploadFavicon"
-          @send-test-notification="sendTestNotification"
+          @send-test-notification="previewNotification"
           @query-d1-usage="queryD1Usage"
           @alert-message="alertMessage = $event"
         />
 
-        <ApiTokenManager
+        <ApiTokenManager v-if="activeTab === 'apiMcp'"
           :trans="trans"
           :active-tab="activeTab"
           :api-index="selectedApiIndex"
         />
 
-        <DatabasePanel
+        <DatabasePanel v-if="activeTab === 'database'"
           :trans="trans"
           :active-tab="activeTab"
           :db-loading="dbLoading"
@@ -183,7 +195,7 @@
           @open-db-modal="openDbModal"
         />
 
-        <ThemeStorePanel
+        <ThemeStorePanel v-if="activeTab === 'themeStore' && settingsReady" :key="'themes-' + selectedApiIndex"
           :trans="trans"
           :active-tab="activeTab"
           :selected-api-index="selectedApiIndex"
@@ -196,7 +208,7 @@
           @alert-message="alertMessage = $event"
         />
 
-        <DonationPanel
+        <DonationPanel v-if="activeTab === 'donation'"
           :trans="trans"
           :active-tab="activeTab"
         />
@@ -223,7 +235,10 @@
         :settings="settings"
         :is-wss-report-enabled="isWssReportEnabled"
         :saving="batchEditing"
-        @save="saveBatchEdit"
+        :names="getSelectedServerRows().map(row => row.name)"
+        :receipt="receipt"
+        @retry="saveBatchEdit(true)"
+        @save="saveBatchEdit()"
         @close="closeBatchEditModal"
       />
 
@@ -249,6 +264,22 @@
             <button @click="cancelAutoUpdateWarning" class="btn">{{ trans.autoUpdateRiskCancel }}</button>
           </div>
         </div>
+      </div>
+
+      <div v-if="deletionTargets.length" class="modal-overlay active">
+        <section role="dialog" aria-modal="true" class="modal-dialog">
+          <div class="modal-header">删除 {{ deletionTargets.length }} 台主机
+            <button class="modal-close" @click="deletionTargets = []">×</button>
+          </div>
+          <p>{{ deletionTargets.map(row => row.name).join('、') }}</p>
+          <label>将删除 DDNS 配置并按存储策略清理历史数据，此操作不可撤销。请输入“删除”确认。
+            <input class="form-input" v-model="deletionWord">
+          </label>
+          <div class="modal-footer">
+            <button class="btn" @click="deletionTargets = []">取消</button>
+            <button class="btn btn-red" :disabled="deletionWord !== '删除'" @click="confirmBatchDelete">确认删除</button>
+          </div>
+        </section>
       </div>
 
       <DeleteServerModal
@@ -277,8 +308,9 @@
 
       <CopyCommandModal
         :trans="trans"
-        :settings="settings"
+        :settings="savedSetup"
         :show="showCopyModal"
+        :report-status="reportStatus"
         :current-server-name="currentServerName"
         :target-os="targetOs"
         :install-mode="installMode"
@@ -320,6 +352,8 @@
       <AutoDiscoveryCommandModal
         :trans="trans"
         :show="showAutoDiscoveryModal"
+        :settings="savedSetup"
+        :report-status="reportStatus"
         :target-os="autoDiscoveryTargetOs"
         :install-mode="autoDiscoveryInstallMode"
         :name="autoDiscoveryName"
@@ -392,164 +426,10 @@
         </div>
       </div>
 
-      <div v-if="d1UsageResult" id="d1UsageModal" class="modal-overlay active">
-        <div class="modal-dialog">
-          <div class="modal-header">
-            <div class="modal-title">$ D1, Workers & Durable Objects quota --utc</div>
-            <button class="modal-close" @click="d1UsageResult = null">✕</button>
-          </div>
-
-          <div v-if="d1UsageResult.success" class="mb-4">
-            <div class="warning-box mb-4">
-              {{ getMessage(d1UsageResult.message) || trans.d1UsageQueried }}
-            </div>
-            <div class="quota-section">
-              <div class="quota-section-title">{{ trans.todayUsage }}</div>
-              <div class="quota-progress-list">
-                <div class="quota-progress-item">
-                  <div class="flex-justify-between text-sm mb-1">
-                    <span>{{ trans.d1RowsRead }}：{{ formatNumber(d1UsageResult.usage.today.rowsRead) }} / {{ formatNumber(5000000) }}</span>
-                    <span>{{ getUsagePercent(d1UsageResult.usage.today.rowsRead, 5000000) }}%</span>
-                  </div>
-                  <div class="quota-progress-bar">
-                    <div class="quota-progress-fill" :style="{ width: getUsageBarPercent(d1UsageResult.usage.today.rowsRead, 5000000) + '%' }"></div>
-                  </div>
-                </div>
-                <div class="quota-progress-item">
-                  <div class="flex-justify-between text-sm mb-1">
-                    <span>{{ trans.d1RowsWritten }}：{{ formatNumber(d1UsageResult.usage.today.rowsWritten) }} / {{ formatNumber(100000) }}</span>
-                    <span>{{ getUsagePercent(d1UsageResult.usage.today.rowsWritten, 100000) }}%</span>
-                  </div>
-                  <div class="quota-progress-bar">
-                    <div class="quota-progress-fill" :style="{ width: getUsageBarPercent(d1UsageResult.usage.today.rowsWritten, 100000) + '%' }"></div>
-                  </div>
-                </div>
-                <div class="quota-progress-item">
-                  <div class="flex-justify-between text-sm mb-1">
-                    <span>{{ trans.workersRequests }}：{{ formatNumber(d1UsageResult.usage.today.workersRequests) }} / {{ formatNumber(100000) }}</span>
-                    <span>{{ getUsagePercent(d1UsageResult.usage.today.workersRequests, 100000) }}%</span>
-                  </div>
-                  <div v-if="d1UsageResult.usage.today.workersRequests" class="quota-progress-bar">
-                    <div class="quota-progress-fill" :style="{ width: getUsageBarPercent(d1UsageResult.usage.today.workersRequests, 100000) + '%' }"></div>
-                  </div>
-                </div>
-                <div class="quota-progress-item">
-                  <div class="flex-justify-between text-sm mb-1">
-                    <span class="quota-label-with-help">
-                      <span>{{ trans.durableObjectsRequests }}：{{ formatNumber(d1UsageResult.usage.today.durableObjectsRequests) }} / {{ formatNumber(100000) }}</span>
-                      <HelpTooltip>
-                        <template #default>
-                          <span v-for="row in getDurableObjectsUsageRows(d1UsageResult.usage.today)" :key="row.key" class="quota-help-row">
-                            <span class="quota-help-label">{{ row.label }}</span>
-                            <span class="quota-help-value">{{ row.value }}</span>
-                          </span>
-                        </template>
-                      </HelpTooltip>
-                    </span>
-                    <span>{{ getUsagePercent(d1UsageResult.usage.today.durableObjectsRequests, 100000) }}%</span>
-                  </div>
-                  <div class="quota-progress-bar">
-                    <div class="quota-progress-fill" :style="{ width: getUsageBarPercent(d1UsageResult.usage.today.durableObjectsRequests, 100000) + '%' }"></div>
-                  </div>
-                </div>
-                <div class="quota-progress-item">
-                  <div class="flex-justify-between text-sm mb-1">
-                    <span class="quota-label-with-help">
-                      <span>{{ trans.durableObjectsDuration }}：{{ formatNumber(d1UsageResult.usage.today.durableObjectsDuration, 2) }} / {{ formatNumber(13000) }}</span>
-                      <HelpTooltip :text="trans.durableObjectsDurationTip">
-                        <template #default>
-                          <span class="quota-help-row">{{ trans.durableObjectsDurationTip }}</span>
-                        </template>
-                      </HelpTooltip>
-                    </span>
-                    <span>{{ getUsagePercent(d1UsageResult.usage.today.durableObjectsDuration, 13000) }}%</span>
-                  </div>
-                  <div class="quota-progress-bar">
-                    <div class="quota-progress-fill" :style="{ width: getUsageBarPercent(d1UsageResult.usage.today.durableObjectsDuration, 13000) + '%' }"></div>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <div class="quota-section mt-4">
-              <div class="quota-section-title">{{ trans.yesterdayUsage }}</div>
-              <div class="quota-progress-list">
-                <div class="quota-progress-item">
-                  <div class="flex-justify-between text-sm mb-1">
-                    <span>{{ trans.d1RowsRead }}：{{ formatNumber(d1UsageResult.usage.yesterday.rowsRead) }} / {{ formatNumber(5000000) }}</span>
-                    <span>{{ getUsagePercent(d1UsageResult.usage.yesterday.rowsRead, 5000000) }}%</span>
-                  </div>
-                  <div class="quota-progress-bar">
-                    <div class="quota-progress-fill" :style="{ width: getUsageBarPercent(d1UsageResult.usage.yesterday.rowsRead, 5000000) + '%' }"></div>
-                  </div>
-                </div>
-                <div class="quota-progress-item">
-                  <div class="flex-justify-between text-sm mb-1">
-                    <span>{{ trans.d1RowsWritten }}：{{ formatNumber(d1UsageResult.usage.yesterday.rowsWritten) }} / {{ formatNumber(100000) }}</span>
-                    <span>{{ getUsagePercent(d1UsageResult.usage.yesterday.rowsWritten, 100000) }}%</span>
-                  </div>
-                  <div class="quota-progress-bar">
-                    <div class="quota-progress-fill" :style="{ width: getUsageBarPercent(d1UsageResult.usage.yesterday.rowsWritten, 100000) + '%' }"></div>
-                  </div>
-                </div>
-                <div v-if="d1UsageResult.usage.yesterday.workersRequests" class="quota-progress-item">
-                  <div class="flex-justify-between text-sm mb-1">
-                    <span>{{ trans.workersRequests }}：{{ formatNumber(d1UsageResult.usage.yesterday.workersRequests) }} / {{ formatNumber(100000) }}</span>
-                    <span>{{ getUsagePercent(d1UsageResult.usage.yesterday.workersRequests, 100000) }}%</span>
-                  </div>
-                  <div class="quota-progress-bar">
-                    <div class="quota-progress-fill" :style="{ width: getUsageBarPercent(d1UsageResult.usage.yesterday.workersRequests, 100000) + '%' }"></div>
-                  </div>
-                </div>
-                <div class="quota-progress-item">
-                  <div class="flex-justify-between text-sm mb-1">
-                    <span class="quota-label-with-help">
-                      <span>{{ trans.durableObjectsRequests }}：{{ formatNumber(d1UsageResult.usage.yesterday.durableObjectsRequests) }} / {{ formatNumber(100000) }}</span>
-                      <HelpTooltip>
-                        <template #default>
-                          <span v-for="row in getDurableObjectsUsageRows(d1UsageResult.usage.yesterday)" :key="row.key" class="quota-help-row">
-                            <span class="quota-help-label">{{ row.label }}</span>
-                            <span class="quota-help-value">{{ row.value }}</span>
-                          </span>
-                        </template>
-                      </HelpTooltip>
-                    </span>
-                    <span>{{ getUsagePercent(d1UsageResult.usage.yesterday.durableObjectsRequests, 100000) }}%</span>
-                  </div>
-                  <div class="quota-progress-bar">
-                    <div class="quota-progress-fill" :style="{ width: getUsageBarPercent(d1UsageResult.usage.yesterday.durableObjectsRequests, 100000) + '%' }"></div>
-                  </div>
-                </div>
-                <div class="quota-progress-item">
-                  <div class="flex-justify-between text-sm mb-1">
-                    <span class="quota-label-with-help">
-                      <span>{{ trans.durableObjectsDuration }}：{{ formatNumber(d1UsageResult.usage.yesterday.durableObjectsDuration, 2) }} / {{ formatNumber(13000) }}</span>
-                      <HelpTooltip :text="trans.durableObjectsDurationTip">
-                        <template #default>
-                          <span class="quota-help-row">{{ trans.durableObjectsDurationTip }}</span>
-                        </template>
-                      </HelpTooltip>
-                    </span>
-                    <span>{{ getUsagePercent(d1UsageResult.usage.yesterday.durableObjectsDuration, 13000) }}%</span>
-                  </div>
-                  <div class="quota-progress-bar">
-                    <div class="quota-progress-fill" :style="{ width: getUsageBarPercent(d1UsageResult.usage.yesterday.durableObjectsDuration, 13000) + '%' }"></div>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div v-else class="danger-box mb-4">
-            {{ getMessage(d1UsageResult.error) }}
-          </div>
-
-          <div class="modal-footer flex-justify-between">
-            <div></div>
-            <button @click="d1UsageResult = null" class="btn">{{ trans.close }}</button>
-          </div>
-        </div>
-      </div>
+      <UsageModal v-if="d1UsageResult" :result="d1UsageResult" :trans="trans"
+        @close="d1UsageResult = null" @refresh="queryD1Usage" />
+      <NotificationTest v-if="notificationDraft" :draft="notificationDraft" :site="selectedApiIndex"
+        @close="notificationDraft = null" />
 
       <div v-if="validationError" id="validationErrorModal" class="modal-overlay active">
         <div class="modal-dialog">
@@ -594,7 +474,7 @@
           </div>
 
           <div class="modal-footer flex-justify-between">
-            <div></div>
+            <button v-if="saveResult.id" class="btn btn-primary" @click="continueInstall">继续复制安装命令</button>
             <button @click="saveResult = null" class="btn">{{ trans.close }}</button>
           </div>
         </div>
@@ -624,27 +504,31 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onScopeDispose, watch, nextTick, inject } from 'vue'
-import { startAuthentication, WebAuthnAbortService } from '@simplewebauthn/browser'
+import { defineAsyncComponent, ref, computed, onMounted, onScopeDispose, watch, nextTick, inject } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import TerminalHeader from '../../components/TerminalHeader.vue'
 import Footer from '../../components/Footer.vue'
 import HelpTooltip from '../../components/HelpTooltip.vue'
+const UsageModal = defineAsyncComponent(() => import('./components/UsageModal.vue'))
+const NotificationTest = defineAsyncComponent(() => import('./components/NotificationTest.vue'))
 import AdminLogin from './components/AdminLogin.vue'
+import { useServerOperations } from './composables/useServerOperations.js'
+import SettingsSearch from './components/SettingsSearch.vue'
+import SetupGuide from './components/SetupGuide.vue'
+import { useReportCheck } from './composables/useReportCheck.js'
 import ServerTable from './components/ServerTable.vue'
 import SettingsPanel from './components/SettingsPanel.vue'
-import ApiTokenManager from './components/ApiTokenManager.vue'
-import DatabasePanel from './components/DatabasePanel.vue'
-import ThemeStorePanel from './components/ThemeStorePanel.vue'
-import DonationPanel from './components/DonationPanel.vue'
+const ApiTokenManager = defineAsyncComponent(() => import('./components/ApiTokenManager.vue'))
+const DatabasePanel = defineAsyncComponent(() => import('./components/DatabasePanel.vue'))
+const ThemeStorePanel = defineAsyncComponent(() => import('./components/ThemeStorePanel.vue'))
+const DonationPanel = defineAsyncComponent(() => import('./components/DonationPanel.vue'))
 import EditServerModal from './components/EditServerModal.vue'
 import BatchEditServersModal from './components/BatchEditServersModal.vue'
 import DeleteServerModal from './components/DeleteServerModal.vue'
 import CopyCommandModal from './components/CopyCommandModal.vue'
 import AutoDiscoveryCommandModal from './components/AutoDiscoveryCommandModal.vue'
-import { adminApi, login, logout as apiLogout, upgradeDatabase, clearHistory, fetchConfig } from '../../utils/api'
-import { http, DEFAULT_REQUEST_TIMEOUT_MS } from '../../utils/http.js'
-import { createPasskeyLoginOptions } from '../../utils/passkeyLogin.js'
+import { useAdminLogin } from './composables/useAdminLogin.js'
+import { adminApi, logout as apiLogout, upgradeDatabase, clearHistory, fetchConfig } from '../../utils/api'
 import { hasMultipleApiBases, getApiBases } from '../../utils/config.js'
 import { copyTextToClipboard } from '../../utils/clipboard.js'
 import {
@@ -658,7 +542,6 @@ import { normalizeDisplayMode, resolveDisplayMode } from '../../utils/displayMod
 import { applyMikusThemeOptions } from '../../utils/themeOptions.js'
 import { FRONTEND_WS_TIMEOUT_MINUTES_MAX, HISTORY, STORAGE } from '../../utils/constants.js'
 import { usePasswordVisibility } from '../../composables/usePasswordVisibility'
-import { useTurnstile } from './composables/useTurnstile'
 import { useAdminEditDeepLink } from './composables/useAdminEditDeepLink'
 import { detectBillingCycle, detectCurrencySymbol, normalizeBillingCycle, normalizeCurrency, normalizePrice, renewExpireDateIfNeeded } from '../../utils/server.js'
 
@@ -915,39 +798,6 @@ const parseThemeOptions = (value) => {
   }
 }
 
-const formatNumber = (value, maximumFractionDigits = 0) => (
-  Number(value || 0).toLocaleString(undefined, { maximumFractionDigits })
-)
-const getDurableObjectsUsageRows = (usage = {}) => ([
-  {
-    key: 'http',
-    label: trans.value.durableObjectsHttpRequests,
-    value: `${formatNumber(usage.durableObjectsHttpRequests)} · ${trans.value.billingRatioOneToOne}`
-  },
-  {
-    key: 'hibernation',
-    label: trans.value.durableObjectsHibernationWakeups,
-    value: `${formatNumber(usage.durableObjectsHibernationWakeups)} · ${trans.value.billingRatioOneToOne}`
-  },
-  {
-    key: 'inbound-ws',
-    label: trans.value.durableObjectsInboundWebSocketMessages,
-    value: `${formatNumber(usage.durableObjectsInboundWebSocketMessages)} · ${trans.value.billingRatioWebSocketIncoming}`
-  },
-  {
-    key: 'outbound-ws',
-    label: trans.value.durableObjectsOutboundWebSocketMessages,
-    value: `${formatNumber(usage.durableObjectsOutboundWebSocketMessages)} · ${trans.value.billingRatioNotBilled}`
-  }
-])
-const getUsagePercent = (used, limit) => {
-  if (!limit) return 0
-  return Number(((Number(used || 0) / Number(limit)) * 100).toFixed(2))
-}
-const getUsageBarPercent = (used, limit) => {
-  return Math.min(100, Math.max(0, getUsagePercent(used, limit)))
-}
-
 const isMultipleMode = computed(() => hasMultipleApiBases())
 const apiBases = getApiBases()
 const normalizeApiIndex = (value) => {
@@ -978,12 +828,21 @@ const syncApiIndexQuery = () => {
   })
 }
 
-const adminApiForSite = (data) => adminApi(data, selectedApiIndex.value)
+const adminApiForSite = data => adminApi(data, selectedApiIndex.value,
+  ['list', 'get_settings', 'd1_usage'].includes(data.action) ? { timeoutMs: 15000 } : undefined)
 
 const isLoggedIn = ref(false)
-const loginForm = ref({ username: '', password: '' })
-const loginError = ref('')
-const loginLoading = ref(false)
+const {
+  loginForm, loginError, loginLoading, loginConfigReady, verification, passkeyLoginStage,
+  turnstileEnabled, turnstileLoginEnabled, turnstileSiteKey, turnstileToken, turnstileVerified,
+  clearTurnstile, handleLogin, handlePasskeyLogin, handleApiIndexChange, loadTurnstileConfig
+} = useAdminLogin({
+  selectedApiIndex, isLoggedIn, isMultipleMode, passkeyAvailable, trans, syncApiIndexQuery,
+  loadAdmin: () => {
+    startupConfigConsumed = true
+    return Promise.all([loadSettings(), loadServers(), loadLatestAgentVersion()])
+  }
+})
 const adminSiteLoading = ref(false)
 const activeTab = ref('servers')
 const servers = ref([])
@@ -994,7 +853,7 @@ const latestAgentVersion = ref('')
 const newServerName = ref('')
 const newServerGroup = ref('')
 
-const settings = ref({
+const defaultSettings = () => ({
   site_title: '',
   custom_bg: '',
   custom_bg_mobile: '',
@@ -1062,6 +921,7 @@ const settings = ref({
   ua: 'cfsm',
   app_password: ''
 })
+const settings = ref(defaultSettings())
 const apiSecret = ref('')
 const cacheRefreshing = ref(false)
 const savedAutoDiscovery = ref(false)
@@ -1089,47 +949,7 @@ const { visibility: passwordVisible, toggle: togglePassword } = usePasswordVisib
   'login', 'tgBotToken', 'tgChatId', 'notificationWebhookUrl', 'smtpPassword', 'turnstileSecret', 'cloudflareToken', 'cfDnsToken', 'jwtSecret', 'ua', 'appPassword', 'password', 'confirmPassword'
 ])
 
-const {
-  turnstileEnabled, turnstileLoginEnabled, turnstileSiteKey,
-  turnstileToken, turnstileVerified,
-  hasSharedTurnstileVerified, loadTurnstileConfig: loadTurnstileConfigBase,
-  renderTurnstile, resetTurnstile, clearTurnstile
-} = useTurnstile()
-
-const loginConfigReady = ref(false)
-let loginConfigRequestVersion = 0
-const passkeyLoginStage = ref('')
-let passkeyLoginContext = 0
-let passkeyPromptActive = false
-const fetchPasskeyLoginOptions = async (apiIndex, includeTurnstile = true) => {
-  const result = await http.postByIndex('/admin/api', { action: 'passkey_login_options' }, apiIndex, {
-    autoRedirect: false, includeAuth: false, includeTurnstile, includeTurnstileVerified: false, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS
-  })
-  if (result.status === 429) throw new Error('passkeyRateLimited')
-  if (result.error || !result.data?.options || !result.data?.challengeId) throw new Error(result.error || 'options')
-  return result.data
-}
-const preparedPasskeyOptions = createPasskeyLoginOptions(() => fetchPasskeyLoginOptions(selectedApiIndex.value, false))
-const canPreparePasskey = computed(() => loginConfigReady.value && !isLoggedIn.value && passkeyAvailable.value && !turnstileEnabled.value && !turnstileLoginEnabled.value)
-watch(selectedApiIndex, () => { loginConfigReady.value = false }, { flush: 'sync' })
-watch(() => [selectedApiIndex.value, isLoggedIn.value, passkeyAvailable.value, loginConfigReady.value, turnstileEnabled.value, turnstileLoginEnabled.value], () => {
-  passkeyLoginContext++
-  preparedPasskeyOptions.clear()
-  if (passkeyPromptActive) WebAuthnAbortService.cancelCeremony()
-  passkeyPromptActive = false
-  // Turnstile tokens are single use. Never consume one speculatively: the user
-  // may choose password login instead. There is no polling or automatic retry.
-  if (canPreparePasskey.value) preparedPasskeyOptions.prepare().catch(() => {})
-}, { flush: 'sync' })
-onScopeDispose(() => {
-  passkeyLoginContext++
-  preparedPasskeyOptions.clear()
-  if (passkeyPromptActive) WebAuthnAbortService.cancelCeremony()
-})
-
 const showEditModal = ref(false)
-const showBatchEditModal = ref(false)
-const batchEditing = ref(false)
 const editForm = ref({
   id: '',
   name: '',
@@ -1179,42 +999,6 @@ const editForm = ref({
   }
 })
 
-const createBatchEditDefaults = () => ({
-  server_group: '',
-  region: '',
-  tags: '',
-  price: '',
-  billing_cycle: 'month',
-  auto_renewal: false,
-  currency: '¥',
-  expire_date: '',
-  traffic_limit: '',
-  traffic_calc_type: 'total',
-  traffic_alert_percent: null,
-  traffic_overage_action: 'none',
-  traffic_throttle_kbps: '',
-  interface: '',
-  reset_day: 1,
-  collect_interval: 0,
-  report_interval: 60,
-  wss_report_interval: 2,
-  connection_mode: 'auto',
-  ping_mode: 'tcp',
-  custom_ct: '',
-  custom_cu: '',
-  custom_cm: '',
-  custom_bd: '',
-  node_1: '', node_2: '', node_3: '', node_4: '',
-  rx_correction: '',
-  tx_correction: '',
-  auto_update: false,
-  is_hidden: false,
-  offline_notify_disabled: false
-})
-
-const batchEditForm = ref(createBatchEditDefaults())
-const batchEditEnabled = ref(Object.fromEntries(Object.keys(createBatchEditDefaults()).map(field => [field, false])))
-
 const showDeleteModal = ref(false)
 const deleteServerId = ref('')
 
@@ -1242,7 +1026,8 @@ const alertMessage = ref(null)
 const showAutoUpdateWarning = ref(false)
 const autoUpdatePendingEnable = ref(false)
 
-const testNotificationLoading = ref(false)
+const notificationDraft = ref(null)
+const usageError = ref('')
 
 const saveResult = ref(null)
 
@@ -1288,19 +1073,8 @@ const autoDiscoveryGhProxy = ref('')
 const autoDiscoveryCopied = ref(false)
 
 const isWssReportEnabled = computed(() => settings.value.wss_report_enabled === true)
-const getEffectiveConnectionMode = (value) => {
-  const connectionMode = value === 'http' ? 'http' : 'auto'
-  return isWssReportEnabled.value ? connectionMode : 'http'
-}
-
+const connectionPreference = value => value === 'http' ? 'http' : 'auto'
 const getEffectivePingMode = (value) => value === 'icmp' ? 'icmp' : 'tcp'
-
-watch(isWssReportEnabled, (enabled) => {
-  if (!enabled) {
-    editForm.value.connection_mode = 'http'
-    connectionMode.value = 'http'
-  }
-})
 
 const getPingNodeLabel = (field) => ({
   custom_ct: settings.value.custom_ct_name || trans.value.customCt,
@@ -1366,95 +1140,6 @@ const copyServerSpec = async ({ key, text } = {}) => {
   }
 }
 
-const completeLogin = async () => {
-  loginForm.value.password = ''
-  isLoggedIn.value = true
-  syncApiIndexQuery()
-  clearTurnstile()
-  turnstileVerified.value = hasSharedTurnstileVerified()
-  await Promise.all([loadSettings(), loadServers(), loadLatestAgentVersion()])
-}
-
-const handleLogin = async () => {
-  if (loginLoading.value) return
-  preparedPasskeyOptions.clear()
-  loginError.value = ''
-  loginLoading.value = true
-
-  if (turnstileLoginEnabled.value && !turnstileToken.value) {
-    loginError.value = 'Please complete the verification'
-    loginLoading.value = false
-    return
-  }
-
-  if (turnstileEnabled.value && !turnstileVerified.value && !turnstileToken.value) {
-    loginError.value = 'Please complete the verification'
-    loginLoading.value = false
-    return
-  }
-
-  const result = await login(loginForm.value.username, loginForm.value.password, turnstileToken.value, selectedApiIndex.value)
-  if (!result.error) {
-    await completeLogin()
-  } else {
-    loginError.value = result.status === 403 ? 'Please complete the verification' : trans.value.errorInvalidUsername
-    loginForm.value.password = ''
-    clearTurnstile()
-    resetTurnstile('#admin-turnstile-container')
-  }
-  loginLoading.value = false
-}
-
-const handlePasskeyLogin = async () => {
-  if (loginLoading.value || !passkeyAvailable.value) return
-  loginError.value = ''
-  if ((turnstileLoginEnabled.value || (turnstileEnabled.value && !turnstileVerified.value)) && !turnstileToken.value) {
-    loginError.value = 'Please complete the verification'
-    return
-  }
-  loginLoading.value = true
-  const apiIndex = selectedApiIndex.value
-  const context = passkeyLoginContext
-  try {
-    let prepared = canPreparePasskey.value ? preparedPasskeyOptions.take() : null
-    if (!prepared) {
-      passkeyLoginStage.value = 'preparing'
-      if (turnstileToken.value) localStorage.setItem(STORAGE.TURNSTILE_TOKEN, turnstileToken.value)
-      if (canPreparePasskey.value) {
-        await preparedPasskeyOptions.prepare()
-        prepared = preparedPasskeyOptions.take()
-      } else {
-        prepared = await fetchPasskeyLoginOptions(apiIndex)
-      }
-    }
-    if (context !== passkeyLoginContext) return
-    if (!prepared) throw new Error('options')
-    passkeyLoginStage.value = 'browser'
-    passkeyPromptActive = true
-    const credential = await startAuthentication({ optionsJSON: prepared.options })
-    if (context !== passkeyLoginContext) return
-    passkeyPromptActive = false
-    passkeyLoginStage.value = 'verifying'
-    const result = await http.postByIndex('/admin/api', {
-      action: 'passkey_login_verify', challengeId: prepared.challengeId, credential
-    }, apiIndex, { autoRedirect: false, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS })
-    if (context !== passkeyLoginContext) return
-    if (result.error || !result.data?.token) throw new Error(result.error || 'authentication')
-    localStorage.setItem(STORAGE.JWT_TOKEN, result.data.token)
-    await completeLogin()
-  } catch (error) {
-    if (context !== passkeyLoginContext) return
-    loginError.value = error?.message === 'passkeyRateLimited' ? trans.value.passkeyRateLimited : trans.value.passkeyFailed
-    clearTurnstile()
-    resetTurnstile('#admin-turnstile-container')
-  } finally {
-    preparedPasskeyOptions.clear()
-    passkeyPromptActive = false
-    passkeyLoginStage.value = ''
-    loginLoading.value = false
-  }
-}
-
 const logout = async () => {
   try {
     await adminApiForSite({ action: 'logout' })
@@ -1464,13 +1149,14 @@ const logout = async () => {
   isLoggedIn.value = false
   latestAgentVersion.value = ''
   clearTurnstile()
-  await loadTurnstileConfig()
   window.location.href = '/'
 }
 
 const checkLoginStatus = () => {
   const token = localStorage.getItem(STORAGE.JWT_TOKEN)
-  return !!token || appConfig?.authorization === true
+  const config = appConfig.site_configs ? appConfig.site_configs[selectedApiIndex.value]
+    : selectedApiIndex.value === (appConfig.startupApiIndex ?? 0) ? appConfig : null
+  return !!token || config?.authorization === true
 }
 
 const initAdmin = async () => {
@@ -1488,31 +1174,43 @@ const initAdmin = async () => {
       loadLatestAgentVersion()
     ])
   } else {
-    await loadTurnstileConfig()
+    const initial = getStartupConfigForCurrentSite()
+    await loadTurnstileConfig(initial?.startupConfigValid && !initial.authorization ? initial : null)
   }
 }
 
-const loadTurnstileConfig = async () => {
-  const version = ++loginConfigRequestVersion
-  const apiIndex = selectedApiIndex.value
-  loginConfigReady.value = false
-  const ready = await loadTurnstileConfigBase(apiIndex, isMultipleMode.value, loginError)
-  if (version !== loginConfigRequestVersion || apiIndex !== selectedApiIndex.value) return
-  loginConfigReady.value = ready
-  if (turnstileSiteKey.value && (turnstileLoginEnabled.value || (turnstileEnabled.value && !turnstileVerified.value))) {
-    await nextTick()
-    renderTurnstile('#admin-turnstile-container', turnstileSiteKey.value)
-  }
-}
-
-const handleApiIndexChange = async (newIndex) => {
-  selectedApiIndex.value = newIndex
-  syncApiIndexQuery()
-  await nextTick()
-  await loadTurnstileConfig()
-}
-
+let siteGeneration = 0
+let listRequest = 0
+let settingsRequest = 0
+onScopeDispose(() => { siteGeneration++; listRequest++; settingsRequest++ })
+const listError = ref(false)
+const listLoading = ref(true)
+const settingsReady = ref(false)
+const savedSetup = ref({})
 const resetAdminContext = () => {
+  siteGeneration++
+  listRequest++
+  settingsRequest++
+  settingsReady.value = false
+  settings.value = defaultSettings()
+  latestAgentVersion.value = ''
+  savedSetup.value = {}
+  servers.value = []
+  apiSecret.value = ''
+  savedAutoDiscovery.value = false
+  stats.value = { total: '-', online: 0, offline: 0, avg_cpu: 0 }
+  groups.value = []
+  listError.value = false
+  deletionTargets.value = []
+  showBatchEditModal.value = false
+  showAutoDiscoveryModal.value = false
+  resetOperations()
+  saving.value = false
+  d1UsageResult.value = null
+  notificationDraft.value = null
+  usageError.value = ''
+  d1UsageLoading.value = false
+  saveResult.value = null
   selectedServers.value = []
   showEditModal.value = false
   showDeleteModal.value = false
@@ -1523,6 +1221,7 @@ const resetAdminContext = () => {
 
 const switchAdminSite = async () => {
   resetAdminContext()
+  const generation = siteGeneration
   adminSiteLoading.value = true
   try {
     await Promise.all([
@@ -1531,7 +1230,7 @@ const switchAdminSite = async () => {
       loadLatestAgentVersion()
     ])
   } finally {
-    adminSiteLoading.value = false
+    if (generation === siteGeneration) adminSiteLoading.value = false
   }
 }
 
@@ -1542,27 +1241,41 @@ const handleAdminApiIndexChange = async () => {
 
 const getStartupConfigForCurrentSite = () => {
   if (startupConfigConsumed) return null
-  if (selectedApiIndex.value !== 0) return null
+  if (Array.isArray(appConfig.site_configs)) {
+    startupConfigConsumed = true
+    const site = appConfig.site_configs[selectedApiIndex.value]
+    return site && { ...site, startupConfigValid: ['turnstile_enabled', 'turnstile_login_enabled']
+      .every(key => [true, false, 'true', 'false'].includes(site[key])) }
+  }
+  if (selectedApiIndex.value !== (appConfig.startupApiIndex ?? 0)) {
+    startupConfigConsumed = true
+    return null
+  }
   if (!appConfig || typeof appConfig !== 'object' || Object.keys(appConfig).length === 0) return null
   startupConfigConsumed = true
   return appConfig
 }
 
 const loadLatestAgentVersion = async () => {
+  const generation = siteGeneration
   try {
     const startupConfig = getStartupConfigForCurrentSite()
     const config = startupConfig || await fetchConfig(selectedApiIndex.value)
     const configVersion = normalizeVersion(config?.last_agent_version)
-    latestAgentVersion.value = configVersion || await fetchLatestAgentReleaseVersion()
+    const version = configVersion || await fetchLatestAgentReleaseVersion()
+    if (generation === siteGeneration) latestAgentVersion.value = version
   } catch (e) {
     console.error('[ERROR] Load latest agent version failed:', e)
-    latestAgentVersion.value = await fetchLatestAgentReleaseVersion()
+    const version = await fetchLatestAgentReleaseVersion()
+    if (generation === siteGeneration) latestAgentVersion.value = version
   }
 }
 
 const loadSettings = async () => {
   try {
+    const generation = ++settingsRequest
     const result = await adminApiForSite({ action: 'get_settings' })
+    if (generation !== settingsRequest) return
     if (!result.error) {
       const data = result.data
       const settingsData = data.settings || {}
@@ -1638,6 +1351,19 @@ const loadSettings = async () => {
       }
       applyMikusThemeOptions(settingsData.theme_options)
       changeAdminPassword.value = !settings.value.password_configured || !String(settings.value.username || '').trim()
+      const saved = settings.value
+      savedSetup.value = {
+        ...Object.fromEntries(Object.entries(saved).filter(([key]) => /^(custom_(ct|cu|cm|bd)|node_[1-4])_name$/.test(key))),
+        password_configured: saved.password_configured,
+        notification_webhook_enabled: saved.notification_webhook_enabled,
+        notification_webhook_url: !!saved.notification_webhook_url,
+        tg_bot_token: !!saved.tg_bot_token,
+        cloudflare_account_id: !!saved.cloudflare_account_id,
+        cloudflare_token: !!saved.cloudflare_token,
+        wss_report_hours: saved.wss_report_hours,
+        wss_report_enabled: saved.wss_report_enabled
+      }
+      settingsReady.value = true
       apiSecret.value = data.api_secret || ''
       // 只有已保存到服务端的自动发现开关才提供复制安装命令，避免复制出当前并未生效的命令
       savedAutoDiscovery.value = settings.value.auto_discovery
@@ -1670,7 +1396,8 @@ watch(
 )
 
 const saveSettings = async () => {
-  if (saving.value) return
+  if (saving.value || !settingsReady.value) return
+  const generation = siteGeneration
 
   validationError.value = null
 
@@ -1860,6 +1587,7 @@ const saveSettings = async () => {
 
   try {
     const result = await adminApiForSite(data)
+    if (generation !== siteGeneration) return
     if (!result.error) {
       saveResult.value = { success: true }
       applyMikusThemeOptions(themeOptionsResult.value)
@@ -1871,16 +1599,20 @@ const saveSettings = async () => {
       saveResult.value = { success: false, error: getMessage(result.error) || 'fail' }
     }
   } catch (e) {
-    saveResult.value = { success: false, error: e.message }
+    if (generation === siteGeneration) saveResult.value = { success: false, error: e.message }
   } finally {
-    saving.value = false
+    if (generation === siteGeneration) saving.value = false
   }
 }
 
 
 const loadServers = async (options = {}) => {
+  const generation = ++listRequest
+  listLoading.value = true
   try {
     const result = await adminApiForSite(options.refresh ? { action: 'list', refresh: true } : { action: 'list' })
+    if (generation !== listRequest) return
+    listError.value = !!result.error
     if (!result.error) {
       const data = result.data
       servers.value = data.servers || []
@@ -1891,8 +1623,10 @@ const loadServers = async (options = {}) => {
     }
     return result
   } catch (e) {
-    console.error('[ERROR] Load servers failed:', e)
+    if (generation === listRequest) listError.value = true
     return { error: e.message }
+  } finally {
+    if (generation === listRequest) listLoading.value = false
   }
 }
 
@@ -1919,7 +1653,65 @@ const refreshServers = async () => {
   ])
 }
 
+const { status: reportStatus, copied: commandCopied, start: waitForReport } =
+  useReportCheck(servers, () => loadServers({ refresh: true }), showCopyModal, showAutoDiscoveryModal, selectedApiIndex)
+
+async function jumpToSetting(target) {
+  activeTab.value = 'settings'
+  await nextTick()
+  if (!target?.isConnected) return
+  const section = target.closest('[data-setting-id]')
+  if (section?.tagName === 'DETAILS') section.open = true
+  target.focus({ preventScroll: true })
+  target.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  const setting = section?.dataset.settingId
+  if (setting && route.query.setting !== setting) {
+    router.replace({ path: route.path, query: { ...route.query, setting } })
+  }
+}
+
+watch([settingsReady, () => route.query.setting], async ([ready, setting]) => {
+  if (!ready || !setting || route.query.edit) return
+  await nextTick()
+  if (activeTab.value === 'settings' && document.activeElement?.closest('[data-setting-id]')?.dataset.settingId === setting) return
+  const section = Array.from(document.querySelectorAll('#tab-settings [data-setting-id]'))
+    .find(node => node.dataset.settingId === setting)
+  if (section) jumpToSetting(section)
+}, { flush: 'post' })
+watch(activeTab, tab => {
+  if (tab !== 'settings' && route.query.setting) {
+    const { setting, ...query } = route.query
+    router.replace({ path: route.path, query })
+  }
+})
+
+const guide = async step => {
+  if (step === 6 && savedAutoDiscovery.value) return openAutoDiscoveryModal()
+  if (step === 1) return table.value?.focusName()
+  if (step === 2) {
+    if (!servers.value.length) return savedAutoDiscovery.value ? openAutoDiscoveryModal() : table.value?.focusName()
+    return copyCmd(servers.value[0].id)
+  }
+  if (step === 3) return refreshServersCache()
+  activeTab.value = 'settings'
+  if (step === 0) changeAdminPassword.value = true
+  await nextTick()
+  const selector = {
+    0: '[name=settings_admin_passphrase]', 4: '#notification-settings',
+    5: '[name=cloudflare_account_id]', 6: '#cfg_auto_discovery'
+  }[step]
+  const target = document.querySelector(selector)
+  if (target) jumpToSetting(target)
+}
+
+const continueInstall = () => {
+  const id = saveResult.value.id
+  saveResult.value = null
+  copyCmd(id)
+}
+
 const addServer = async () => {
+  const generation = siteGeneration
   const name = newServerName.value.trim()
   if (!name) {
     validationError.value = trans.value.enterServerName
@@ -1928,11 +1720,13 @@ const addServer = async () => {
 
   try {
     const result = await adminApiForSite({ action: 'add', name, server_group: newServerGroup.value })
+    if (generation !== siteGeneration) return
     if (!result.error) {
-      saveResult.value = { success: true, message: getMessage(result.data.message) || trans.value.serverAdded }
       newServerName.value = ''
       newServerGroup.value = ''
-      loadServers()
+      await loadServers()
+      if (generation !== siteGeneration) return
+      saveResult.value = { success: true, id: result.data.id, message: (getMessage(result.data.message) || trans.value.serverAdded) + ' · ' + name }
     } else {
       saveResult.value = { success: false, error: getMessage(result.error) || 'Fail' }
     }
@@ -1968,6 +1762,10 @@ const getUninstallCommand = () => buildUninstallCommand({
 
 const copyCmd = (serverId) => {
   const server = servers.value.find(s => s.id === serverId)
+  if (!server || !apiSecret.value) {
+    alertMessage.value = '主机或安装配置尚未加载，请刷新后重试'
+    return
+  }
   copyServerId.value = serverId
   currentServerName.value = server?.name || ''
   targetOs.value = 'linux'
@@ -1979,7 +1777,7 @@ const copyCmd = (serverId) => {
   collectInterval.value = server?.collect_interval ?? 0
   reportInterval.value = server?.report_interval || 60
   wssReportInterval.value = server?.wss_report_interval || 2
-  connectionMode.value = getEffectiveConnectionMode(server?.connection_mode)
+  connectionMode.value = connectionPreference(server?.connection_mode)
   pingMode.value = getEffectivePingMode(server?.ping_mode)
   const customCtNode = resolveServerPingNode(server, 'custom_ct')
   const customCuNode = resolveServerPingNode(server, 'custom_cu')
@@ -2050,10 +1848,14 @@ const getAutoDiscoveryInstallCommand = () => buildAutoDiscoveryInstallCommand({
 
 const openAutoDiscoveryModal = () => {
   if (!savedAutoDiscovery.value) {
-    alertMessage.value = trans.value.autoAddDisabledTip
+    guide(6)
     return
   }
 
+  if (!apiSecret.value) {
+    alertMessage.value = '请先加载安装配置'
+    return
+  }
   autoDiscoveryCopied.value = false
   showAutoDiscoveryModal.value = true
 }
@@ -2069,6 +1871,8 @@ const copyAutoDiscoveryCmd = async () => {
     return
   }
 
+  if (!showAutoDiscoveryModal.value) return
+  waitForReport(null, autoDiscoveryName.value.trim(), 60)
   autoDiscoveryCopied.value = true
   setTimeout(() => {
     autoDiscoveryCopied.value = false
@@ -2083,6 +1887,8 @@ const copyCustomCmd = async () => {
     return
   }
 
+  if (!showCopyModal.value) return
+  waitForReport(copyServerId.value, currentServerName.value, reportInterval.value)
   copiedCmd.value = true
   setTimeout(() => {
     copiedCmd.value = false
@@ -2158,7 +1964,7 @@ const createEditFormFromServer = (server) => ({
     collect_interval: server.collect_interval ?? 0,
     report_interval: server.report_interval || 60,
     wss_report_interval: server.wss_report_interval || 2,
-    connection_mode: getEffectiveConnectionMode(server.connection_mode),
+    connection_mode: connectionPreference(server.connection_mode),
     ping_mode: server.ping_mode === 'icmp' ? 'icmp' : 'tcp',
     custom_ct: server.custom_ct ?? '',
     custom_cu: server.custom_cu ?? '',
@@ -2261,7 +2067,7 @@ const buildEditPayloadFromForm = (form) => {
       collect_interval: form.collect_interval,
       report_interval: form.report_interval,
       wss_report_interval: form.wss_report_interval,
-      connection_mode: getEffectiveConnectionMode(form.connection_mode),
+      connection_mode: connectionPreference(form.connection_mode),
       ping_mode: form.ping_mode === 'icmp' ? 'icmp' : 'tcp',
       custom_ct: pingNodeValidation.values.custom_ct,
       custom_cu: pingNodeValidation.values.custom_cu,
@@ -2330,7 +2136,7 @@ const saveEdit = async () => {
     collect_interval: editForm.value.collect_interval,
     report_interval: editForm.value.report_interval,
     wss_report_interval: editForm.value.wss_report_interval,
-    connection_mode: getEffectiveConnectionMode(editForm.value.connection_mode),
+    connection_mode: connectionPreference(editForm.value.connection_mode),
     ping_mode: editForm.value.ping_mode === 'icmp' ? 'icmp' : 'tcp',
     custom_ct: pingNodeValidation.values.custom_ct,
     custom_cu: pingNodeValidation.values.custom_cu,
@@ -2398,10 +2204,18 @@ const batchDelete = async () => {
     alertMessage.value = trans.value.selectServers
     return
   }
-  if (!confirm(trans.value.confirmDeleteServers + selectedServers.value.length + trans.value.irreversible)) return
+  deletionWord.value = ''
+  deletionTargets.value = getSelectedServerRows()
+}
+const deletionTargets = ref([])
+const deletionWord = ref('')
+const confirmBatchDelete = async () => {
+  if (deletionWord.value !== '删除' || !deletionTargets.value.length) return
+  const ids = deletionTargets.value.map(row => row.id)
+  deletionTargets.value = []
 
   try {
-    const result = await adminApiForSite({ action: 'batch_delete', ids: selectedServers.value })
+    const result = await adminApiForSite({ action: 'batch_delete', ids })
     if (!result.error) {
       saveResult.value = { success: true, message: getMessage(result.data.message) || trans.value.serversDeleted }
       selectedServers.value = []
@@ -2414,106 +2228,18 @@ const batchDelete = async () => {
   }
 }
 
-const getSelectedServerRows = () => {
-  const selected = new Set(selectedServers.value.map(id => String(id)))
-  return servers.value.filter(server => selected.has(String(server.id)))
-}
-
-const getCommonBatchValue = (forms, field, fallback) => {
-  if (forms.length === 0) return fallback
-  const first = forms[0][field]
-  return forms.every(form => form[field] === first) ? first : fallback
-}
-
-const openBatchEditModal = () => {
-  const selected = getSelectedServerRows()
-  if (selected.length === 0) {
-    alertMessage.value = trans.value.selectServersToEdit || trans.value.selectServers
-    return
-  }
-
-  const defaults = createBatchEditDefaults()
-  const forms = selected.map(createEditFormFromServer)
-  batchEditForm.value = Object.fromEntries(
-    Object.keys(defaults).map(field => [field, getCommonBatchValue(forms, field, defaults[field])])
-  )
-  batchEditEnabled.value = Object.fromEntries(Object.keys(defaults).map(field => [field, false]))
-  showBatchEditModal.value = true
-}
-
-const closeBatchEditModal = () => {
-  if (batchEditing.value) return
-  showBatchEditModal.value = false
-}
-
-const saveBatchEdit = async () => {
-  if (batchEditing.value) return
-
-  const enabledFields = Object.keys(batchEditEnabled.value).filter(field => batchEditEnabled.value[field])
-  if (enabledFields.length === 0) {
-    alertMessage.value = trans.value.noBatchEditFields || 'Please select fields to update'
-    return
-  }
-
-  const selected = getSelectedServerRows()
-  if (selected.length === 0) {
-    alertMessage.value = trans.value.selectServersToEdit || trans.value.selectServers
-    return
-  }
-
-  if (batchEditEnabled.value.auto_update && batchEditForm.value.auto_update) {
-    const ok = confirm(trans.value.autoUpdateRiskDesc || trans.value.autoUpdateRiskTitle || 'Enable auto-update?')
-    if (!ok) return
-  }
-
-  validationError.value = null
-  batchEditing.value = true
-
-  try {
-    let updated = 0
-    for (const server of selected) {
-      const form = createEditFormFromServer(server)
-      for (const field of enabledFields) {
-        form[field] = batchEditForm.value[field]
-      }
-      const built = buildEditPayloadFromForm(form)
-      if (built.error) {
-        validationError.value = built.error
-        return
-      }
-      const result = await adminApiForSite(built.payload)
-      if (result.error) {
-        saveResult.value = { success: false, error: getMessage(result.error) || 'Fail' }
-        return
-      }
-      updated += 1
-    }
-
-    saveResult.value = {
-      success: true,
-      message: (trans.value.batchEditSuccess || 'Batch edit completed').replace('{count}', updated)
-    }
-    selectedServers.value = []
-    showBatchEditModal.value = false
-    await loadServers()
-  } catch (e) {
-    saveResult.value = { success: false, error: e.message }
-  } finally {
-    batchEditing.value = false
-  }
-}
-
-const handleSelectAll = (e) => {
-  const checked = e.target.checked
-  selectedServers.value = checked ? servers.value.map(s => s.id) : []
-}
-
-const toggleSelectAll = () => {
-  if (selectedServers.value.length === servers.value.length) {
-    selectedServers.value = []
-  } else {
-    selectedServers.value = servers.value.map(s => s.id)
-  }
+const {
+  batchEditForm, batchEditEnabled, showBatchEditModal, batchEditing, receipt, sorting,
+  openBatchEditModal, closeBatchEditModal, saveBatchEdit, handleDragStart, handleDrop, moveServer, getSelectedServerRows, resetOperations
+} = useServerOperations({
+  servers, selectedServers, createEditFormFromServer, buildEditPayloadFromForm,
+  trans, alertMessage, adminApiForSite, loadServers, context: () => siteGeneration
+})
+const table = ref(null)
+const showOffline = async () => {
+  activeTab.value = 'servers'
+  await nextTick()
+  table.value?.showOffline()
 }
 
 const toggleServer = (id) => {
@@ -2523,48 +2249,6 @@ const toggleServer = (id) => {
   } else {
     selectedServers.value.splice(index, 1)
   }
-}
-
-let draggedRow = null
-
-const handleDragStart = (e, serverId = null) => {
-  const row = e?.target?.closest?.('.server-row')
-  draggedRow = String(serverId || row?.dataset?.serverId || '')
-  if (e?.dataTransfer) {
-    e.dataTransfer.effectAllowed = 'move'
-  }
-}
-
-const handleDrop = async (e, targetId) => {
-  e?.preventDefault?.()
-  targetId = String(targetId || '')
-  if (!draggedRow || draggedRow === targetId) {
-    draggedRow = null
-    return
-  }
-
-  const rows = Array.from(document.querySelectorAll('#tab-servers .table-wrapper .terminal-table tbody > .server-row[data-server-id]'))
-  const draggedIndex = rows.findIndex(r => r.dataset.serverId === draggedRow)
-  const targetIndex = rows.findIndex(r => r.dataset.serverId === targetId)
-  if (draggedIndex < 0 || targetIndex < 0) {
-    draggedRow = null
-    return
-  }
-
-  const orders = rows.map(r => r.dataset.serverId)
-  const [dragged] = orders.splice(draggedIndex, 1)
-  orders.splice(targetIndex, 0, dragged)
-
-  try {
-    const result = await adminApiForSite({ action: 'save_order', orders })
-    if (!result.error) {
-      loadServers()
-    }
-  } catch (e) {
-    console.error('[ERROR] Save order failed:', e)
-  }
-
-  draggedRow = null
 }
 
 const uploadImageSetting = (e, field) => {
@@ -2631,6 +2315,16 @@ const closeDbModal = () => {
 
 const queryD1Usage = async () => {
   if (d1UsageLoading.value) return
+  const generation = siteGeneration
+  usageError.value = ''
+  if (!/^[a-f0-9]{32}$/i.test(settings.value.cloudflare_account_id.trim())) {
+    usageError.value = '请填写 32 位十六进制账号 ID'
+    return
+  }
+  if (!settings.value.cloudflare_token.trim()) {
+    usageError.value = '请填写具备账号分析读取权限的 Token'
+    return
+  }
   d1UsageLoading.value = true
   d1UsageResult.value = null
   alertMessage.value = null
@@ -2638,52 +2332,36 @@ const queryD1Usage = async () => {
   try {
     const result = await adminApiForSite({
       action: 'd1_usage',
-      cloudflare_account_id: settings.value.cloudflare_account_id,
-      cloudflare_token: settings.value.cloudflare_token
+      cloudflare_account_id: settings.value.cloudflare_account_id.trim(),
+      cloudflare_token: settings.value.cloudflare_token.trim()
     })
-    if (!result.error) {
-      d1UsageResult.value = result.data
-    } else {
-      alertMessage.value = getMessage(result.error) || result.error || trans.value.operationFailed
-    }
-  } catch (e) {
-    alertMessage.value = getMessage(e.message) || e.message || trans.value.operationFailed
+    if (generation !== siteGeneration) return
+    if (!result.error && result.data) d1UsageResult.value = result.data
+    else usageError.value = /timeout|timed out/i.test(result.error) ? '上游超时，请稍后重试' :
+      '查询失败，请核对账号范围和账号分析读取权限，再重新查询。'
+  } catch {
+    if (generation === siteGeneration) usageError.value = '网络请求失败，请稍后重试'
   } finally {
-    d1UsageLoading.value = false
+    if (generation === siteGeneration) d1UsageLoading.value = false
   }
 }
 
-const sendTestNotification = async () => {
-  if (testNotificationLoading.value) return
-  if (settingsPanelRef.value && !settingsPanelRef.value.validateSmtpFields()) {
-    return
-  }
-  testNotificationLoading.value = true
-  try {
-    const result = await adminApiForSite({
-      action: 'send_test_notification',
-      tg_bot_token: settings.value.tg_bot_token,
-      tg_chat_id: settings.value.tg_chat_id,
-      notification_webhook_enabled: settings.value.notification_webhook_enabled ? 'true' : 'false',
-      notification_webhook_url: settings.value.notification_webhook_url,
-      notification_webhook_method: settings.value.notification_webhook_method,
-      notification_webhook_format: settings.value.notification_webhook_format,
-      notification_webhook_headers: settings.value.notification_webhook_headers,
-      notification_webhook_body: settings.value.notification_webhook_body,
-      notification_template: settings.value.notification_template,
-      notification_timezone: normalizeNotificationTimezoneSetting(settings.value.notification_timezone),
-      notification_language: normalizeNotificationLanguageSetting(settings.value.notification_language),
-      expire_notification_time: normalizeExpireNotificationTimeSetting(settings.value.expire_notification_time)
-    })
-    if (!result.error) {
-      alertMessage.value = getMessage(result.data.message) || trans.value.testNotificationSent
-    } else {
-      alertMessage.value = getMessage(result.error) || trans.value.testNotificationFailed
-    }
-  } catch (e) {
-    alertMessage.value = trans.value.testNotificationFailed + ': ' + e.message
-  } finally {
-    testNotificationLoading.value = false
+const previewNotification = () => {
+  if (notificationDraft.value || !settingsPanelRef.value?.validateSmtpFields()) return
+  notificationDraft.value = {
+    action: 'send_test_notification',
+    tg_bot_token: settings.value.tg_bot_token,
+    tg_chat_id: settings.value.tg_chat_id,
+    notification_webhook_enabled: settings.value.notification_webhook_enabled ? 'true' : 'false',
+    notification_webhook_url: settings.value.notification_webhook_url,
+    notification_webhook_method: settings.value.notification_webhook_method,
+    notification_webhook_format: settings.value.notification_webhook_format,
+    notification_webhook_headers: settings.value.notification_webhook_headers,
+    notification_webhook_body: settings.value.notification_webhook_body,
+    notification_template: settings.value.notification_template,
+    notification_timezone: normalizeNotificationTimezoneSetting(settings.value.notification_timezone),
+    notification_language: normalizeNotificationLanguageSetting(settings.value.notification_language),
+    expire_notification_time: normalizeExpireNotificationTimeSetting(settings.value.expire_notification_time)
   }
 }
 

@@ -63,7 +63,8 @@ export const fetchTurnstileConfigByIndex = async (apiIndex = 0) => {
     includeAuth: true,
     includeTurnstile: false,
     includeTurnstileVerified: false,
-    autoRedirect: false
+    autoRedirect: false,
+    timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS
   })
 }
 

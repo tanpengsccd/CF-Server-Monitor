@@ -1866,7 +1866,11 @@ body::before {
     width: 100%;
     border-collapse: collapse;
     font-size: 11px;
-    min-width: 980px;
+    min-width: 0;
+}
+
+@media (min-width: 721px) {
+    .terminal-table { min-width: 980px; }
 }
 
 .terminal-table th {
@@ -5554,4 +5558,132 @@ body.mikus-theme .mikus-stats-mascot-img {
         font-size: 12px;
         padding: 12px;
     }
+}
+
+/* Fleet controls share the existing theme palette and wrap at touch widths. */
+.fleet-tools, .summary-line {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+.fleet-tools {
+    padding: 10px 0;
+    font-size: 12px;
+    color: var(--text-primary);
+}
+.fleet-tools .toolbar-input { flex: 1 1 200px; min-width: 0; }
+.fleet-tools .btn[aria-pressed="true"] {
+    border-color: var(--accent-green);
+    color: var(--accent-green);
+    background: var(--bg-hover);
+}
+.connection-bar { color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.connection-bar strong { color: var(--accent-yellow); }
+.fleet-tools strong.text-green { color: var(--accent-green); }
+.fleet-count { font: inherit; border: 0; background: transparent; cursor: pointer; padding: 0; }
+.fleet-count:hover { text-decoration: underline; }
+.fleet-table .summary-cell { display: none; }
+.fleet-table .fleet-name {
+    position: sticky;
+    left: 0;
+    z-index: 1;
+    background: var(--bg-card-solid);
+    box-shadow: 1px 0 var(--border-color);
+}
+html:has(.modal-overlay.active, .theme-config-overlay), body:has(.modal-overlay.active, .theme-config-overlay) { overflow: hidden; }
+.modal-overlay .modal-dialog {
+    overscroll-behavior: contain;
+    max-height: 92dvh;
+    overflow-wrap: anywhere;
+}
+.modal-dialog .modal-footer {
+    position: sticky;
+    bottom: -24px;
+    z-index: 3;
+    flex-wrap: wrap;
+    background: var(--bg-card-solid);
+    padding: 12px 0;
+}
+@media (max-width: 720px) {
+    .container, .main-panel, .tab-content, .table-wrapper, .table-container,
+    .form-group, .form-row > *, .toolbar > *, .header-actions,
+    .modal-dialog :is(input,select,textarea,pre,code,.btn), .fleet-tools > * {
+        min-width: 0;
+        max-width: 100%;
+        box-sizing: border-box;
+    }
+    .panel-header, .toolbar, .header-actions, .batch-actions, .header-row, .controls-group, .view-toggle,
+    .nav-bar, .time-selector, .modal-header, .form-row, .modal-dialog .flex-justify-between {
+        flex-wrap: wrap;
+        gap: 6px;
+    }
+    .admin-container .tabs { overflow-x: auto; }
+    .admin-container .toolbar-input, .admin-container .toolbar-select-wrapper { flex-basis: 100%; }
+    .container .terminal-table.fleet-table {
+        display: block;
+        min-width: 0;
+        width: 100%;
+        white-space: normal;
+        font-size: 12px;
+    }
+    .fleet-table thead, .fleet-table tbody tr > td { display: none; }
+    .fleet-table tbody, .fleet-table tbody tr, .fleet-table tr > td.summary-cell,
+    .fleet-table tr > td[colspan] { display: block; width: 100%; min-width: 0; }
+    .fleet-table tbody tr { border-bottom: 1px solid var(--border-active); }
+    .fleet-table tbody tr.show-metrics > td:not(.compact-duplicate):not(.summary-cell) {
+        display: flex;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        white-space: normal;
+        overflow-wrap: anywhere;
+    }
+    .fleet-table .show-metrics > td[data-label]::before {
+        content: attr(data-label);
+        color: var(--text-secondary);
+    }
+    .server-summary { display: grid; gap: 9px; padding: 5px 0; }
+    .summary-line { justify-content: space-between; font-variant-numeric: tabular-nums; }
+    .summary-line a { flex: 1; min-width: 0; font-size: 14px; font-weight: bold; color: var(--text-primary); }
+    .summary-line .btn, .fleet-tools .btn, .modal-dialog .btn { min-height: 38px; white-space: normal; }
+    .summary-line .btn-icon { min-width: 38px; }
+    .modal-overlay .modal-dialog { max-width: calc(100vw - 16px); padding: 14px; max-height: 96dvh; }
+    .modal-dialog .modal-footer { bottom: -14px; padding-bottom: max(10px, env(safe-area-inset-bottom)); }
+    .modal-dialog .modal-footer .btn { flex: 1 1 auto; }
+    .modal-dialog pre, .modal-dialog code { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .admin-container .form-row, .modal-dialog .form-row { grid-template-columns: minmax(0, 1fr); }
+    .login-overlay { overflow-y: auto; }
+}
+.wss-hour-grid .wss-hour-option span { flex-direction: column; height: 46px; line-height: 1.4; }
+.wss-hour-option span br { display: none; }
+.wss-hour-option small { opacity: .85; font-size: 10px; }
+.drag-handle[aria-disabled="true"] { opacity: .65; cursor: not-allowed; touch-action: auto; }
+.settings-section > summary { cursor: pointer; font-weight: bold; padding: 8px 0; }
+@media (max-width: 520px) {
+    .settings-section .wss-hour-grid { grid-template-columns: repeat(4, minmax(0,1fr)); }
+    .modal-dialog .batch-edit-grid { grid-template-columns: minmax(0, 1fr); }
+    .modal-dialog .config-row { flex-wrap: wrap; }
+}
+
+#tab-settings [data-setting-id]:focus, #tab-settings [data-setting-id]:focus-within {
+    outline: 1px solid var(--accent-green);
+    outline-offset: 3px;
+}
+.settings-save-bar { flex-wrap: wrap; }
+.settings-save-bar strong { color: var(--accent-yellow); font-size: 12px; }
+@media (max-width: 720px) {
+    .settings-grid, .servers-grid, .charts-container, .charts-grid { grid-template-columns: minmax(0,1fr); }
+    .settings-grid > *, .server-card, .card-meta, .toolbar-select-wrapper > *,
+    .server-identity, .chart-card, .host-card, .login-container { min-width: 0; max-width: 100%; }
+    .settings-section, .main-panel, .server-card, .chart-card, .host-card { overflow-wrap: anywhere; }
+    .header-actions .admin-site-select { width: 100%; min-width: 0; }
+    .modal-dialog .form-row:not(.mobile-two-row) { flex-direction: column; }
+    .modal-dialog .form-row .form-group { max-width: 100%; }
+    .modal-dialog .cmd-output-wrapper { display: flex; min-width: 0; align-items: flex-start; }
+    .login-overlay .login-container { width: min(368px, 96vw); max-width: 96vw; padding: 16px 9px; }
+    .settings-section .form-input, .settings-section .form-select { max-width: 100%; }
 }

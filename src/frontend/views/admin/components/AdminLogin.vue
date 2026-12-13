@@ -33,7 +33,7 @@
         <div class="login-form-group last">
           <label class="login-label">{{ trans.password }}</label>
           <div class="password-input-wrapper">
-            <input :type="passwordVisible.login ? 'text' : 'password'" name="password" autocomplete="current-password" v-model="loginForm.password" required class="login-input">
+            <input :type="passwordVisible.login ? 'text' : 'password'" ref="password" name="password" autocomplete="current-password" v-model="loginForm.password" required class="login-input">
             <button type="button" class="password-toggle" @click="$emit('toggle-password', 'login')">
               {{ passwordVisible.login ? '🙈' : '👁️' }}
             </button>
@@ -42,9 +42,14 @@
         <div v-if="turnstileSiteKey && (turnstileLoginEnabled || (turnstileEnabled && !turnstileVerified))" class="login-form-group">
           <div id="admin-turnstile-container"></div>
         </div>
-        <div v-if="loginError" id="login-error" class="login-error">{{ loginError }}</div>
-        <button type="submit" class="login-btn" :disabled="loginLoading">{{ loginLoading ? '⏳' : trans.login }}</button>
-        <button type="button" class="login-btn passkey-login-btn" :aria-busy="!!passkeyStatus" :disabled="loginLoading || !passkeyAvailable" @click="$emit('passkey-login')">{{ passkeyStatus === 'preparing' ? trans.passkeyPreparing : passkeyStatus ? trans.passkeyVerifying : trans.passkeyLogin }}</button>
+        <div class="fleet-tools" role="status" aria-live="polite">
+          {{ loginLoading ? '正在提交…' : loginError ? '登录失败' : stages[verification] }}
+          <button v-if="!loginLoading && (loginError || ['expired','failed','challenge'].includes(verification))"
+            type="button" class="btn" @click="$emit('reload')">重载验证</button>
+        </div>
+        <div role="alert" v-if="loginError" id="login-error" class="login-error">{{ loginError }}</div>
+        <button type="submit" class="login-btn" :disabled="loginLoading || !ready">{{ loginLoading ? '⏳' : trans.login }}</button>
+        <button type="button" class="login-btn passkey-login-btn" :aria-busy="!!passkeyStatus" :disabled="loginLoading || !ready || !passkeyAvailable" @click="$emit('passkey-login')">{{ passkeyStatus === 'preparing' ? trans.passkeyPreparing : passkeyStatus ? trans.passkeyVerifying : trans.passkeyLogin }}</button>
         <p v-if="passkeyStatus === 'browser'" class="passkey-login-hint" role="status" aria-live="polite">{{ trans.passkeyBrowserPrompt }}</p>
       </form>
     </div>
@@ -53,7 +58,7 @@
 </template>
 
 <script setup>
-import { computed } from 'vue'
+import { computed, ref, watch } from 'vue'
 import Footer from '../../../components/Footer.vue'
 import { useTheme } from '../../../composables/useTheme'
 
@@ -64,7 +69,14 @@ const themeToggleLabel = computed(() => {
   return 'Auto'
 })
 
-defineProps({
+const stages = {
+  config: '正在加载站点配置…', loading: '正在加载 Turnstile…', challenge: '请完成验证',
+  expired: '验证已过期', failed: '配置或验证加载失败', verified: '验证通过', ready: ''
+}
+const password = ref(null)
+const props = defineProps({
+  ready: Boolean,
+  verification: String,
   trans: { type: Object, required: true },
   isMultipleMode: { type: Boolean, default: false },
   apiBases: { type: Array, default: () => [] },
@@ -81,7 +93,11 @@ defineProps({
   turnstileVerified: { type: Boolean, default: false }
 })
 
-defineEmits(['login', 'passkey-login', 'toggle-password', 'api-index-change'])
+watch(() => [props.loginError, props.verification], () => {
+  if (props.loginError) password.value?.focus()
+  else if (['failed', 'expired'].includes(props.verification)) document.querySelector('#login-overlay .fleet-tools button')?.focus()
+}, { flush: 'post' })
+defineEmits(['reload', 'login', 'passkey-login', 'toggle-password', 'api-index-change'])
 </script>
 
 <style scoped>

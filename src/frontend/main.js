@@ -7,7 +7,7 @@ import './styles/light.css'
 import { STORAGE } from './utils/constants'
 import { applyDefaultLanguage, currentLang, normalizeLanguagePreference, resolveLanguagePreference, translations } from './utils/i18n'
 import { http, DEFAULT_REQUEST_TIMEOUT_MS } from './utils/http'
-import { initConfig, hasMultipleApiBases } from './utils/config'
+import { initConfig, getApiBases, hasMultipleApiBases } from './utils/config'
 import { LAST_AGENT_VERSION, LAST_WORKERS_VERSION, VERSION, normalizeLiveSocketTimeoutMinutes } from './utils/api'
 import { resolveDisplayMode } from './utils/displayMode'
 import { applyCustomColors, getMikusAssetUrl, isMikusThemeEnabled, normalizeThemeOptions, setMikusThemeClass } from './utils/themeOptions'
@@ -74,15 +74,15 @@ const applyStartupThemeOptions = (config) => {
   }
 }
 
-async function fetchConfig() {
+async function fetchConfig(apiIndex = 0) {
   try {
-    let result = await http.get('/api/config', { includeAuth: true, includeTurnstile: true, autoRedirect: false, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS })
+    let result = await http.getByIndex('/api/config', apiIndex, { includeAuth: true, includeTurnstile: true, autoRedirect: false, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS })
 
     // 超时或 403：清掉可疑的 Turnstile 缓存，不带 header 重试走 bypass 路径
     if (result.error && (result.timeout || result.status === 403)) {
       localStorage.removeItem(STORAGE.TURNSTILE_TOKEN)
       localStorage.removeItem(STORAGE.TURNSTILE_VERIFIED)
-      result = await http.get('/api/config', { includeAuth: true, includeTurnstile: false, includeTurnstileVerified: false, autoRedirect: false, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS })
+      result = await http.getByIndex('/api/config', apiIndex, { includeAuth: true, includeTurnstile: false, includeTurnstileVerified: false, autoRedirect: false, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS })
     }
 
     if (result.error) {
@@ -143,6 +143,8 @@ async function fetchConfig() {
     LAST_AGENT_VERSION.value = lastAgentVersion
 
     return {
+      startupConfigValid: ['turnstile_enabled', 'turnstile_login_enabled'].every(key =>
+        [true, false, 'true', 'false'].includes(data[key])),
       turnstile_enabled: turnstileEnabled,
       turnstile_login_enabled: turnstileLoginEnabled,
       turnstile_site_key: turnstileSiteKey,
@@ -206,11 +208,11 @@ async function verifyTurnstileByIndex(siteKey, apiIndex = 0) {
           resolve(false)
         }
       },
-      errorCallback: (error) => {
+      'error-callback': (error) => {
         console.error('Turnstile error:', error)
         resolve(false)
       },
-      expiredCallback: () => {
+      'expired-callback': () => {
         clearTurnstileToken()
         resolve(false)
       }
@@ -347,7 +349,11 @@ async function initApp() {
       config = { turnstile_enabled: false, turnstile_login_enabled: false, turnstile_site_key: '', turnstile_api_index: 0, version: '', last_workers_version: '', last_agent_version: '', verified: false, is_public: true, authorization: false, site_title: '', display_mode: 'bar', preferred_theme: 'auto', default_language: 'auto', frontend_ws_timeout_minutes: 0, theme_options: {} }
     }
   } else {
-    config = await fetchConfig()
+    const query = new URLSearchParams(currentHash.split('?')[1])
+    const selected = isAdmin ? Number(query.get('apiIndex')) : 0
+    const apiIndex = Number.isInteger(selected) && getApiBases()[selected] ? selected : 0
+    config = await fetchConfig(apiIndex)
+    config.startupApiIndex = apiIndex
   }
 
   applyDefaultTheme(config?.preferred_theme)
@@ -358,11 +364,11 @@ async function initApp() {
   if (config.turnstile_enabled) {
     if (isMultipleMode) {
       if (!config.verified && config.turnstile_site_key) {
-        const verified = await renderStartupTurnstile(config.turnstile_site_key, config.turnstile_api_index || 0)
+        const verified = await renderStartupTurnstile(config.turnstile_site_key, config.turnstile_api_index ?? config.startupApiIndex ?? 0)
         if (!verified) return
       }
     } else if (config.turnstile_site_key && !config.verified) {
-      const verified = await renderStartupTurnstile(config.turnstile_site_key, 0)
+      const verified = await renderStartupTurnstile(config.turnstile_site_key, config.startupApiIndex || 0)
       if (!verified) return
     }
   }

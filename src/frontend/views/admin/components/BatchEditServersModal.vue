@@ -6,6 +6,14 @@
         <button class="modal-close" @click="$emit('close')">×</button>
       </div>
 
+      <div v-if="receipt.length" role="status">
+        <div v-for="[state, label] in states" :key="state">
+          <strong>{{ label }} · {{ receipt.filter(item => item.state === state).length }}</strong>
+          <p v-for="item in receipt.filter(item => item.state === state)" :key="item.id">{{ item.name }} {{ item.reason }}</p>
+        </div>
+      </div>
+      <template v-else>
+      <div class="fleet-tools">影响 {{ selectedCount }} 台 · {{ names.join('、') }}</div>
       <div class="batch-edit-grid">
         <div class="batch-edit-section">
           <div class="section-subtitle">{{ trans.basicInfo || 'Basic' }}</div>
@@ -106,7 +114,7 @@
             </select>
           </BatchEditField>
           <BatchEditField :enabled="enabled.connection_mode" :label="trans.connectionMode" @toggle="toggleField('connection_mode', $event)">
-            <select v-model="form.connection_mode" class="form-select" :disabled="!enabled.connection_mode || !isWssReportEnabled">
+            <select v-model="form.connection_mode" class="form-select" :disabled="!enabled.connection_mode">
               <option value="auto">{{ trans.connectionModeAuto }}</option>
               <option value="http">{{ trans.connectionModeHttp }}</option>
             </select>
@@ -169,8 +177,14 @@
         </div>
       </div>
 
+      <div class="fleet-tools" role="status">
+        <b>仅更新勾选项</b>
+        <span v-for="key in Object.keys(enabled).filter(k => enabled[k])" :key="key">{{ key }} → {{ form[key] === '' ? '清空' : form[key] }}</span>
+      </div>
+      </template>
       <div class="modal-footer flex-justify-between">
-        <button @click="$emit('save')" class="btn btn-primary" :disabled="!hasEnabledFields">{{ saving ? trans.saving : trans.save }}</button>
+        <button v-if="receipt.some(item => item.state === 'failed')" class="btn btn-primary" :disabled="saving" @click="$emit('retry')">仅重试失败项</button>
+        <button v-if="!receipt.length" @click="$emit('save')" class="btn btn-primary" :disabled="!hasEnabledFields">{{ saving ? trans.saving : trans.save }}</button>
         <button @click="$emit('close')" class="btn">{{ trans.cancel }}</button>
       </div>
     </div>
@@ -186,7 +200,10 @@ import { BILLING_CYCLES, CURRENCY_OPTIONS, getLocalizedOptionField } from '../..
 const form = defineModel('form', { type: Object, required: true })
 const enabled = defineModel('enabled', { type: Object, required: true })
 
+const states = [['done', '已完成'], ['failed', '失败'], ['pending', '未执行']]
 defineProps({
+  names: Array,
+  receipt: Array,
   trans: { type: Object, required: true },
   show: { type: Boolean, default: false },
   selectedCount: { type: Number, default: 0 },
@@ -195,7 +212,7 @@ defineProps({
   saving: { type: Boolean, default: false }
 })
 
-defineEmits(['save', 'close'])
+defineEmits(['retry', 'save', 'close'])
 
 const billingCycleOptions = BILLING_CYCLES
 const currencyOptions = CURRENCY_OPTIONS
