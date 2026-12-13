@@ -17,6 +17,7 @@
       </div>
       <div class="server-meta">
         <div class="card-meta">
+          <span class="card-meta-item">上报 {{ ageText(server.report_timestamp ?? server.last_updated, currentTime) }}</span>
           <div v-if="sysConfig.show_price && priceText" class="card-meta-item">💰 {{ priceText }}</div>
           <div v-if="sysConfig.show_expire && server.expire_date" class="card-meta-item card-meta-expire">
             📅 <span :class="{ 'expired': isExpired }">{{ expireText }}</span>
@@ -132,6 +133,7 @@
 </template>
 
 <script setup>
+import { ageText } from '../utils/fleet.js'
 import OsIcon from './OsIcon.vue'
 import ServerLatencyPanel from './ServerLatencyPanel.vue'
 import { DEFAULT_SERVER_CARD_CONFIG, useServerCardData } from '../composables/useServerCardData'
@@ -156,6 +158,7 @@ const {
   regionCode,
   statusColor,
   statusText,
+  currentTime,
   cpuPercent,
   cpuCores,
   ramPercent,

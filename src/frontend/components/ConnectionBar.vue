@@ -6,7 +6,7 @@
     <span v-if="retry">约 {{ Math.max(0, Math.ceil((retry - now) / 1000)) }} 秒后重试</span>
     <span>最近样本 · {{ ageText(sample, now) }}</span>
     <button v-if="state !== 'live' && state !== 'paused'" class="btn" @click="$emit('retry')">重新连接</button>
-    <small v-if="state !== 'live'">页面连接状态与主机状态独立</small>
+    <small v-if="state !== 'live'">断开站点保留最后观测的主机状态</small>
   </div>
 </template>
 <script setup>

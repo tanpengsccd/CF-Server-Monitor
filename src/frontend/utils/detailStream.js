@@ -26,6 +26,7 @@ export function uniqueHistory(rows) {
 // sample delivery are drained in that same frame, once per chart.
 export function detailStream(id, apply, draw) {
   let frame = null
+  let wakeTimer = null
   let pending = []
   let ready = false
   let disposed = false
@@ -33,7 +34,11 @@ export function detailStream(id, apply, draw) {
   let cursor = 0
   const dirty = new Set()
   const wake = () => {
-    if (!disposed && !paused && frame === null) frame = requestAnimationFrame(flush)
+    if (disposed || paused || frame !== null) return
+    clearTimeout(wakeTimer)
+    const due = ready && pending.length ? pending[0].due - Date.now() : 0
+    if (!dirty.size && due > 16) wakeTimer = setTimeout(wake, due - 8)
+    else frame = requestAnimationFrame(flush)
   }
   function flush() {
     if (disposed || paused) return
@@ -79,10 +84,12 @@ export function detailStream(id, apply, draw) {
   return {
     enqueue,
     mark(chart) { if (!disposed) { dirty.add(chart); wake() } },
+    hold() { ready = false },
     ready() { ready = true; wake() },
-    reset() { pending = [] },
+    reset() { pending = []; clearTimeout(wakeTimer) },
     pause(value) {
       paused = value
+      clearTimeout(wakeTimer)
       if (frame !== null) cancelAnimationFrame(frame)
       frame = null
       if (!paused) wake()

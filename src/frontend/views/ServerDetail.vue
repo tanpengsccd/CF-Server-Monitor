@@ -417,7 +417,8 @@ import { latestRequest, detailStream, uniqueHistory } from '../utils/detailStrea
 import { sampleTime } from '../utils/fleet.js'
 import ConnectionBar from '../components/ConnectionBar.vue'
 import { t, useTranslation } from '../utils/i18n'
-import { CHART, HISTORY } from '../utils/constants'
+import { historySeries, syncChartLabels, createChartPoint, getChartTimestamp } from '../utils/historySeries.js'
+import { CHART } from '../utils/constants'
 import { formatDateTime, normalizeTimestamp as normalizeMetricTimestamp } from '../utils/time.js'
 import useTheme from '../composables/useTheme'
 import { isDisabledProbeMetric } from '../utils/server.js'
@@ -450,6 +451,7 @@ const server = ref({})
 const REALTIME_HISTORY_HOURS = 0.167
 const historyRequest = latestRequest()
 const statusRequest = latestRequest()
+const configRequest = latestRequest()
 const historyStatus = ref('')
 const historyFailed = ref(false)
 const statusError = ref(false)
@@ -458,6 +460,8 @@ const now = ref(Date.now())
 let disposed = false
 let clock
 let lastReport = 0
+let initialized = false
+let readingHistory = false
 const stream = detailStream(serverId, data => {
   // A recent report may contain older samples. Only move report time forward.
   const report = Math.max(lastReport, data.last_updated)
@@ -742,16 +746,13 @@ let lastReportChartUpdateTime = 0
 
 const isChartExpanded = (key) => !!expandedCharts.value[key]
 
-const resizeChartAfterLayout = (key) => {
-  nextTick(() => {
-    requestAnimationFrame(() => {
-      const chart = charts[key]
-      if (!chart) return
-      if (typeof chart.resize === 'function') chart.resize()
-      markChart(chart)
-    })
-  })
-}
+const resizeChartAfterLayout = key => nextTick(() => {
+  const chart = charts[key]
+  if (!disposed && chart) {
+    chart.resize()
+    markChart(chart)
+  }
+})
 
 const toggleChartExpanded = (key) => {
   expandedCharts.value = {
@@ -894,16 +895,6 @@ const hexToRgba = (hex, alpha) => {
   return `rgba(${r}, ${g}, ${b}, ${alpha})`
 }
 
-const getChartTimestamp = (point) => {
-  const ts = Number(point?.x ?? point)
-  return Number.isFinite(ts) ? ts : 0
-}
-
-const createChartPoint = (timestamp, y) => ({
-  x: String(timestamp),
-  y: Number.isFinite(y) ? y : null
-})
-
 const formatChartAxisTime = (value) => {
   const ts = Number(value)
   if (!Number.isFinite(ts)) return String(value || '')
@@ -913,25 +904,6 @@ const formatChartAxisTime = (value) => {
   if (currentHours.value <= 1) return `${time}:${pad(date.getSeconds())}`
   if (currentHours.value <= 3) return time
   return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${time}`
-}
-
-const syncChartLabels = (chart) => {
-  if (!chart) return
-  const seen = new Set()
-  const labels = []
-  for (const dataset of chart.data.datasets || []) {
-    for (const point of dataset.data || []) {
-      const ts = getChartTimestamp(point)
-      if (!ts) continue
-      const label = String(ts)
-      if (!seen.has(label)) {
-        seen.add(label)
-        labels.push(label)
-      }
-    }
-  }
-  labels.sort((a, b) => Number(a) - Number(b))
-  chart.data.labels = labels
 }
 
 const ds = (label, color, opts = {}) => ({
@@ -1245,132 +1217,8 @@ const updateChartsTheme = () => {
 const { onThemeChange } = useTheme()
 onThemeChange(updateChartsTheme)
 
-// ≤1h: gap超过5分钟断线; >1h: 按 long_history_points 计算采样间隔，允许点落在桶内不同位置造成的正常漂移
-const getHistoryGapBreakMs = (hours = currentHours.value) => {
-  if (hours <= 1) return 5 * 60 * 1000
-  const configuredPoints = Number(config.value?.long_history_points)
-  const samplePoints = HISTORY.LONG_RANGE_POINT_OPTIONS.includes(configuredPoints)
-    ? configuredPoints
-    : HISTORY.DEFAULT_LONG_RANGE_POINTS
-  const expectedIntervalMs = Math.ceil(hours * 60 * 60 * 1000 / samplePoints)
-  return Math.max(5 * 60 * 1000, expectedIntervalMs * 1.9)
-}
-
-const shouldBreakGap = (prevPoint, nextPoint) => {
-  if (!prevPoint || !nextPoint) return false
-  const prevTime = Number(prevPoint.x)
-  const nextTime = Number(nextPoint.x)
-  if (!Number.isFinite(prevTime) || !Number.isFinite(nextTime)) return false
-  const gap = nextTime - prevTime
-  const breakThreshold = getHistoryGapBreakMs()
-  return gap > breakThreshold
-}
-
-const applyGapBreak = (data) => {
-  if (!data || data.length < 2) return data
-  
-  const result = []
-  for (let i = 0; i < data.length; i++) {
-    result.push(data[i])
-    if (i < data.length - 1) {
-      if (shouldBreakGap(data[i], data[i + 1])) {
-        const currentTime = getChartTimestamp(data[i])
-        const nextTime = getChartTimestamp(data[i + 1])
-        const gap = nextTime - currentTime
-        result.push(createChartPoint(currentTime + gap / 2, null))
-      }
-    }
-  }
-  return result
-}
-
-const appendPointWithGapBreak = (data, point) => {
-  if (!Array.isArray(data)) return [point]
-  let lastPoint = null
-  for (let i = data.length - 1; i >= 0; i--) {
-    const item = data[i]
-    if (item && item.y !== null && item.y !== undefined) {
-      lastPoint = item
-      break
-    }
-  }
-  if (lastPoint && shouldBreakGap(lastPoint, point)) {
-    const lastTime = getChartTimestamp(lastPoint)
-    const pointTime = getChartTimestamp(point)
-    data.push(createChartPoint(lastTime + (pointTime - lastTime) / 2, null))
-  }
-  data.push(point)
-  return data
-}
-
-const getLastDatasetTimestamp = (data) => {
-  if (!Array.isArray(data)) return 0
-  for (let i = data.length - 1; i >= 0; i--) {
-    const x = getChartTimestamp(data[i])
-    if (Number.isFinite(x)) return x
-  }
-  return 0
-}
-
-const updateChartDataset = (chart, datasetIndex, dataPoints, yAccessor) => {
-  if (!chart) return
-
-  const dataset = chart.data.datasets[datasetIndex]
-  if (!dataset) return
-
-  let processedData = []
-  if (dataPoints && dataPoints.length > 0) {
-    processedData = dataPoints.map(d => {
-      return createChartPoint(new Date(d.timestamp).getTime(), yAccessor(d))
-    })
-
-    processedData.sort((a, b) => getChartTimestamp(a) - getChartTimestamp(b))
-    processedData = applyGapBreak(processedData)
-  }
-
-  dataset.data = processedData
-  markChart(chart)
-}
-
-const percentAccessor = (usedField, totalField) => (d) => {
-  const total = parseFloat(d[totalField]) || 0
-  return total === 0 ? null : (parseFloat(d[usedField]) / total) * 100
-}
-
-const fieldAccessor = (field, allowZero = false) => (d) => {
-  const val = parseFloat(d[field])
-  if (Number.isNaN(val)) return null
-  return allowZero ? val : (val > 0 ? val : null)
-}
-
-const updateLoadChart = (chart, dataPoints) => {
-  if (!chart) return
-
-  let processedData = []
-  if (dataPoints && dataPoints.length > 0) {
-    processedData = dataPoints.map(d => {
-      const loadVal = d.load_avg
-      const loads = parseLoadAvg(loadVal)
-      return { 
-        x: new Date(d.timestamp).getTime(), 
-        load1: loads[0],
-        load5: loads[1],
-        load15: loads[2]
-      }
-    })
-
-    processedData.sort((a, b) => a.x - b.x)
-  }
-
-  const load1Data = processedData.map(d => createChartPoint(d.x, d.load1))
-  const load5Data = processedData.map(d => createChartPoint(d.x, d.load5))
-  const load15Data = processedData.map(d => createChartPoint(d.x, d.load15))
-  
-  chart.data.datasets[0].data = applyGapBreak(load1Data)
-  chart.data.datasets[1].data = applyGapBreak(load5Data)
-  chart.data.datasets[2].data = applyGapBreak(load15Data)
-  markChart(chart)
-}
+const { appendPointWithGapBreak, getLastDatasetTimestamp, updateChartDataset, percentAccessor, fieldAccessor } =
+  historySeries(currentHours, config, markChart)
 
 const clearDiskIoChart = () => {
   const chart = charts.diskIo
@@ -1383,6 +1231,8 @@ const clearDiskIoChart = () => {
 }
 
 const loadAllHistory = async (hours, chartsAvailable = Promise.resolve()) => {
+  readingHistory = true
+  stream.hold()
   const signal = historyRequest.start()
   historyStatus.value = '正在读取历史数据…'
   historyFailed.value = false
@@ -1439,7 +1289,8 @@ const loadAllHistory = async (hours, chartsAvailable = Promise.resolve()) => {
       updateChartDataset(charts.net, 1, allData, fieldAccessor('net_out_speed', true))
       updateChartDataset(charts.conn, 0, allData, fieldAccessor('tcp_conn', true))
       updateChartDataset(charts.conn, 1, allData, fieldAccessor('udp_conn', true))
-      updateLoadChart(charts.load, allData)
+      const loads = allData.map(row => ({ timestamp: row.timestamp, values: parseLoadAvg(row.load_avg) }))
+      for (let i = 0; i < 3; i++) updateChartDataset(charts.load, i, loads, row => row.values[i])
       const avg = (field, min) => {
         const values = allData.map(row => parseFloat(row[field])).filter(value => value >= min)
         return values.length ? Math.round(values.reduce((a,b) => a + b, 0) / values.length) : null
@@ -1469,7 +1320,11 @@ const loadAllHistory = async (hours, chartsAvailable = Promise.resolve()) => {
       alert(t(e.message))
     }
   } finally {
-    if (!signal.aborted && !disposed) historyLoaded.value = true
+    if (!signal.aborted && !disposed) {
+      readingHistory = false
+      historyLoaded.value = true
+      if (initialized) stream.ready()
+    }
   }
 }
 
@@ -1642,11 +1497,13 @@ const fetchCurrentStatus = async incomingData => {
       server.value = newServer
     } else {
       config.value = data.sysConfig || null
-      server.value = data
+      server.value = { ...data, snapshotAt: connection.value.connected ? null : Date.now() }
       markDiskIoDataAvailable(data)
       loading.value = false
     }
-    syncProbeChartVisibility()
+    if (!incomingData || PING_FIELD_DEFS.some(item => hasOwn(data, item.field) || hasOwn(data, item.lossField))) {
+      syncProbeChartVisibility()
+    }
 
     if (data.last_updated && chartsReady.value && isRealtimeHistoryRange()) {
       const dataTimestamp = sampleTime(data)
@@ -1714,12 +1571,12 @@ const getInjectedRuntimeConfig = () => {
   if (Array.isArray(appConfig.site_configs) && appConfig.site_configs[apiIndex.value]) {
     return appConfig.site_configs[apiIndex.value]
   }
-  return apiIndex.value === 0 ? appConfig : null
+  return apiIndex.value === (appConfig.startupApiIndex ?? 0) ? appConfig : null
 }
 
 const loadThemeOptionsFromConfig = async () => {
   try {
-    const runtimeConfig = getInjectedRuntimeConfig() || await fetchConfig(apiIndex.value)
+    const runtimeConfig = getInjectedRuntimeConfig() || await fetchConfig(apiIndex.value, { signal: configRequest.start(), timeoutMs: 15000 })
     if (disposed) return
     frontendWsTimeoutMinutes.value = normalizeLiveSocketTimeoutMinutes(runtimeConfig?.frontend_ws_timeout_minutes)
     if (runtimeConfig && Object.prototype.hasOwnProperty.call(runtimeConfig, 'theme_options')) {
@@ -1750,7 +1607,11 @@ onMounted(async () => {
     onTimeout: () => {
       showLiveTimeoutModal.value = true
     },
-    onStatus: value => { connection.value = value }
+    onStatus: value => {
+      connection.value = value
+      if (value.connected) server.value.snapshotAt = null
+      else server.value.snapshotAt ??= Date.now()
+    }
   }, apiIndex.value)
 
   const [data] = await Promise.all([status, chartsAvailable, history])
@@ -1758,7 +1619,8 @@ onMounted(async () => {
   if (Array.isArray(data?.latestReportUpdates) && isRealtimeHistoryRange()) {
     stream.enqueue(data.latestReportUpdates, lastReport || Date.now(), true)
   }
-  stream.ready()
+  initialized = true
+  if (!readingHistory) stream.ready()
 })
 
 onUnmounted(() => {
@@ -1767,6 +1629,7 @@ onUnmounted(() => {
   clearInterval(clock)
   stream.dispose()
   statusRequest.cancel()
+  configRequest.cancel()
   historyRequest.cancel()
   if (liveSocket) liveSocket.close()
   lastGpuSignature = ''

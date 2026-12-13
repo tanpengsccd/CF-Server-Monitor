@@ -118,7 +118,8 @@
     <ConnectionBar :statuses="statuses" :total="getApiBases().length" :now="now" :sample="lastSample" @retry="retry" />
     <div v-if="failedSites.length" class="fleet-tools" role="alert">
       {{ failedSites.length === getApiBases().length ? '全部站点请求失败' : '部分站点请求失败' }} · {{ failedSites.length }} 站
-      <span v-if="servers.length">保留上次成功数据，未更新的站点可能已过期</span>
+      <span v-for="detail in failedDetails" :key="detail">{{ detail }}</span>
+      <span v-if="servers.length">已保留最近成功数据</span>
       <button class="btn" @click="retry">重试</button>
     </div>
     <div class="global-stats" :class="{ 'mikus-global-stats': isMikusTheme }">
@@ -207,15 +208,6 @@
             </tr>
           </thead>
           <tbody>
-            <tr v-if="isLoading">
-              <td class="table-empty-state" colspan="12">
-                <div class="loading-spinner-small"></div>
-                <span>$ {{ trans.loading }}</span>
-              </td>
-            </tr>
-            <tr v-else-if="filteredServers.length === 0">
-              <td class="table-empty-state" colspan="12">[*] {{ trans.noData }}</td>
-            </tr>
             <tr 
               v-for="server in filteredServers" 
               :key="serverKey(server)"
@@ -223,11 +215,12 @@
               class="table-cursor-pointer" :class="{ 'show-metrics': expanded.has(serverKey(server)) }"
               :data-region="(server.region || 'xx').toLowerCase()"
             >
-              <td class="summary-cell">
+              <td v-if="compact" class="summary-cell">
                 <ServerSummary :server="server" :now="now" :online="!!isServerOnline(server, now)"
                   :href="router.resolve(getServerLink(server)).href" :expanded="expanded.has(serverKey(server))"
                   @toggle="toggleRow(serverKey(server))" />
               </td>
+            <template v-if="!compact || expanded.has(serverKey(server))">
               <td class="table-center-cell compact-duplicate">
                 <div class="status-indicator table-status-indicator-inline" :style="{ background: getStatusColor(server) }"></div>
               </td>
@@ -286,13 +279,14 @@
               <td data-label="下载">{{ formatBytes(server.net_in_speed) }}/s</td>
               <td data-label="上传">{{ formatBytes(server.net_out_speed) }}/s</td>
               <td data-label="上报" class="update-time label-small">{{ getUpdateTime(server.last_updated) }}</td>
-            </tr>
+            </template>
+          </tr>
           </tbody>
         </table>
       </div>
     </div>
 
-    <div id="view-map" class="view-panel" :class="{ active: currentView === 'map' }">
+    <div v-if="currentView === 'map'" id="view-map" class="view-panel" :class="{ active: currentView === 'map' }">
       <div class="map-wrapper">
         <div ref="mapContainer" id="map-container"></div>
       </div>
@@ -384,12 +378,13 @@
 
 <script setup>
 import { ref, computed, inject, provide, nextTick, onMounted, onUnmounted, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import ConnectionBar from '../components/ConnectionBar.vue'
 import ServerSummary from '../components/ServerSummary.vue'
 import FleetFilters from '../components/FleetFilters.vue'
+import { useCompactTable } from '../composables/useCompactTable.js'
 import { useFleet } from '../composables/useFleet.js'
-import { sampleTime, serverKey } from '../utils/fleet.js'
+import { sampleTime, serverKey, ageText } from '../utils/fleet.js'
 import TerminalHeader from '../components/TerminalHeader.vue'
 import ServerBarCard from '../components/ServerBarCard.vue'
 import ServerRingCard from '../components/ServerRingCard.vue'
@@ -452,14 +447,19 @@ const filterMeasure = ref(null)
 const filterMoreMeasure = ref(null)
 const filterVisibleCount = ref(Number.POSITIVE_INFINITY)
 const filterMoreOpen = ref(false)
-const mapInitialized = ref(false)
+const mapContainer = ref(null)
 const statuses = ref([])
 const failedSites = ref([])
-const expanded = ref(new Set())
+const { compact, expanded, toggleRow } = useCompactTable()
 const index = new Map()
 const lifecycle = new AbortController()
 let disposed = false
 let request = null
+const failedDetails = computed(() => failedSites.value.map(({ source, reason }) => {
+  const sample = servers.value.reduce((time, row) => row.source === source ? Math.max(time, sampleTime(row)) : time, 0)
+  const issue = reason === 'timeout' ? '超时' : '请求失败'
+  return `站点 ${getApiBases().indexOf(source) + 1} · ${issue} · ${ageText(sample, now.value)}`
+}))
 const lastSample = computed(() => servers.value.reduce((max, row) => Math.max(max, sampleTime(row)), 0))
 const isLoading = ref(true)
 const sitesRemaining = ref(0)
@@ -668,10 +668,15 @@ watch(
 watch(filterMoreLabel, scheduleFilterMeasurement, { flush: 'post' })
 
 provide('dashboardClock', now)
-const { text, filter, options, results, select } = useFleet(servers,
-  row => isServerOnline(row, now.value), now,
+const fleetTime = ref(now.value)
+const regionRows = computed(() => {
+  if (currentFilter.value === 'all') return servers.value
+  if (currentFilter.value === 'unknown') return servers.value.filter(s => !s.region)
+  return servers.value.filter(s => (s.region || 'xx').toLowerCase() === currentFilter.value)
+})
+const { text, filter, options, results: filteredServers, select } = useFleet(regionRows,
+  row => isServerOnline(row, fleetTime.value), fleetTime,
   row => appConfig?.site_configs?.[getApiBases().indexOf(row.source)]?.last_agent_version || LAST_AGENT_VERSION.value)
-const toggleRow = key => expanded.value.has(key) ? expanded.value.delete(key) : expanded.value.add(key)
 const clearFilters = () => {
   text.value = ''
   currentFilter.value = 'all'
@@ -683,12 +688,6 @@ const showOffline = () => {
   if (filter.value !== 'offline') select('offline')
   if (currentView.value === 'map') switchView('table')
 }
-const filteredServers = computed(() => {
-  if (currentFilter.value === 'all') return results.value
-  if (currentFilter.value === 'unknown') return results.value.filter(s => !s.region)
-  return results.value.filter(s => (s.region || 'xx').toLowerCase() === currentFilter.value)
-})
-
 const groupedServers = computed(() => {
   const groups = Object.create(null)
   const order = []
@@ -710,12 +709,6 @@ const switchView = (viewName) => {
   const normalizedView = normalizeDashboardView(viewName, sysConfig.value.display_mode)
   currentView.value = normalizedView
   localStorage.setItem(STORAGE.VIEW_PREFERENCE, normalizedView)
-  if (normalizedView === 'map' && !mapInitialized.value) {
-    initMap()
-    mapInitialized.value = true
-  } else if (normalizedView === 'map' && map) {
-    nextTick(() => map?.invalidateSize())
-  }
 }
 
 const setFilter = (code) => {
@@ -835,7 +828,7 @@ const queueLiveSamples = (serverId, samples, reportTs, { replayCachedReport = fa
   if (normalized.length === 0) return
 
   const current = index.get(serverId)
-  if (!current || reportTs < getServerReportTimestamp(current)) return
+  if (!current || (!replayCachedReport && reportTs < getServerReportTimestamp(current))) return
   const currentTs = getServerSampleTimestamp(current)
   const currentDisplayTs = getServerDisplayTimestamp(current)
   const incoming = replayCachedReport
@@ -905,7 +898,7 @@ const applyServerSample = (serverId, data, sampleTs, displayTs, reportTs = null)
   const existing = index.get(serverId)
   if (!existing) return
   const currentReportTs = getServerReportTimestamp(existing, null)
-  const nextReportTs = normalizeMetricTimestamp(reportTs, currentReportTs || now.value)
+  const nextReportTs = Math.max(currentReportTs || 0, normalizeMetricTimestamp(reportTs, currentReportTs || now.value))
   const merged = withDisplayTiming({
     ...data,
     id: existing.id,
@@ -952,6 +945,7 @@ const advanceServerClocks = () => {
 }
 
 const recomputeStats = (currentTs = Date.now()) => {
+  fleetTime.value = currentTs
   const list = servers.value || []
   nextExpiry = Infinity
   statsDirty = false
@@ -960,10 +954,8 @@ const recomputeStats = (currentTs = Date.now()) => {
   const regionCounts = Object.create(null)
   let unknownCount = 0
   for (const s of list) {
-    const ts = new Date(s.last_updated || 0).getTime()
-    const isOnline = ts && (currentTs - ts) < TIME.ONLINE_THRESHOLD_MS
-    if (isOnline) {
-      nextExpiry = Math.min(nextExpiry, ts + TIME.ONLINE_THRESHOLD_MS)
+    if (isServerOnline(s, currentTs)) {
+      if (!s.snapshotAt) nextExpiry = Math.min(nextExpiry, getServerReportTimestamp(s) + TIME.ONLINE_THRESHOLD_MS)
       online++
       speedIn += parseFloat(s.net_in_speed) || 0
       speedOut += parseFloat(s.net_out_speed) || 0
@@ -994,6 +986,7 @@ const runDashboardTick = () => {
   now.value = Date.now()
   advanceServerClocks()
   if (statsDirty || now.value >= nextExpiry) recomputeStats(now.value)
+  else if (now.value - fleetTime.value >= 60000) fleetTime.value = now.value
   if (currentView.value === 'map') drawMarkers()
 }
 
@@ -1003,14 +996,15 @@ const mergeServersIntoList = (rawServers) => {
     const prev = index.get(serverKey(s))
     const sampleTs = normalizeMetricTimestamp(s.sample_timestamp ?? s.timestamp ?? s.last_updated, getServerSampleTimestamp(prev))
     const reportTs = normalizeMetricTimestamp(s.report_timestamp ?? s.last_updated, getServerReportTimestamp(prev, null))
-    return withDisplayTiming({ ...prev, ...s, sample_timestamp: sampleTs, report_timestamp: reportTs }, sampleTs, now.value)
+    return withDisplayTiming({ ...prev, ...s, snapshotAt: Date.now(), sample_timestamp: sampleTs, report_timestamp: reportTs }, sampleTs, now.value)
   })
 }
 
 const loadDashboardConfig = async () => {
   try {
     const localTitle = String(getTitle() || '').trim()
-    const config = appConfig || await fetchConfig()
+    const config = appConfig || await fetchConfig(0, { signal: lifecycle.signal, timeoutMs: 15000 })
+    if (disposed) return
     const siteTitle = String(config?.site_title || '').trim()
     sysConfig.value = {
       ...sysConfig.value,
@@ -1092,7 +1086,16 @@ const startLiveSocket = () => {
       timeoutMinutes: appConfig?.site_configs?.[i]?.frontend_ws_timeout_minutes ?? sysConfig.value.frontend_ws_timeout_minutes,
       onMessage: msg => queueLiveMessage(msg, { source }),
       onTimeout: () => { showLiveTimeoutModal.value = true },
-      onStatus: status => { statuses.value[i] = status }
+      onStatus: status => {
+        const previous = statuses.value[i]
+        statuses.value[i] = status
+        if (disposed || !!previous?.connected === status.connected) return
+        const at = status.connected ? null : Date.now()
+        for (const row of servers.value) {
+          if (row.source === source) row.snapshotAt = at
+        }
+        recomputeStats(Date.now())
+      }
     }, i, ids)
   }).filter(Boolean)
 }
@@ -1107,6 +1110,7 @@ const retry = async () => {
 const closeLiveConnection = () => {
   showLiveTimeoutModal.value = false
   liveConnectionClosedByUser = true
+  playbackBuffers.clear()
   stopLiveSockets()
 }
 
@@ -1127,7 +1131,21 @@ const handleVisibility = () => {
   timeUpdateInterval = setInterval(runDashboardTick, PLAYBACK_TICK_MS)
 }
 
-let map, world, leafletScript, leafletStyle
+let map, world, leafletScript, leafletStyle, mapRequest
+function removeMap() {
+  mapRequest?.abort()
+  if (leafletScript) leafletScript.onload = null
+  if (leafletStyle) leafletStyle.onload = null
+  leafletStyle?.remove()
+  leafletScript?.remove()
+  map?.remove()
+  map = markersLayer = geoJsonLayer = null
+  currentMapDataStr = ''
+}
+watch(mapContainer, element => {
+  if (element && !disposed) initMap()
+  else removeMap()
+}, { flush: 'post' })
 const initMap = () => {
   if (!window.L) {
     const script = leafletScript = document.createElement('script')
@@ -1155,7 +1173,8 @@ const isMobile = () => /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera
 
 const createMap = () => {
   const mobileView = isMobile()
-  map = window.L.map('map-container', {
+  if (disposed || !mapContainer.value) return
+  map = window.L.map(mapContainer.value, {
     zoomControl: false,
     attributionControl: false,
     minZoom: mobileView ? 1 : 1
@@ -1163,14 +1182,16 @@ const createMap = () => {
 
   window.L.control.zoom({ position: 'bottomright' }).addTo(map)
 
-  fetch(getPublicAssetUrl('files/world.zh.json'), { signal: lifecycle.signal })
+  if (world) return drawMarkers()
+  const { signal } = mapRequest = new AbortController()
+  fetch(getPublicAssetUrl('files/world.zh.json'), { signal })
     .then(res => res.json())
     .then(worldGeoJson => {
-      if (disposed) return
+      if (disposed || signal.aborted) return
       world = worldGeoJson
       drawMarkers()
     })
-    .catch(e => { if (!disposed) console.error('[ERROR] Map load failed', e) })
+    .catch(e => { if (!disposed && !signal.aborted) console.error('[ERROR] Map load failed', e) })
 }
 
 const regionCoords = {
@@ -1200,7 +1221,7 @@ const getThemeColors = () => {
 }
 
 const drawMarkers = () => {
-  if (!map || !world || document.hidden) return
+  if (!map || !world || document.hidden || disposed) return
 
   const mapCounts = Object.create(null)
   for (const server of filteredServers.value) {
@@ -1271,7 +1292,21 @@ const handleThemeOptionsChanged = (event) => {
   }
 }
 
+onBeforeRouteLeave(to => {
+  if (to.name !== 'Server') return
+  const fleet = { text: text.value, filter: filter.value, region: currentFilter.value, top: window.scrollY }
+  history.replaceState({ ...history.state, fleet }, '')
+})
+
 onMounted(async () => {
+  document.addEventListener('visibilitychange', handleVisibility)
+  const backState = history.state?.fleet
+  if (backState) {
+    text.value = backState.text
+    filter.value = backState.filter
+    currentFilter.value = backState.region
+    history.replaceState({ ...history.state, fleet: null }, '')
+  }
   financeCurrency.value = getStoredFinanceCurrency()
   loadFinanceRates()
 
@@ -1283,7 +1318,7 @@ onMounted(async () => {
   if (rawSavedView && rawSavedView !== savedView) {
     localStorage.setItem(STORAGE.VIEW_PREFERENCE, savedView)
   }
-  if (!await refreshData()) return
+  const fresh = await refreshData()
   await nextTick()
   if (disposed) return
   scheduleFilterMeasurement()
@@ -1295,14 +1330,11 @@ onMounted(async () => {
   }
   document.addEventListener('click', closeFilterMoreOnOutsideClick)
   window.addEventListener('theme-options-changed', handleThemeOptionsChanged)
-  startLiveSocket()
-  document.addEventListener('visibilitychange', handleVisibility)
+  if (fresh) startLiveSocket()
 
   handleVisibility()
 
-  if (currentView.value === 'map') {
-    switchView('map')
-  }
+  if (fresh && backState) window.scrollTo(0, backState.top)
 
   themeObserver = new MutationObserver((mutations) => {
     mutations.forEach((mutation) => {
@@ -1319,12 +1351,7 @@ onUnmounted(() => {
   disposed = true
   request?.abort()
   lifecycle.abort()
-  if (leafletScript) leafletScript.onload = null
-  if (leafletStyle) leafletStyle.onload = null
-  leafletStyle?.remove()
-  leafletScript?.remove()
-  map?.remove()
-  map = null
+  removeMap()
   playbackBuffers.clear()
   index.clear()
   document.removeEventListener('visibilitychange', handleVisibility)

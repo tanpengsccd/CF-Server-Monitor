@@ -42,6 +42,8 @@ test('frontend WebSocket closes at its lifetime limit without reconnecting', asy
   })
   const { createLiveSocket, normalizeLiveSocketTimeoutMinutes } = await vite.ssrLoadModule('/src/frontend/utils/api.js')
   const originalWindow = globalThis.window
+  const originalRandom = Math.random
+  const originalNow = Date.now
   const originalLocalStorage = globalThis.localStorage
   const originalWebSocket = globalThis.WebSocket
   const originalSetTimeout = globalThis.setTimeout
@@ -143,7 +145,21 @@ test('frontend WebSocket closes at its lifetime limit without reconnecting', asy
     liveSocket.reconnect()
     FakeWebSocket.instances.at(-1).emit('open')
     assert.equal(statuses.at(-1).state, 'live')
+
+    // Short-lived connections increase the backoff. Only a stable one resets it.
+    let now = originalNow()
+    Date.now = () => now
+    Math.random = () => 0.5
+    for (const [uptime, expected] of [[1, 500], [1, 1000], [30000, 500]]) {
+      now += uptime
+      FakeWebSocket.instances.at(-1).close()
+      assert.equal(timers.at(-1).delay, expected)
+      timers.at(-1).callback()
+      FakeWebSocket.instances.at(-1).emit('open')
+    }
   } finally {
+    Math.random = originalRandom
+    Date.now = originalNow
     liveSocket?.close()
     unlimitedSocket?.close()
     globalThis.document = originalDocument
@@ -152,6 +168,66 @@ test('frontend WebSocket closes at its lifetime limit without reconnecting', asy
     globalThis.WebSocket = originalWebSocket
     globalThis.setTimeout = originalSetTimeout
     globalThis.clearTimeout = originalClearTimeout
+    await vite.close()
+  }
+})
+
+test('multi-site reads distinguish empty, partial failures and all-site failures', async () => {
+  const vite = await createServer({ configFile: false, appType: 'custom', logLevel: 'silent', server: { middlewareMode: true } })
+  const originalWindow = globalThis.window
+  try {
+    const api = await vite.ssrLoadModule('/src/frontend/utils/api.js')
+    const report = Date.now()
+    const row = { last_updated: report, snapshotAt: report + 1000 }
+    assert.equal(api.isServerOnline(row, report + 86400000), true)
+    row.snapshotAt = null
+    assert.equal(api.isServerOnline(row, report + 86400000), false)
+    const { http } = await vite.ssrLoadModule('/src/frontend/utils/http.js')
+    globalThis.window = { __APP_API_BASES__: ['first', 'second'] }
+    const good = { baseUrl: 'first', data: { servers: [], latestReportUpdates: [] } }
+    const bad = { baseUrl: 'second', error: 'timeout' }
+    http.getAll = async () => [good, bad]
+    const partial = await api.fetchServersAll()
+    assert.deepEqual(partial.loadedSites, ['first'])
+    assert.deepEqual(partial.failedSites, [{ source: 'second', reason: 'timeout' }])
+    http.getAll = async () => [{ baseUrl: 'first', error: 'offline' }, bad]
+    const failed = await api.fetchServersAll()
+    assert.equal(failed.loadedSites.length, 0)
+    assert.equal(failed.failedSites.length, 2)
+  } finally {
+    globalThis.window = originalWindow
+    await vite.close()
+  }
+})
+
+test('theme listeners are removable and leaving the Vue scope releases remaining listeners', async () => {
+  const vite = await createServer({ configFile: false, appType: 'custom', logLevel: 'silent', server: { middlewareMode: true } })
+  const originalDocument = globalThis.document
+  try {
+    const { useTheme } = await vite.ssrLoadModule('/src/frontend/composables/useTheme.js')
+    const { effectScope } = await import('vue')
+    globalThis.document = {
+      documentElement: { style: {} },
+      head: { querySelector: () => null },
+      body: { classList: { add() {}, remove() {} } }
+    }
+    const scope = effectScope()
+    let count = 0
+    const { applyTheme, onThemeChange } = useTheme()
+    const listen = () => count++
+    scope.run(() => {
+      const remove = onThemeChange(listen)
+      onThemeChange(listen)
+      applyTheme('light')
+      remove()
+      applyTheme('light')
+      onThemeChange(listen)
+    })
+    scope.stop()
+    applyTheme('light')
+    assert.equal(count, 1)
+  } finally {
+    globalThis.document = originalDocument
     await vite.close()
   }
 })

@@ -289,7 +289,9 @@ export const formatBytes = (bytes) => {
 
 export const isServerOnline = (server, now = Date.now()) => {
   const lastUpdated = normalizeTimestamp(server?.report_timestamp ?? server?.last_updated)
-  return lastUpdated && (now - lastUpdated) < TIME.ONLINE_THRESHOLD_MS
+  // A disconnected viewer only knows the status at its last observation.
+  const observedAt = server?.snapshotAt ?? now
+  return !!lastUpdated && (observedAt - lastUpdated) < TIME.ONLINE_THRESHOLD_MS
 }
 
 export const fetchServersAll = async (options) => {
@@ -329,7 +331,7 @@ const createEmptyMergedData = () => ({
 })
 
 const mergeSiteResult = (mergedData, { data, error, baseUrl }, multiSite, localTitle) => {
-  if (error || !data || data.error) {
+  if (error || !data || data.error || (!Array.isArray(data.servers) && !data.latestMetricsMap)) {
     mergedData.failedSites.push({ source: baseUrl, reason: error || data?.error || 'empty response' })
     return
   }
@@ -414,18 +416,18 @@ export const fetchAllHistory = async (id, hours, apiIndex = 0, options) => {
   return Array.isArray(result.data) ? result.data : []
 }
 
-export const adminApi = async (data, apiIndex = 0) => {
-  const result = await http.postByIndex('/admin/api', data, apiIndex)
+export const adminApi = async (data, apiIndex = 0, options) => {
+  const result = await http.postByIndex('/admin/api', data, apiIndex, options)
   return result
 }
 
-export const login = async (username, password, turnstileToken = '', apiIndex = 0) => {
+export const login = async (username, password, turnstileToken = '', apiIndex = 0, current = () => true) => {
   if (turnstileToken) {
     localStorage.setItem(STORAGE.TURNSTILE_TOKEN, turnstileToken)
   }
-  const result = await http.postByIndex('/admin/api', { action: 'login', username, password }, apiIndex, { autoRedirect: false })
+  const result = await http.postByIndex('/admin/api', { action: 'login', username, password }, apiIndex, { autoRedirect: false, timeoutMs: 15000 })
   
-  if (!result.error && result.data && result.data.token) {
+  if (current() && !result.error && result.data && result.data.token) {
     localStorage.setItem(STORAGE.JWT_TOKEN, result.data.token)
   }
   return result
@@ -435,8 +437,8 @@ export const logout = () => {
   localStorage.removeItem(STORAGE.JWT_TOKEN)
 }
 
-export const fetchConfig = async (apiIndex = 0) => {
-  const result = await http.getByIndex('/api/config', apiIndex, { includeAuth: true, includeTurnstile: false })
+export const fetchConfig = async (apiIndex = 0, options) => {
+  const result = await http.getByIndex('/api/config', apiIndex, { ...options, includeAuth: true, includeTurnstile: false })
   if (result.error) return null
   if (result.data && result.data.version) {
     VERSION.value = result.data.version

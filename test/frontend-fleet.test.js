@@ -71,3 +71,12 @@ test('notification draft validation never exposes credentials or full destinatio
   assert.ok(!JSON.stringify(preview).includes('dummy'))
   assert.notEqual(preview.target, 'room-42')
 })
+
+import { historySeries } from '../src/frontend/utils/historySeries.js'
+
+test('chart data preserves real zero while disabled and missing samples remain gaps', () => {
+  const chart = { data: { datasets: [{}] } }
+  const { updateChartDataset, fieldAccessor } = historySeries({ value: 1 }, { value: {} }, () => {})
+  updateChartDataset(chart, 0, [false, null, 0, 1].map((cpu, timestamp) => ({ cpu, timestamp })), fieldAccessor('cpu', true))
+  assert.deepEqual(chart.data.datasets[0].data.map(point => point.y), [null, null, 0, 1])
+})
