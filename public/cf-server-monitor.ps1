@@ -17,7 +17,7 @@
 .PARAMETER Url
     Worker 上报地址
 .PARAMETER CollectInterval
-    兼容参数。Windows PowerShell 版不使用 samples 采样缓存，始终按上报间隔采集并上报。
+    兼容参数。Windows PowerShell 版按实际上报间隔采集，失败后缓存样本并合并补报。
 .PARAMETER ReportInterval
     上报间隔（秒），默认 60
 .PARAMETER ResetDay
@@ -322,31 +322,6 @@ function Get-AgentInstallUrl {
     }
 }
 
-function Get-AgentUpdateTempDir {
-    $candidates = @(
-        [System.IO.Path]::GetTempPath(),
-        $env:TEMP,
-        $env:TMP,
-        $CONFIG_DIR
-    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique
-
-    foreach ($candidate in $candidates) {
-        try {
-            if (-not (Test-Path -LiteralPath $candidate)) {
-                New-Item -ItemType Directory -Path $candidate -Force | Out-Null
-            }
-            if (-not (Test-Path -LiteralPath $candidate -PathType Container)) {
-                continue
-            }
-            $probeFile = Join-Path $candidate "cf-probe-write-test-$PID.tmp"
-            [System.IO.File]::WriteAllText($probeFile, "1", [System.Text.Encoding]::ASCII)
-            Remove-Item -LiteralPath $probeFile -Force -ErrorAction SilentlyContinue
-            return $candidate
-        } catch {}
-    }
-    return $null
-}
-
 function Schedule-AgentUpdate {
     param(
         [string]$WorkerUrl,
@@ -378,12 +353,8 @@ function Schedule-AgentUpdate {
         return
     }
 
-    $updateTmpDir = Get-AgentUpdateTempDir
-    if (-not $updateTmpDir) {
-        Write-Log "Auto update skipped: no writable temp dir" "WARN"
-        return
-    }
-
+    # 同目录暂存，确保 File.Replace 在同一卷上原子切换。
+    $updateTmpDir = $SCRIPT_DIR
     $id = [Guid]::NewGuid().ToString("N")
     $downloadScript = Join-Path $updateTmpDir "cf-probe-auto-update-$id.ps1"
     $runnerScript = Join-Path $updateTmpDir "cf-probe-auto-update-runner-$id.ps1"
@@ -393,24 +364,41 @@ function Schedule-AgentUpdate {
 
     $runnerContent = @"
 `$ErrorActionPreference = 'Stop'
+`$download = $downloadScriptLiteral
+`$target = $targetScriptLiteral
+`$backup = `$download + '.bak'
 try {
-    Invoke-WebRequest -UseBasicParsing -Uri $installUrlLiteral -OutFile $downloadScriptLiteral -TimeoutSec 30
-    Copy-Item -LiteralPath $downloadScriptLiteral -Destination $targetScriptLiteral -Force
-    Start-Process powershell.exe -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$targetScriptLiteral,'install') -WindowStyle Hidden -Wait
+    Invoke-WebRequest -UseBasicParsing -Uri $installUrlLiteral -OutFile `$download -TimeoutSec 30
+    if ((Get-Item -LiteralPath `$download).Length -eq 0) { throw 'Empty update' }
+    `$tokens = `$parseErrors = `$null
+    `$ast = [System.Management.Automation.Language.Parser]::ParseFile(`$download, [ref]`$tokens, [ref]`$parseErrors)
+    if (`$parseErrors.Count -or `$ast.Extent.Text -notmatch 'function Install-Service' -or
+        `$ast.Extent.Text -notmatch 'switch\s*\(\`$Action\)') { throw 'Invalid update' }
+    [IO.File]::Replace(`$download, `$target, `$backup)
+    try {
+        `$quotedTarget = '"' + `$target + '"'
+        `$child = Start-Process powershell.exe -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-STA','-File',`$quotedTarget,'install') -WindowStyle Hidden -Wait -PassThru
+        if (`$child.ExitCode -ne 0) { throw 'Install failed' }
+    } catch {
+        [IO.File]::Replace(`$backup, `$target, `$download)
+        throw
+    }
+    Remove-Item -LiteralPath `$backup -Force -ErrorAction SilentlyContinue
 } catch {
+    Add-Content -LiteralPath (Join-Path `$PSScriptRoot 'cf_probe.log') -Value '[WARN] Auto update failed' -Encoding UTF8
 } finally {
-    Remove-Item -LiteralPath $downloadScriptLiteral -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath `$download -Force -ErrorAction SilentlyContinue
     Remove-Item -LiteralPath `$PSCommandPath -Force -ErrorAction SilentlyContinue
 }
 "@
 
     try {
-        [System.IO.File]::WriteAllText($runnerScript, $runnerContent, (New-Object System.Text.UTF8Encoding($false)))
-        Start-Process powershell.exe -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", $runnerScript) -WindowStyle Hidden
+        [System.IO.File]::WriteAllText($runnerScript, $runnerContent, (New-Object System.Text.UTF8Encoding($true)))
+        Start-Process powershell.exe -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden", "-File", ('"' + $runnerScript + '"')) -WindowStyle Hidden
         [System.IO.File]::WriteAllText($lockFile, [string]$now, [System.Text.Encoding]::ASCII)
-        Write-Log "Auto update scheduled: url=$installUrl temp=$updateTmpDir" "INFO"
+        Write-Log "Auto update scheduled" "INFO"
     } catch {
-        Write-Log "Auto update schedule failed: $($_.Exception.Message)" "WARN"
+        Write-Log "Auto update schedule failed" "WARN"
     }
 }
 
@@ -546,8 +534,13 @@ function Invoke-AsAdmin {
 # ============================================================
 
 function Get-CpuUsage {
+    param([bool]$RefreshStatic)
     try {
         $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+        if ($RefreshStatic) {
+            $script:cs_cpuInfo = $cpu.Name.Trim()
+            $script:cs_cpuCores = $cpu.NumberOfLogicalProcessors
+        }
         return [math]::Round($cpu.LoadPercentage, 2)
     } catch {
         try {
@@ -561,31 +554,18 @@ function Get-CpuUsage {
     }
 }
 
-function Get-CpuInfo {
-    try {
-        $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
-        return $cpu.Name.Trim()
-    } catch {
-        return "Unknown CPU"
-    }
-}
-
-function Get-CpuCores {
-    try {
-        $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
-        return $cpu.NumberOfLogicalProcessors
-    } catch {
-        return [Environment]::ProcessorCount
-    }
-}
-
 function Get-MemoryInfo {
+    param([bool]$RefreshStatic)
     try {
         $os = Get-CimInstance Win32_OperatingSystem
-        $totalMB = [math]::Round($os.TotalVisibleMemorySize / 1024)
+        if ($RefreshStatic -or !$script:cs_ramTotal) {
+            $script:cs_ramTotal = [math]::Round($os.TotalVisibleMemorySize / 1024)
+            $script:cs_osName = $os.Caption
+            $script:cs_kernelVersion = $os.Version
+            $script:cs_bootTime = [DateTimeOffset]::new($os.LastBootUpTime).ToUnixTimeMilliseconds()
+        }
         $freeMB = [math]::Round($os.FreePhysicalMemory / 1024)
-        $usedMB = $totalMB - $freeMB
-        return @{ total = $totalMB; used = $usedMB }
+        return @{ total = $script:cs_ramTotal; used = [math]::Max(0.0, $script:cs_ramTotal - $freeMB) }
     } catch {
         return @{ total = 0; used = 0 }
     }
@@ -704,16 +684,6 @@ function Get-TcpUdpConnections {
 function Get-ProcessCount {
     try {
         return (Get-Process | Measure-Object).Count
-    } catch {
-        return 0
-    }
-}
-
-function Get-BootTime {
-    try {
-        $os = Get-CimInstance Win32_OperatingSystem
-        $boot = $os.LastBootUpTime
-        return [long]([DateTimeOffset]::new($boot).ToUnixTimeMilliseconds())
     } catch {
         return 0
     }
@@ -1241,6 +1211,27 @@ function Invoke-TrayCollectLoop {
     Start-TimerCollectLoop -TrayIcon $trayIcon
 }
 
+function Add-PendingSample {
+    param($Metrics, [long]$Timestamp, [long]$NowMs)
+    $values = @{}
+    foreach ($key in 'cpu','ram_total','ram_used','swap_total','swap_used','net_in_speed','net_out_speed') {
+        $values[$key] = $Metrics[$key]
+    }
+    $sample = @{ ts = $Timestamp; metrics = $values }
+    $bytes = [Text.Encoding]::UTF8.GetByteCount(($sample | ConvertTo-Json -Depth 4 -Compress)) + 1
+    $queue = $script:cs_pending
+    $queue.Enqueue(@{ sample = $sample; bytes = $bytes; time = $NowMs })
+    $script:cs_pendingBytes += $bytes
+    $dropped = 0
+    while ($queue.Count -gt 0 -and ($queue.Count -gt $script:cs_maxSamples -or
+           $script:cs_pendingBytes -gt $script:cs_maxSampleBytes -or
+           ($NowMs - $queue.Peek().time) -gt $script:cs_maxSampleAgeMs)) {
+        $script:cs_pendingBytes -= $queue.Dequeue().bytes
+        $dropped++
+    }
+    if ($dropped) { Write-Log "Sample limit reached: dropped=$dropped pending=$($queue.Count)" "WARN" }
+}
+
 function Start-TimerCollectLoop {
     param($TrayIcon = $null)
 
@@ -1365,7 +1356,17 @@ function Start-TimerCollectLoop {
     $script:cs_lossCu = Get-ProbeInitialValue $cuNode
     $script:cs_lossCm = Get-ProbeInitialValue $cmNode
     $script:cs_lossBd = Get-ProbeInitialValue $bdNode
-    $script:cs_lastReportTime = 0
+    $script:cs_pending = New-Object System.Collections.Queue
+    $script:cs_pendingBytes = 1 # 每条计入一个逗号，再加一字节即为数组长度
+    $script:cs_maxSamples = 300
+    $script:cs_maxSampleBytes = 64KB
+    $script:cs_maxSampleAgeMs = 900000
+    $script:cs_retryAfterMs = 0
+    $script:cs_retryDelay = 5
+    # Windows PowerShell 5.1 的 Invoke-WebRequest 仅支持统一超时。
+    $script:cs_reportTimeoutSec = 8
+    $script:cs_nextStaticMs = 0
+    $script:cs_ramTotal = 0
     $script:cs_reportInterval = $effectiveReportInterval
     $script:cs_resetDay = $resetDay
     $script:cs_configMd5 = $configMd5
@@ -1390,8 +1391,8 @@ function Start-TimerCollectLoop {
     $script:cs_lastStatusCheck = 0
 
     # 缓存的状态数据
-    $script:cs_cpuInfo = ""
-    $script:cs_cpuCores = 1
+    $script:cs_cpuInfo = "Unknown CPU"
+    $script:cs_cpuCores = [Environment]::ProcessorCount
     $script:cs_bootTime = 0
     $script:cs_osName = ""
     $script:cs_arch = ""
@@ -1421,7 +1422,11 @@ function Start-TimerCollectLoop {
     # ========================================
     $timer = New-Object System.Windows.Forms.Timer
     $timer.Interval = $effectiveReportInterval * 1000
+    $script:cs_nextTickMs = [long]$timer.Interval
+    $script:cs_clock = [Diagnostics.Stopwatch]::StartNew()
     $timer.Add_Tick({
+        $timer.Stop()
+        $nowMs = $script:cs_clock.ElapsedMilliseconds
         try {
             # 捕获外部参数到局部变量，避免作用域问题
             $srvId = $serverId
@@ -1436,7 +1441,8 @@ function Start-TimerCollectLoop {
             $rInterval = $script:cs_reportInterval
             $pFile = $pingTempFile
 
-            $now = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+            $now = [long][math]::Floor($nowMs / 1000)
+            $sampleTimestamp = [DateTimeOffset]::Now.ToUnixTimeSeconds() * 1000
 
             # IP 检测（每 10 分钟）
             if ($now - $script:cs_lastIpCheck -ge 600 -or $script:cs_lastIpCheck -eq 0) {
@@ -1478,8 +1484,13 @@ function Start-TimerCollectLoop {
             if ([string]::IsNullOrWhiteSpace($bdN)) { $script:cs_pingBd = $false; $script:cs_lossBd = $false }
 
             # 实时采集：CPU、内存、网络（网速计算需要每次执行）
-            $cpuPercent = Get-CpuUsage
-            $mem = Get-MemoryInfo
+            $refreshStatic = $nowMs -ge $script:cs_nextStaticMs
+            $cpuPercent = Get-CpuUsage -RefreshStatic $refreshStatic
+            $mem = Get-MemoryInfo -RefreshStatic $refreshStatic
+            if ($refreshStatic) {
+                $script:cs_arch = if ([Environment]::Is64BitOperatingSystem) { "x86_64" } else { "x86" }
+                $script:cs_nextStaticMs = $nowMs + 3600000
+            }
             $swap = Get-SwapInfo
 
             $netStat = Get-NetworkStats -Interface $nicNames
@@ -1499,23 +1510,6 @@ function Start-TimerCollectLoop {
                 $script:cs_diskTotal = $disk.total
                 $script:cs_diskUsed = $disk.used
                 $script:cs_lastDiskCheck = $now
-            }
-
-            # 静态信息（仅首次运行时获取，运行期间不会变化）
-            if ($script:cs_lastStatusCheck -eq 0) {
-                $script:cs_cpuInfo = Get-CpuInfo
-                $script:cs_cpuCores = Get-CpuCores
-                $script:cs_bootTime = Get-BootTime
-                $script:cs_arch = if ([Environment]::Is64BitOperatingSystem) { "x86_64" } else { "x86" }
-                # 获取操作系统信息（Caption 和 Version），合并调用避免重复查询
-                try {
-                    $os = Get-CimInstance Win32_OperatingSystem
-                    $script:cs_osName = $os.Caption
-                    $script:cs_kernelVersion = $os.Version
-                } catch {
-                    $script:cs_osName = ""
-                    $script:cs_kernelVersion = ""
-                }
             }
 
             # 状态检测缓存（进程数、连接数、GPU使用率、负载、当月累计流量，每STATUS_CHECK_INTERVAL检测一次）
@@ -1543,6 +1537,7 @@ function Start-TimerCollectLoop {
 
             # 构建指标
             $metrics = @{
+                timestamp = $sampleTimestamp
                 cpu = $cpuPercent.ToString("F2")
                 ram_total = $mem.total.ToString()
                 ram_used = $mem.used.ToString()
@@ -1580,8 +1575,8 @@ function Start-TimerCollectLoop {
             }
 
             # 上报
-            $shouldReport = ($script:cs_lastReportTime -eq 0) -or ($now - $script:cs_lastReportTime -ge $rInterval)
-            if ($shouldReport) {
+            Add-PendingSample -Metrics $metrics -Timestamp $sampleTimestamp -NowMs $nowMs
+            if ($nowMs -ge $script:cs_retryAfterMs) {
                 $payload = @{
                     id = $srvId
                     secret = $sec
@@ -1589,7 +1584,11 @@ function Start-TimerCollectLoop {
                     collect_interval = 0
                     report_interval = $rInterval
                 }
+                if ($script:cs_pending.Count -gt 1) {
+                    $payload.samples = @($script:cs_pending | ForEach-Object { $_.sample })
+                }
                 $json = $payload | ConvertTo-Json -Depth 10 -Compress
+                $accepted = $false
                 try {
                     $requestHeaders = @{
                         'X-Agent-Config-Schema' = '3'
@@ -1597,7 +1596,13 @@ function Start-TimerCollectLoop {
                         'X-Agent-Config-Md5' = if ($script:cs_configMd5) { $script:cs_configMd5 } else { 'none' }
                     }
                     $response = Invoke-WebRequest -UseBasicParsing -Uri $wUrl -Method Post -Body $json `
-                        -ContentType "application/json; charset=utf-8" -Headers $requestHeaders -TimeoutSec 8 -ErrorAction Stop
+                        -ContentType "application/json; charset=utf-8" -Headers $requestHeaders -TimeoutSec $script:cs_reportTimeoutSec -ErrorAction Stop
+                    if ([int]$response.StatusCode -lt 200 -or [int]$response.StatusCode -ge 300) { throw 'Report rejected' }
+                    $accepted = $true
+                    $script:cs_pending.Clear()
+                    $script:cs_pendingBytes = 1
+                    $script:cs_retryAfterMs = 0
+                    $script:cs_retryDelay = 5
                     if ([int]$response.StatusCode -eq 200) {
                         # Windows PowerShell 5.1 returns byte[] for some textual content types.
                         $responseBody = if ($response.Content -is [byte[]]) {
@@ -1641,11 +1646,8 @@ function Start-TimerCollectLoop {
                                         $script:cs_prevNet = @{
                                             rx = [long]$currentRemoteNet.rx
                                             tx = [long]$currentRemoteNet.tx
-                                            time = [DateTimeOffset]::Now.ToUnixTimeSeconds()
+                                            time = $now
                                         }
-                                        $timer.Stop()
-                                        $timer.Interval = $effectiveRemoteReportInterval * 1000
-                                        $timer.Start()
                                         $remoteInterfaceLog = if ($script:cs_interface) { $script:cs_interface } else { "auto" }
                                         Write-Log "动态配置已应用: md5=$($remoteConfig.config_md5) report_interval=$($remoteConfig.report_interval)s interface=$remoteInterfaceLog ct=$($remoteConfig.ct_node) cu=$($remoteConfig.cu_node) cm=$($remoteConfig.cm_node) bd=$($remoteConfig.bd_node)" "INFO"
 
@@ -1687,12 +1689,27 @@ function Start-TimerCollectLoop {
                         }
                     }
                 } catch {
-                    Write-Log "上报失败: $_" "WARN"
+                    if ($accepted) {
+                        Write-Log "Remote configuration rejected after report" "WARN"
+                    } else {
+                        $delay = $script:cs_retryDelay
+                        $jitter = Get-Random -Minimum 0 -Maximum (1 + [int]($delay / 2))
+                        $script:cs_retryAfterMs = $script:cs_clock.ElapsedMilliseconds + ($delay + $jitter) * 1000
+                        $script:cs_retryDelay = [math]::Min(200, $delay * 2)
+                        Write-Log "Report failed: pending=$($script:cs_pending.Count)" "WARN"
+                    }
                 }
-                $script:cs_lastReportTime = $now
             }
         } catch {
-            Write-Log "采集异常: $_" "ERROR"
+            Write-Log "采集异常" "ERROR"
+        } finally {
+            # 从原计划时间推进，跳过错过的节拍，避免回调重入。
+            $periodMs = [math]::Max(60, [int]$script:cs_reportInterval) * 1000
+            $endMs = $script:cs_clock.ElapsedMilliseconds
+            $elapsed = [math]::Max([long]0, $endMs - $script:cs_nextTickMs)
+            $script:cs_nextTickMs += [long](1 + [math]::Floor($elapsed / $periodMs)) * $periodMs
+            $timer.Interval = [int][math]::Max([long]100, $script:cs_nextTickMs - $endMs)
+            $timer.Start()
         }
     })
 
@@ -1789,7 +1806,7 @@ function Install-Service {
         Write-Host "错误: 缺少必要参数 -Id, -Secret, -Url" -ForegroundColor Red
         Write-Host "当前值:" -ForegroundColor Yellow
         Write-Host "  server_id: '$($config.server_id)'" -ForegroundColor Yellow
-        Write-Host "  secret: '$($config.secret)'" -ForegroundColor Yellow
+        Write-Host "  secret: ********" -ForegroundColor Yellow
         Write-Host "  worker_url: '$($config.worker_url)'" -ForegroundColor Yellow
         return
     }
@@ -1865,7 +1882,7 @@ function Install-Service {
     Write-Host "  Worker URL : $($config.worker_url)"
     Write-Host "  上报间隔   : $($config.report_interval)秒"
     Write-Host "  实际间隔   : $effectiveInstallReportInterval秒"
-    Write-Host "  采样间隔   : Windows PowerShell 版不启用 samples 缓存"
+    Write-Host "  采样间隔   : 跟随实际上报间隔，失败时缓存补报"
     Write-Host "  统计网卡   : $(if ($config.interface) { $config.interface } else { '自动汇总' })"
     Write-Host "  流量重置日 : $($config.reset_day)号"
     Write-Host "  自动更新   : $($config.auto_update)"
@@ -2036,4 +2053,5 @@ try {
     Write-Host "错误详情: $($_.Exception.Message)" -ForegroundColor Red
     Write-Host "错误行: $($_.InvocationInfo.ScriptLineNumber)" -ForegroundColor Red
     Write-Host "=============================================" -ForegroundColor Red
+    if ($Action -eq "install") { exit 1 }
 }
