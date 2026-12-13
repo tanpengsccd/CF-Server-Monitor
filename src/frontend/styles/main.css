@@ -1866,7 +1866,11 @@ body::before {
     width: 100%;
     border-collapse: collapse;
     font-size: 11px;
-    min-width: 980px;
+    min-width: 0;
+}
+
+@media (min-width: 721px) {
+    .terminal-table { min-width: 980px; }
 }
 
 .terminal-table th {
@@ -5663,4 +5667,23 @@ html:has(.modal-overlay.active, .theme-config-overlay), body:has(.modal-overlay.
     .settings-section .wss-hour-grid { grid-template-columns: repeat(4, minmax(0,1fr)); }
     .modal-dialog .batch-edit-grid { grid-template-columns: minmax(0, 1fr); }
     .modal-dialog .config-row { flex-wrap: wrap; }
+}
+
+#tab-settings [data-setting-id]:focus, #tab-settings [data-setting-id]:focus-within {
+    outline: 1px solid var(--accent-green);
+    outline-offset: 3px;
+}
+.settings-save-bar { flex-wrap: wrap; }
+.settings-save-bar strong { color: var(--accent-yellow); font-size: 12px; }
+@media (max-width: 720px) {
+    .settings-grid, .servers-grid, .charts-grid { grid-template-columns: minmax(0,1fr); }
+    .settings-grid > *, .server-card, .card-meta, .toolbar-select-wrapper > *,
+    .server-identity, .chart-card, .host-card, .login-container { min-width: 0; max-width: 100%; }
+    .settings-section, .main-panel, .server-card, .chart-card, .host-card { overflow-wrap: anywhere; }
+    .header-actions .admin-site-select { width: 100%; min-width: 0; }
+    .modal-dialog .form-row:not(.mobile-two-row) { flex-direction: column; }
+    .modal-dialog .form-row .form-group { max-width: 100%; }
+    .modal-dialog .cmd-output-wrapper { display: flex; min-width: 0; align-items: flex-start; }
+    .login-overlay .login-container { width: min(368px, 96vw); max-width: 96vw; padding: 16px 9px; }
+    .settings-section .form-input, .settings-section .form-select { max-width: 100%; }
 }

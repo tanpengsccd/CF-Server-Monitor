@@ -208,11 +208,11 @@ async function verifyTurnstileByIndex(siteKey, apiIndex = 0) {
           resolve(false)
         }
       },
-      errorCallback: (error) => {
+      'error-callback': (error) => {
         console.error('Turnstile error:', error)
         resolve(false)
       },
-      expiredCallback: () => {
+      'expired-callback': () => {
         clearTurnstileToken()
         resolve(false)
       }
@@ -364,7 +364,7 @@ async function initApp() {
   if (config.turnstile_enabled) {
     if (isMultipleMode) {
       if (!config.verified && config.turnstile_site_key) {
-        const verified = await renderStartupTurnstile(config.turnstile_site_key, config.turnstile_api_index || 0)
+        const verified = await renderStartupTurnstile(config.turnstile_site_key, config.turnstile_api_index ?? config.startupApiIndex ?? 0)
         if (!verified) return
       }
     } else if (config.turnstile_site_key && !config.verified) {

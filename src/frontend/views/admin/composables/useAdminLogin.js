@@ -85,12 +85,14 @@ export function useAdminLogin({ selectedApiIndex, isLoggedIn, isMultipleMode, pa
     }
 
     const generation = loginConfigRequestVersion
-    const result = await login(loginForm.value.username, loginForm.value.password, turnstileToken.value, selectedApiIndex.value)
+    const result = await login(loginForm.value.username, loginForm.value.password, turnstileToken.value, selectedApiIndex.value,
+      () => generation === loginConfigRequestVersion)
     if (generation !== loginConfigRequestVersion) return
-    if (!result.error) {
+    if (!result.error && result.data?.token) {
       await completeLogin()
     } else {
-      loginError.value = result.status === 403 ? 'Please complete the verification' : trans.value.errorInvalidUsername
+      loginError.value = result.status === 403 ? '请重新完成验证' :
+        !result.status ? '登录请求超时或网络不可用' : trans.value.errorInvalidUsername
       loginForm.value.password = ''
       clearTurnstile()
       resetTurnstile('#admin-turnstile-container')

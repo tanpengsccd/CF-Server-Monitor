@@ -13,7 +13,7 @@
           <span class="danger-label">{{ trans.dangerWarning }}</span>
         </div>
         <p class="text-secondary text-sm line-height-1-6">
-          {{ trans.deleteConfirm }} · 影响 1 台主机，将清理关联历史数据与 DDNS 配置，无法撤销。
+          {{ trans.deleteConfirm }} · 影响 1 台主机，将删除 DDNS 配置并按存储策略清理历史数据，无法撤销。
           <br><br>
           <strong class="text-primary">{{ trans.recommendUninstall }}：</strong>
         </p>

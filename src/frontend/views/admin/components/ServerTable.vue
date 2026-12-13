@@ -4,6 +4,7 @@
       加载失败{{ servers.length ? '，已保留上次列表' : '' }}
       <button class="btn" @click="$emit('refresh-cache')">重试</button>
     </div>
+    <div v-else-if="loading" role="status" class="fleet-tools">正在加载主机…</div>
     <div class="fleet-tools" v-else-if="!servers.length">
       <b>接入首台主机</b>
       <button class="btn" @click="focusName">手动添加</button>
@@ -73,7 +74,7 @@
             :class="[{ 'show-metrics': expanded.has(server.id) }, server.is_online ? 'is-online' : 'is-offline']"
             :data-server-id="server.id"
           >
-            <td class="summary-cell">
+            <td v-if="compact" class="summary-cell">
               <ServerSummary :server="server" :now="now" :online="!!server.is_online" :href="getServerDetailHref(server)"
                 :expanded="expanded.has(server.id)" @toggle="toggleRow(server.id)">
                 <input v-if="managing" type="checkbox" :aria-label="server.name" :checked="selectedServers.includes(server.id)" @change="$emit('toggle-server', server.id)">
@@ -88,6 +89,7 @@
                 </template>
               </ServerSummary>
             </td>
+            <template v-if="!compact || expanded.has(server.id)">
             <td v-if="managing"
               class="drag-handle table-center-cell compact-duplicate"
               :aria-disabled="active || sorting"
@@ -189,6 +191,7 @@
                 </div>
               </div>
             </td>
+          </template>
           </tr>
         </tbody>
       </table>
@@ -202,6 +205,8 @@ import { getFlagRegionCode, formatBytes } from '../../../utils/api'
 import { getPublicAssetUrl } from '../../../utils/config'
 import { currentLang } from '../../../utils/i18n'
 import { detectBillingCycle, detectCurrencySymbol, getBillingCycleOption, getLocalizedOptionField, isEnabledFlag, isFreePrice, normalizeCurrency, normalizePrice } from '../../../utils/server.js'
+import { behind } from '../../../utils/fleet.js'
+import { useCompactTable } from '../../../composables/useCompactTable.js'
 import { useFleet } from '../../../composables/useFleet.js'
 import FleetFilters from '../../../components/FleetFilters.vue'
 import ServerSummary from '../../../components/ServerSummary.vue'
@@ -209,6 +214,7 @@ import OsIcon from '../../../components/OsIcon.vue'
 import HelpTooltip from '../../../components/HelpTooltip.vue'
 
 const props = defineProps({
+  loading: Boolean,
   failed: Boolean,
   sorting: Boolean,
   trans: { type: Object, required: true },
@@ -234,13 +240,18 @@ const emit = defineEmits([
 ])
 
 const now = ref(Date.now())
-const clock = setInterval(() => {
-  if (props.activeTab === 'servers' && !document.hidden) now.value = Date.now()
-}, 10000)
+let clock
+function syncClock() {
+  clearInterval(clock)
+  if (document.hidden || props.activeTab !== 'servers') return
+  now.value = Date.now()
+  clock = setInterval(() => { now.value = Date.now() }, 10000)
+}
+watch(() => props.activeTab, syncClock, { immediate: true })
+document.addEventListener('visibilitychange', syncClock)
 const nameInput = ref(null)
 const focusName = () => nameInput.value?.focus()
-const expanded = ref(new Set())
-const toggleRow = id => expanded.value.has(id) ? expanded.value.delete(id) : expanded.value.add(id)
+const { compact, expanded, toggleRow } = useCompactTable()
 const managing = ref(false)
 const { text, filter, options, results, active, select } = useFleet(toRef(props, 'servers'),
   row => row.is_online, now, () => props.latestAgentVersion)
@@ -480,6 +491,7 @@ const handlePointerCancel = (event) => {
 }
 
 onBeforeUnmount(() => {
+  document.removeEventListener('visibilitychange', syncClock)
   clearInterval(clock)
   cleanupPointerDrag()
 })
@@ -529,7 +541,7 @@ const normalizeVersion = (version) => String(version || '').trim()
 const getAgentVersionClass = (version) => {
   const latest = normalizeVersion(props.latestAgentVersion)
   if (!latest) return ''
-  return normalizeVersion(version) === latest ? 'text-green' : 'text-red'
+  return !version ? '' : behind(version, latest) ? 'text-red' : 'text-green'
 }
 const getServerQuery = () => props.selectedApiIndex ? `?apiIndex=${props.selectedApiIndex}` : ''
 // 详情页是公开页面，走域名根路径入口 /#/server/:id

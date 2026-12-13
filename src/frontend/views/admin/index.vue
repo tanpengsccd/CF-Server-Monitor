@@ -40,6 +40,7 @@
             <span class="prompt">$</span> {{ trans.sudoStatus }}
           </div>
           <div class="header-actions">
+            <SettingsSearch v-if="settingsReady" @jump="jumpToSetting" />
             <button @click="refreshServers" class="btn" :disabled="adminSiteLoading">↻ {{ trans.refresh }}</button>
             <select
               v-if="isMultipleMode"
@@ -115,9 +116,9 @@
           >{{ trans.donation }}</button>
         </div>
 
-        <SetupGuide v-if="activeTab === 'servers' && settingsReady" :key="selectedApiIndex"
+        <SetupGuide v-if="activeTab === 'servers' && settingsReady" :key="'setup-' + selectedApiIndex"
           :site="selectedApiIndex" :settings="savedSetup" :servers="servers" :copied="commandCopied" @go="guide" />
-        <ServerTable ref="table" :key="selectedApiIndex" :failed="listError"
+        <ServerTable ref="table" :key="'servers-' + selectedApiIndex" :failed="listError" :loading="listLoading"
           v-model:new-server-name="newServerName"
           v-model:new-server-group="newServerGroup"
           :trans="trans"
@@ -153,7 +154,7 @@
           正在等待站点设置 <button class="btn" @click="loadSettings">重新加载</button>
         </div>
         <SettingsPanel
-          v-if="settingsReady" :key="selectedApiIndex"
+          v-if="settingsReady" :key="'settings-' + selectedApiIndex"
           ref="settingsPanelRef"
           :trans="trans"
           :settings="settings"
@@ -194,7 +195,7 @@
           @open-db-modal="openDbModal"
         />
 
-        <ThemeStorePanel v-if="activeTab === 'themeStore' && settingsReady" :key="selectedApiIndex"
+        <ThemeStorePanel v-if="activeTab === 'themeStore' && settingsReady" :key="'themes-' + selectedApiIndex"
           :trans="trans"
           :active-tab="activeTab"
           :selected-api-index="selectedApiIndex"
@@ -271,7 +272,7 @@
             <button class="modal-close" @click="deletionTargets = []">×</button>
           </div>
           <p>{{ deletionTargets.map(row => row.name).join('、') }}</p>
-          <label>将清理关联历史数据和 DDNS 配置，此操作不可撤销。请输入“删除”确认。
+          <label>将删除 DDNS 配置并按存储策略清理历史数据，此操作不可撤销。请输入“删除”确认。
             <input class="form-input" v-model="deletionWord">
           </label>
           <div class="modal-footer">
@@ -512,6 +513,7 @@ const UsageModal = defineAsyncComponent(() => import('./components/UsageModal.vu
 const NotificationTest = defineAsyncComponent(() => import('./components/NotificationTest.vue'))
 import AdminLogin from './components/AdminLogin.vue'
 import { useServerOperations } from './composables/useServerOperations.js'
+import SettingsSearch from './components/SettingsSearch.vue'
 import SetupGuide from './components/SetupGuide.vue'
 import { useReportCheck } from './composables/useReportCheck.js'
 import ServerTable from './components/ServerTable.vue'
@@ -826,7 +828,8 @@ const syncApiIndexQuery = () => {
   })
 }
 
-const adminApiForSite = (data) => adminApi(data, selectedApiIndex.value)
+const adminApiForSite = data => adminApi(data, selectedApiIndex.value,
+  ['list', 'get_settings', 'd1_usage'].includes(data.action) ? { timeoutMs: 15000 } : undefined)
 
 const isLoggedIn = ref(false)
 const {
@@ -835,7 +838,10 @@ const {
   clearTurnstile, handleLogin, handlePasskeyLogin, handleApiIndexChange, loadTurnstileConfig
 } = useAdminLogin({
   selectedApiIndex, isLoggedIn, isMultipleMode, passkeyAvailable, trans, syncApiIndexQuery,
-  loadAdmin: () => Promise.all([loadSettings(), loadServers(), loadLatestAgentVersion()])
+  loadAdmin: () => {
+    startupConfigConsumed = true
+    return Promise.all([loadSettings(), loadServers(), loadLatestAgentVersion()])
+  }
 })
 const adminSiteLoading = ref(false)
 const activeTab = ref('servers')
@@ -1178,6 +1184,7 @@ let listRequest = 0
 let settingsRequest = 0
 onScopeDispose(() => { siteGeneration++; listRequest++; settingsRequest++ })
 const listError = ref(false)
+const listLoading = ref(true)
 const settingsReady = ref(false)
 const savedSetup = ref({})
 const resetAdminContext = () => {
@@ -1235,9 +1242,13 @@ const getStartupConfigForCurrentSite = () => {
   if (Array.isArray(appConfig.site_configs)) {
     startupConfigConsumed = true
     const site = appConfig.site_configs[selectedApiIndex.value]
-    return site && { ...site, startupConfigValid: true }
+    return site && { ...site, startupConfigValid: ['turnstile_enabled', 'turnstile_login_enabled']
+      .every(key => [true, false, 'true', 'false'].includes(site[key])) }
   }
-  if (selectedApiIndex.value !== (appConfig.startupApiIndex ?? 0)) return null
+  if (selectedApiIndex.value !== (appConfig.startupApiIndex ?? 0)) {
+    startupConfigConsumed = true
+    return null
+  }
   if (!appConfig || typeof appConfig !== 'object' || Object.keys(appConfig).length === 0) return null
   startupConfigConsumed = true
   return appConfig
@@ -1340,6 +1351,7 @@ const loadSettings = async () => {
       changeAdminPassword.value = !settings.value.password_configured || !String(settings.value.username || '').trim()
       const saved = settings.value
       savedSetup.value = {
+        ...Object.fromEntries(Object.entries(saved).filter(([key]) => /^(custom_(ct|cu|cm|bd)|node_[1-4])_name$/.test(key))),
         password_configured: saved.password_configured,
         notification_webhook_enabled: saved.notification_webhook_enabled,
         notification_webhook_url: !!saved.notification_webhook_url,
@@ -1594,6 +1606,7 @@ const saveSettings = async () => {
 
 const loadServers = async (options = {}) => {
   const generation = ++listRequest
+  listLoading.value = true
   try {
     const result = await adminApiForSite(options.refresh ? { action: 'list', refresh: true } : { action: 'list' })
     if (generation !== listRequest) return
@@ -1610,6 +1623,8 @@ const loadServers = async (options = {}) => {
   } catch (e) {
     if (generation === listRequest) listError.value = true
     return { error: e.message }
+  } finally {
+    if (generation === listRequest) listLoading.value = false
   }
 }
 
@@ -1639,7 +1654,37 @@ const refreshServers = async () => {
 const { status: reportStatus, copied: commandCopied, start: waitForReport } =
   useReportCheck(servers, () => loadServers({ refresh: true }), showCopyModal, showAutoDiscoveryModal, selectedApiIndex)
 
+async function jumpToSetting(target) {
+  activeTab.value = 'settings'
+  await nextTick()
+  if (!target?.isConnected) return
+  const section = target.closest('[data-setting-id]')
+  if (section?.tagName === 'DETAILS') section.open = true
+  target.focus({ preventScroll: true })
+  target.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  const setting = section?.dataset.settingId
+  if (setting && route.query.setting !== setting) {
+    router.replace({ path: route.path, query: { ...route.query, setting } })
+  }
+}
+
+watch([settingsReady, () => route.query.setting], async ([ready, setting]) => {
+  if (!ready || !setting || route.query.edit) return
+  await nextTick()
+  if (activeTab.value === 'settings' && document.activeElement?.closest('[data-setting-id]')?.dataset.settingId === setting) return
+  const section = Array.from(document.querySelectorAll('#tab-settings [data-setting-id]'))
+    .find(node => node.dataset.settingId === setting)
+  if (section) jumpToSetting(section)
+}, { flush: 'post' })
+watch(activeTab, tab => {
+  if (tab !== 'settings' && route.query.setting) {
+    const { setting, ...query } = route.query
+    router.replace({ path: route.path, query })
+  }
+})
+
 const guide = async step => {
+  if (step === 6 && savedAutoDiscovery.value) return openAutoDiscoveryModal()
   if (step === 1) return table.value?.focusName()
   if (step === 2) {
     if (!servers.value.length) return savedAutoDiscovery.value ? openAutoDiscoveryModal() : table.value?.focusName()
@@ -1654,8 +1699,7 @@ const guide = async step => {
     5: '[name=cloudflare_account_id]', 6: '#cfg_auto_discovery'
   }[step]
   const target = document.querySelector(selector)
-  target?.focus({ preventScroll: true })
-  target?.scrollIntoView({ block: 'center' })
+  if (target) jumpToSetting(target)
 }
 
 const continueInstall = () => {
@@ -1806,6 +1850,10 @@ const openAutoDiscoveryModal = () => {
     return
   }
 
+  if (!apiSecret.value) {
+    alertMessage.value = '请先加载安装配置'
+    return
+  }
   autoDiscoveryCopied.value = false
   showAutoDiscoveryModal.value = true
 }

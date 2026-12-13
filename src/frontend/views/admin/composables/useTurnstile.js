@@ -70,8 +70,13 @@ export function useTurnstile() {
   }
 
   const resetTurnstile = (containerSelector) => {
-    if (typeof window !== 'undefined' && window.turnstile) {
-      window.turnstile.reset(widgetId || containerSelector)
+    if (typeof window === 'undefined' || !window.turnstile || widgetId == null) return
+    try {
+      verification.value = 'challenge'
+      window.turnstile.reset(widgetId)
+    } catch {
+      removeTurnstile(containerSelector)
+      verification.value = 'failed'
     }
   }
 

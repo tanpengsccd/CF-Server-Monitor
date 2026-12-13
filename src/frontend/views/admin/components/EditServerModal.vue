@@ -184,7 +184,7 @@
               {{ mode === 'auto' ? '自动' : '仅 HTTP' }}
             </button>
           </div>
-          <small v-if="!isWssReportEnabled">总开关已关，当前使用 HTTP。保存后保留单机偏好。</small>
+          <small v-if="!isWssReportEnabled">总开关已关，当前使用 HTTP。表单保留单机偏好，部分服务端保存时会改为 HTTP。</small>
         </div>
         <div v-if="isWssReportEnabled && editForm.connection_mode === 'auto'" class="form-group flex-1">
           <label class="form-label">{{ trans.wssReportInterval }}</label>

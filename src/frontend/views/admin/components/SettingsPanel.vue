@@ -1,7 +1,7 @@
 <template>
   <div id="tab-settings" class="tab-content" :class="{ active: activeTab === 'settings' }">
-    <div class="settings-grid">
-      <div class="settings-section" v-if="canEditSiteSettings">
+    <div class="settings-grid" @input="dirty = true" @change="dirty = true">
+      <div class="settings-section" data-setting-id="site" data-aliases="站点 site title appearance logo language" tabindex="-1" v-if="canEditSiteSettings">
         <div class="section-title"><span>▸</span> {{ trans.appearance }} 1</div>
 
         <div class="form-row">
@@ -131,7 +131,7 @@
         </div>
       </div>
 
-      <div class="settings-section" v-if="canEditSiteSettings">
+      <div class="settings-section" data-setting-id="appearance" data-aliases="外观 theme css csp" tabindex="-1" v-if="canEditSiteSettings">
         <div class="section-title"><span>▸</span> {{ trans.appearance }} 2</div>
 
         <div class="form-row">
@@ -163,7 +163,7 @@
 
       </div>
 
-      <div class="settings-section">
+      <div class="settings-section" data-setting-id="report" data-aliases="上报 WSS HTTP timeout history 自动发现 auto discovery" tabindex="-1">
         <div class="section-title"><span>▸</span> {{ trans.displayOptions }}</div>
 
         <div class="form-row">
@@ -283,7 +283,7 @@
         </div>
       </div>
 
-      <div class="settings-section">
+      <div class="settings-section" data-setting-id="notifications" data-aliases="告警 通知 Telegram webhook smtp alerts" tabindex="-1">
         <div id="notification-settings" tabindex="-1" class="section-title"><span>▸</span> {{ trans.notifications }}</div>
         <div class="form-row">
           <div class="form-group flex-1">
@@ -624,7 +624,7 @@
         </div>
       </div>
 
-      <div class="settings-section">
+      <div class="settings-section" data-setting-id="security" data-aliases="安全 security password jwt" tabindex="-1">
         <div class="section-title"><span>▸</span> {{ trans.securitySettings }}</div>
 
         <div class="form-row">
@@ -700,7 +700,7 @@
 
       </div>
 
-      <div class="settings-section">
+      <div class="settings-section" data-setting-id="usage" data-aliases="用量 账号 Cloudflare analytics Turnstile" tabindex="-1">
         <div class="section-title"><span>▸</span> {{ trans.cloudflareSettings }}</div>
         <p class="text-sm">用量统计需要账号分析读取权限，涵盖整个账号，按 UTC 零点结算。DDNS 另需区域读取与 DNS 编辑权限，可使用独立 Token。</p>
 
@@ -835,7 +835,7 @@
 
       </div>
 
-      <details class="settings-section" ref="dns" @toggle="dnsOpen = $event.target.open">
+      <details class="settings-section" data-setting-id="dns" data-aliases="DDNS 区域 A AAAA zone" tabindex="-1" ref="dns" @toggle="dnsOpen = $event.target.open">
         <summary>DNS · 动态域名与双栈同步</summary>
         <p>设置区域与授权后启用对应主机。纯 WSS 自动同步取决于服务端版本，请核对最近同步时间。</p>
       <CloudflareDdnsSection v-if="dnsOpen"
@@ -848,7 +848,7 @@
       />
       </details>
 
-      <div class="settings-section">
+      <div class="settings-section" data-setting-id="login" data-aliases="登录 管理员 密码 login password" tabindex="-1">
         <div class="section-title"><span>▸</span> {{ trans.adminLoginSettings }}</div>
 
         <div class="form-group">
@@ -922,7 +922,7 @@
 
       <PasskeyManager :trans="trans" :api-index="selectedApiIndex" :active="activeTab === 'settings'" :available="passkeyAvailable" />
 
-      <div class="settings-section">
+      <div class="settings-section" data-setting-id="ping" data-aliases="探测 ping latency" tabindex="-1">
         <div class="section-title" style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
           <span><span>▸</span> {{ trans.pingNodes }}</span>
           <a
@@ -977,7 +977,8 @@
     </div>
 
     <div class="settings-save-bar">
-      <span class="settings-save-hint">{{ trans.saveHint }}</span>
+      <strong v-if="dirty" role="status">有未保存的更改</strong>
+      <span v-else class="settings-save-hint">{{ trans.saveHint }}</span>
       <button @click="$emit('save-settings')" class="btn btn-primary btn-lg" :disabled="saving || hasPingNodeErrors || userAgentInvalid || appPasswordInvalid">{{ saving ? '⏳' : '💾' }} {{ saving ? trans.saving : trans.saveConfig }}</button>
     </div>
   </div>
@@ -1278,6 +1279,8 @@ const wssReportHours = computed(() => {
     .sort((a, b) => a - b)
 })
 
+const dirty = ref(false)
+watch(() => props.settings, () => { dirty.value = false })
 const dns = ref(null)
 const dnsOpen = ref(false)
 const scheduleTime = ref(new Date())

@@ -95,7 +95,7 @@
         </div>
       </div>
 
-      <ReportPlan :settings="settings" :version="installVersion" :collect="collectInterval"
+      <ReportPlan v-if="show" :settings="settings" :version="installVersion" :collect="collectInterval"
         :interval="reportInterval" :wss="wssReportInterval" :preference="connectionMode" />
       <div class="config-list">
         <div class="config-row">

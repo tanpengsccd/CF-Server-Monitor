@@ -108,7 +108,7 @@
         </div>
       </div>
 
-      <ReportPlan discovery :settings="settings" :version="version" />
+      <ReportPlan v-if="show" discovery :settings="settings" :version="version" />
       <div class="form-group">
         <div class="cmd-output-wrapper" :class="{ copied }">
           <span class="cmd-prompt">{{ targetOs === 'windows' ? 'PS' : '$' }}</span>
