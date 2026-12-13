@@ -1,8 +1,8 @@
-import { ref, onMounted } from "vue";
+import { ref, getCurrentScope, onScopeDispose } from "vue";
 import { STORAGE } from "../utils/constants";
 
 const STORAGE_KEY = STORAGE.THEME_PREFERENCE;
-const themeChangeCallbacks = [];
+const themeChangeCallbacks = new Set();
 
 const currentTheme = ref("auto");
 let defaultTheme = "auto";
@@ -34,6 +34,13 @@ const resolveTheme = (theme) => {
 
 const applyTheme = (theme) => {
   const resolved = resolveTheme(theme);
+  document.documentElement.style.colorScheme = resolved;
+  const lock = document.head.querySelector('meta[name="darkreader-lock"]');
+  if (resolved === "dark" && !lock) {
+    const meta = document.createElement("meta");
+    meta.name = "darkreader-lock";
+    document.head.appendChild(meta);
+  } else if (resolved === "light") lock?.remove();
   document.body.classList.remove("dark", "light");
   if (resolved !== "dark") {
     document.body.classList.add(resolved);
@@ -67,14 +74,32 @@ const ensureSystemThemeListener = () => {
 };
 ensureSystemThemeListener();
 
+const readPreference = () => {
+  try { return normalizeTheme(localStorage.getItem(STORAGE_KEY), defaultTheme); }
+  catch { return defaultTheme; }
+};
+
+const syncPreference = () => {
+  currentTheme.value = readPreference();
+  applyTheme(currentTheme.value);
+};
+
+if (typeof window !== "undefined" && typeof document !== "undefined") {
+  if (document.body) syncPreference();
+  else document.addEventListener("DOMContentLoaded", syncPreference, { once: true });
+  window.addEventListener("storage", event => {
+    if (event.key === STORAGE_KEY || event.key === null) syncPreference();
+  });
+}
+
 export const useTheme = () => {
   const getPreferredTheme = () => {
-    return normalizeTheme(localStorage.getItem(STORAGE_KEY), defaultTheme);
+    return readPreference();
   };
 
   const setTheme = (theme) => {
     const normalizedTheme = normalizeTheme(theme);
-    localStorage.setItem(STORAGE_KEY, normalizedTheme);
+    try { localStorage.setItem(STORAGE_KEY, normalizedTheme); } catch {}
     currentTheme.value = normalizedTheme;
     applyTheme(normalizedTheme);
   };
@@ -94,12 +119,11 @@ export const useTheme = () => {
   };
 
   const onThemeChange = (callback) => {
-    themeChangeCallbacks.push(callback);
+    themeChangeCallbacks.add(callback);
+    const dispose = () => themeChangeCallbacks.delete(callback);
+    if (getCurrentScope()) onScopeDispose(dispose);
+    return dispose;
   };
-
-  onMounted(() => {
-    initTheme();
-  });
 
   return {
     currentTheme,
@@ -114,7 +138,7 @@ export const useTheme = () => {
 
 export const applyDefaultTheme = (theme) => {
   defaultTheme = normalizeTheme(theme);
-  const effectiveTheme = normalizeTheme(localStorage.getItem(STORAGE_KEY), defaultTheme);
+  const effectiveTheme = readPreference();
   currentTheme.value = effectiveTheme;
   applyTheme(effectiveTheme);
 };

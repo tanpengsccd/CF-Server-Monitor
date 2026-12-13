@@ -35,6 +35,7 @@ class FakeWebSocket {
 
 test('frontend WebSocket closes at its lifetime limit without reconnecting', async () => {
   const vite = await createServer({
+    configFile: false,
     appType: 'custom',
     logLevel: 'silent',
     server: { middlewareMode: true }
@@ -55,6 +56,8 @@ test('frontend WebSocket closes at its lifetime limit without reconnecting', asy
   }
   globalThis.localStorage = { getItem: () => '' }
   globalThis.WebSocket = FakeWebSocket
+  const originalDocument = globalThis.document
+  const page = globalThis.document = Object.assign(new EventTarget(), { hidden: false })
   const timers = []
   globalThis.setTimeout = (callback, delay) => {
     const timer = { callback, delay, cleared: false }
@@ -92,6 +95,8 @@ test('frontend WebSocket closes at its lifetime limit without reconnecting', asy
     assert.deepEqual(timeouts, [{ durationMs: 60 * 1000 }])
     assert.deepEqual(statuses.at(-1), {
       connected: false,
+      state: 'snapshot',
+      nextAttemptAt: null,
       reason: 'connection lifetime exceeded'
     })
 
@@ -104,9 +109,44 @@ test('frontend WebSocket closes at its lifetime limit without reconnecting', asy
     assert.equal(normalizeLiveSocketTimeoutMinutes(20), 20)
     assert.equal(normalizeLiveSocketTimeoutMinutes(-1), 0)
     assert.equal(normalizeLiveSocketTimeoutMinutes(1441), 0)
+
+    unlimitedWebSocket.close()
+    const stale = timers.at(-1)
+    assert.ok(stale.delay >= 0 && stale.delay < 1000)
+    unlimitedSocket.close()
+    assert.ok(stale.cleared)
+    stale.callback()
+    assert.equal(FakeWebSocket.instances.length, 2)
+
+    liveSocket.reconnect()
+    FakeWebSocket.instances.at(-1).close()
+    assert.equal(statuses.at(-1).state, 'reconnecting')
+    assert.ok(statuses.at(-1).nextAttemptAt)
+    page.hidden = true
+    page.dispatchEvent(new Event('visibilitychange'))
+    assert.equal(statuses.at(-1).state, 'paused')
+    for (const timer of timers.filter(t => t.delay <= 60000)) timer.callback()
+    assert.equal(FakeWebSocket.instances.length, 3)
+    page.hidden = false
+    page.dispatchEvent(new Event('visibilitychange'))
+    timers.at(-1).callback()
+    socket.emit('open')
+    assert.equal(FakeWebSocket.instances.length, 4)
+    assert.equal(liveSocket.isConnected, false)
+    for (let i = 0; i <= 10; i++) {
+      const current = FakeWebSocket.instances.at(-1)
+      current.emit('open')
+      current.close()
+      if (i < 10) timers.at(-1).callback()
+    }
+    assert.equal(statuses.at(-1).state, 'disconnected')
+    liveSocket.reconnect()
+    FakeWebSocket.instances.at(-1).emit('open')
+    assert.equal(statuses.at(-1).state, 'live')
   } finally {
     liveSocket?.close()
     unlimitedSocket?.close()
+    globalThis.document = originalDocument
     globalThis.window = originalWindow
     globalThis.localStorage = originalLocalStorage
     globalThis.WebSocket = originalWebSocket
