@@ -148,6 +148,7 @@
         </div>
       </div>
 
+      <ProtocolStatus v-if="show && protocol" :server="protocol" />
       <ReportPlan v-if="show" :settings="settings" :preference="editForm.connection_mode"
         :collect="editForm.collect_interval" :interval="editForm.report_interval" :wss="editForm.wss_report_interval" />
       <div class="form-row mobile-two-row">
@@ -184,7 +185,7 @@
               {{ mode === 'auto' ? '自动' : '仅 HTTP' }}
             </button>
           </div>
-          <small v-if="!isWssReportEnabled">总开关已关，当前使用 HTTP。表单保留单机偏好，部分服务端保存时会改为 HTTP。</small>
+          <small v-if="!isWssReportEnabled">总开关已关，当前使用 HTTP。保存后保留单机偏好，重新开启时按时段生效。</small>
         </div>
         <div v-if="isWssReportEnabled && editForm.connection_mode === 'auto'" class="form-group flex-1">
           <label class="form-label">{{ trans.wssReportInterval }}</label>
@@ -335,6 +336,7 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
 import ReportPlan from './ReportPlan.vue'
+import ProtocolStatus from './ProtocolStatus.vue'
 import HelpTooltip from '../../../components/HelpTooltip.vue'
 import ServerAssetMetaSection from './ServerAssetMetaSection.vue'
 import ServerDdnsSection from './ServerDdnsSection.vue'
@@ -345,6 +347,7 @@ import { BILLING_CYCLES, CURRENCY_OPTIONS, getLocalizedOptionField, normalizePri
 const editForm = defineModel('editForm', { type: Object, required: true })
 
 const props = defineProps({
+  protocol: Object,
   trans: { type: Object, required: true },
   show: { type: Boolean, default: false },
   currentServerName: { type: String, default: '' },

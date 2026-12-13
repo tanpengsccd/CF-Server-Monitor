@@ -51,8 +51,8 @@ import {
   SERVER_DETAIL_CACHE_MAX_ENTRIES,
   UPDATE_MAX_REQUEST_BYTES
 } from '../utils/config.js';
+import { MAX_SUBSCRIBE_IDS } from '../utils/liveSubscription.js';
 
-const MAX_SUBSCRIBE_IDS = 500;
 const MAX_SERVER_ID_LENGTH = 64;
 const SERVER_ID_PATTERN = /^[A-Za-z0-9._:-]+$/;
 const WS_POLICY_VIOLATION = 1008;
@@ -687,6 +687,10 @@ export class MetricsBroadcaster extends MetricsState {
     if (body?.agentReportModeChanged === true) {
       const settings = await loadSiteSettings(this.env.DB, { forceRefresh: true });
       const scheduleState = getWssReportScheduleState(settings);
+      // Preferences can change while WSS is disabled without a live config push.
+      clearServerDetailCache();
+      this.agentServerDetails.clear();
+      this.detailQueries.clear();
       await this._scheduleAgentWssHourAlarm(settings);
       const result = scheduleState.active
         ? { matched: 0, closed: 0 }
@@ -1295,7 +1299,8 @@ export class MetricsBroadcaster extends MetricsState {
           return;
         }
 
-        const normalizedServerIds = this._normalizeServerIds(msg.ids);
+        const ids = msg.ids === undefined ? msg.serverIds : msg.ids;
+        const normalizedServerIds = this._normalizeServerIds(ids);
         if (!normalizedServerIds.ok) {
           this._closeInvalidSubscription(ws);
           return;
@@ -1304,7 +1309,7 @@ export class MetricsBroadcaster extends MetricsState {
         const serverIds = normalizedServerIds.ids;
 
         const previous = this.sessions.frontends.get(ws);
-        const cleared = scope === 'all' && msg.ids?.length === 0 && previous?.ids.size;
+        const cleared = scope === 'all' && ids?.length === 0 && previous?.ids.size;
         const value = await storeSubscription(ws, this.state.storage, {
           view: current.view, scope, serverIds,
           visible: msg.type !== 'unsubscribe' && msg.visible !== false && !cleared

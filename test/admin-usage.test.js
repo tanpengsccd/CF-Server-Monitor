@@ -1,3 +1,6 @@
+import { usageRows, usageBreakdown } from '../src/frontend/utils/usage.js';
+import { submitBatch, deletionFeedback } from '../src/frontend/utils/batch.js';
+import { buildAgentConfig, agentProtocolState } from '../src/utils/agentConfig.js';
 import { recordRouteSample, routeSampleSnapshot } from '../src/utils/routeSamples.js';
 import assert from 'node:assert/strict';
 import { Miniflare } from 'miniflare';
@@ -10,6 +13,7 @@ import {
 } from '../src/handlers/admin.js';
 import { generateToken } from '../src/middleware/auth.js';
 import {
+  hasWssScheduleChange,
   isValidThemeOptions,
   saveThemeOptions
 } from '../src/utils/settings.js';
@@ -117,19 +121,41 @@ const originalFetch = globalThis.fetch;
 try {
   globalThis.fetch = async () => Response.json({ data: { viewer: { accounts: [{
     workersInvocationsAdaptive: [{ sum: { requests: 9 } }],
+    durableObjectsInvocationsAdaptiveGroups: [
+      { dimensions: { type: 'http' }, sum: { requests: 2 } },
+      { dimensions: { type: 'unknown' }, sum: { requests: 7 } }
+    ],
+    durableObjectsPeriodicGroups: [],
     d1AnalyticsAdaptiveGroups: [{ sum: { rowsRead: 25 } }, { sum: { rowsRead: 10 } }]
   }] } } });
-  const { today, yesterday } = await getD1DailyUsage('fixture', 'fixture');
+  recordRouteSample('/api/servers', 'GET', null, 200);
+  const { today, yesterday, routeSamples } = await getD1DailyUsage('fixture', 'fixture');
+  assert.equal(routeSamples.scope, 'project_current_isolate');
+  assert.equal(routeSamples.rows[0].route, 'list');
   for (const period of [today, yesterday]) {
     assert.equal(period.rowsRead, 35);
     assert.equal(period.raw.workersRequests, 9);
     assert.equal(period.scope.account.workersScriptFiltered, false);
     assert.equal(period.scope.account.durableObjectsNamespaceFiltered, false);
     assert.equal(period.scope.project.rowsRead, null);
+    const rows = usageRows(period, new Date(), period === today);
+    assert.deepEqual(rows.map(row => row.used), [35, 0, 9, 9, 0]);
+    assert.equal(rows[3].low, 2);
+    assert.ok(rows.every(row => row.project === null));
+    assert.equal(new Map(usageBreakdown(period)).get('未分类调用'), 7);
   }
+  globalThis.fetch = async () => Response.json({ data: { viewer: { accounts: [{}] } } });
+  const missing = (await getD1DailyUsage('fixture', 'fixture')).today;
+  assert.ok(usageRows(missing, new Date(), true).every(row => row.used === null));
+  assert.deepEqual(usageBreakdown(missing), []);
 } finally {
   globalThis.fetch = originalFetch;
 }
+
+const schedule = { wss_report_enabled: 'true', wss_report_hours: [8, 9] };
+assert.equal(hasWssScheduleChange(schedule, { wss_report_enabled: true, wss_report_hours: [9, 8] }), false);
+assert.equal(hasWssScheduleChange(schedule, { wss_report_enabled: false }), true);
+assert.equal(hasWssScheduleChange(schedule, { wss_report_hours: [8] }), true);
 
 assert.equal(isValidThemeOptions({}), true);
 assert.equal(isValidThemeOptions({ layout: 'compact' }), true);
@@ -353,6 +379,34 @@ try {
   assert.deepEqual(pushes, [{ serverIds: ids }]);
   await mutate(change);
   assert.equal(pushes.length, 1);
+
+  await d1.prepare("ALTER TABLE servers ADD COLUMN connection_mode TEXT DEFAULT 'http'").run();
+  await d1.prepare('ALTER TABLE servers ADD COLUMN history_partition_id INTEGER').run();
+  adminSys.wss_report_enabled = 'false';
+  const targets = [ids[0], crypto.randomUUID()].map(id => ({ id, state: 'pending' }));
+  const warning = await submitBatch(targets, { connection_mode: 'auto' }, false, () => true, async payload => {
+    assert.equal(payload.action, 'batch_edit');
+    assert.deepEqual(payload.fields, ['connection_mode']);
+    const data = await (await mutate(payload)).json();
+    assert.deepEqual([data.success, data.updated_count, data.failed_count], [false, 1, 1]);
+    return { data };
+  });
+  assert.equal(warning, undefined);
+  assert.deepEqual(targets.map(item => item.state), ['done', 'failed']);
+  assert.equal((await mutate({ action: 'edit', id: ids[0], connection_mode: 'invalid' })).status, 400);
+  await mutate({ action: 'edit', id: ids[0], note: 'preserve' });
+  const saved = await d1.prepare('SELECT * FROM servers WHERE id = ?').bind(ids[0]).first();
+  assert.equal(saved.connection_mode, 'auto');
+  assert.equal(buildAgentConfig(saved, adminSys).connection_mode, 'http');
+  assert.equal(agentProtocolState(saved, { active: false }).effective_mode, 'http');
+  assert.equal(agentProtocolState(saved, { active: true }).effective_mode, 'wss');
+  assert.equal(pushes.length, 1);
+
+  const deleted = await (await mutate({ action: 'batch_delete', ids: [ids[0], ids[1]] })).json();
+  assert.deepEqual(deleted.affected, { servers: 2, metrics_history: 0, metrics_history_old: 0 });
+  assert.equal(deletionFeedback(deleted, 2).success, true);
+  const repeated = await (await mutate({ action: 'delete', id: ids[0] })).json();
+  assert.equal(deletionFeedback(repeated, 1).success, false);
 } finally {
   await miniflare.dispose();
 }

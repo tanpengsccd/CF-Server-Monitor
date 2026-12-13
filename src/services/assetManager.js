@@ -31,7 +31,7 @@ import {
   IMPORTABLE_SITE_FIELDS,
   SITE_FIELDS,
   isValidThemeOptions,
-  isWssReportEnabled,
+  hasWssScheduleChange,
   loadAppearanceOptions,
   loadSettings,
   loadSiteSettings,
@@ -1476,8 +1476,7 @@ export async function patchSettingsForHarness(env, ctx, principal, patchInput = 
     await clearResourceAlertState(env.DB);
   }
 
-  const mergedSys = { ...sys, ...siteUpdates };
-  if (!isWssReportEnabled(mergedSys) && (patch.wss_report_enabled !== undefined || patch.wss_report_hours !== undefined)) {
+  if (hasWssScheduleChange(sys, siteUpdates)) {
     scheduleAgentReportModeChanged(env, ctx);
   }
 

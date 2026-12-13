@@ -35,10 +35,27 @@ export async function submitBatch(items, patch, retry, current, send, legacy) {
   if ([result.code, result.error, result.message].includes('unknownAction')) {
     return runBatch(items, retry, current, legacy)
   }
-  const results = new Map((result.data?.results || []).map(row => [row.id, row]))
+  const { results = [], updated_count, failed_count } = result.data || {}
+  const byId = new Map((Array.isArray(results) ? results : []).map(row => [row.id, row]))
   for (const item of targets) {
-    const row = results.get(item.id)
-    item.state = row?.ok ? 'done' : row || result.error ? 'failed' : 'pending'
-    item.reason = row?.error || result.error || ''
+    const row = byId.get(item.id)
+    const rejected = row?.ok === false || (result.error && result.status >= 400 && result.status < 500)
+    item.state = row?.ok === true ? 'done' : rejected ? 'failed' : 'unknown'
+    item.reason = row?.error || result.error || (item.state === 'unknown' ? '缺少逐项回执，请刷新核对' : '')
   }
+  // A retry only covers failed IDs. Compare the totals against this request.
+  if ((updated_count != null && updated_count !== targets.filter(item => item.state === 'done').length) ||
+      (failed_count != null && failed_count !== targets.filter(item => item.state === 'failed').length)) {
+    return '批量计数与逐项回执不一致，请刷新核对'
+  }
+}
+
+export function deletionFeedback(data, expected, fallback) {
+  if (!data || data.success === false) return { success: false, error: data?.error || '未确认删除结果，请刷新核对' }
+  const counts = data.affected
+  if (!counts) return { success: true, message: fallback }
+  const message = `删除主机 ${counts.servers}/${expected} 台，历史记录 ${counts.metrics_history} 行，旧历史记录 ${counts.metrics_history_old} 行`
+  return counts.servers === expected
+    ? { success: true, message }
+    : { success: false, error: message + '。实际删除数量与选择不符，请核对列表。' }
 }

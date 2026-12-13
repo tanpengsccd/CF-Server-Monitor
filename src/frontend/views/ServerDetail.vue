@@ -1613,7 +1613,7 @@ onMounted(async () => {
       if (value.connected) server.value.snapshotAt = null
       else server.value.snapshotAt ??= Date.now()
     }
-  }, apiIndex.value)
+  }, apiIndex.value, [String(serverId)])
 
   const [data] = await Promise.all([status, chartsAvailable, history])
   if (disposed) return

@@ -2,7 +2,7 @@
   <div class="modal-overlay" :class="{ active: show }">
     <div class="modal-dialog batch-edit-modal">
       <div class="modal-header">
-        <div class="modal-title">{{ trans.batchEdit }} [{{ selectedCount }}]</div>
+        <div class="modal-title">{{ trans.batchEdit }} [{{ receipt.length || selectedCount }}]</div>
         <button class="modal-close" @click="$emit('close')">×</button>
       </div>
 
@@ -200,7 +200,7 @@ import { BILLING_CYCLES, CURRENCY_OPTIONS, getLocalizedOptionField } from '../..
 const form = defineModel('form', { type: Object, required: true })
 const enabled = defineModel('enabled', { type: Object, required: true })
 
-const states = [['done', '已完成'], ['failed', '失败'], ['pending', '未执行']]
+const states = [['done', '已完成'], ['failed', '失败'], ['pending', '未执行'], ['unknown', '待核对']]
 defineProps({
   names: Array,
   receipt: Array,

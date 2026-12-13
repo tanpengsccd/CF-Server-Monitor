@@ -137,7 +137,7 @@
           @batch-edit="openBatchEditModal"
           @batch-delete="batchDelete"
           @select-visible="selectedServers = $event"
-          :sorting="sorting"
+          :sorting="sorting" :sort-message="sortMessage"
           @move="moveServer"
           @refresh-cache="refreshServersCache"
           @drag-start="handleDragStart"
@@ -217,6 +217,7 @@
       <EditServerModal
         :trans="trans"
         :show="showEditModal"
+        :protocol="showEditModal ? servers.find(row => row.id === editForm.id) : undefined"
         v-model:edit-form="editForm"
         :current-server-name="currentServerName"
         :settings="settings"
@@ -310,6 +311,7 @@
         :trans="trans"
         :settings="savedSetup"
         :show="showCopyModal"
+        :protocol="showCopyModal ? servers.find(row => row.id === copyServerId) : undefined"
         :report-status="reportStatus"
         :current-server-name="currentServerName"
         :target-os="targetOs"
@@ -512,6 +514,7 @@ import HelpTooltip from '../../components/HelpTooltip.vue'
 const UsageModal = defineAsyncComponent(() => import('./components/UsageModal.vue'))
 const NotificationTest = defineAsyncComponent(() => import('./components/NotificationTest.vue'))
 import AdminLogin from './components/AdminLogin.vue'
+import { deletionFeedback } from '../../utils/batch.js'
 import { useServerOperations } from './composables/useServerOperations.js'
 import SettingsSearch from './components/SettingsSearch.vue'
 import SetupGuide from './components/SetupGuide.vue'
@@ -1595,6 +1598,7 @@ const saveSettings = async () => {
       changeAdminPassword.value = false
       settings.value.jwt_secret = ''
       loadSettings()
+      loadServers()
     } else {
       saveResult.value = { success: false, error: getMessage(result.error) || 'fail' }
     }
@@ -1777,7 +1781,7 @@ const copyCmd = (serverId) => {
   collectInterval.value = server?.collect_interval ?? 0
   reportInterval.value = server?.report_interval || 60
   wssReportInterval.value = server?.wss_report_interval || 2
-  connectionMode.value = connectionPreference(server?.connection_mode)
+  connectionMode.value = connectionPreference(server?.configured_mode ?? server?.connection_mode)
   pingMode.value = getEffectivePingMode(server?.ping_mode)
   const customCtNode = resolveServerPingNode(server, 'custom_ct')
   const customCuNode = resolveServerPingNode(server, 'custom_cu')
@@ -1964,7 +1968,7 @@ const createEditFormFromServer = (server) => ({
     collect_interval: server.collect_interval ?? 0,
     report_interval: server.report_interval || 60,
     wss_report_interval: server.wss_report_interval || 2,
-    connection_mode: connectionPreference(server.connection_mode),
+    connection_mode: connectionPreference(server.configured_mode ?? server.connection_mode),
     ping_mode: server.ping_mode === 'icmp' ? 'icmp' : 'tcp',
     custom_ct: server.custom_ct ?? '',
     custom_cu: server.custom_cu ?? '',
@@ -2184,20 +2188,28 @@ const closeDeleteModal = () => {
   showDeleteModal.value = false
 }
 
-const confirmDelete = async () => {
+const deleteTargets = async (request, ids) => {
+  const generation = siteGeneration
   try {
-    const result = await adminApiForSite({ action: 'delete', id: deleteServerId.value })
-    if (!result.error) {
-      saveResult.value = { success: true, message: getMessage(result.data.message) || trans.value.serverDeleted }
-      showDeleteModal.value = false
-      loadServers()
-    } else {
-      saveResult.value = { success: false, error: getMessage(result.error) || 'Fail' }
-    }
+    const result = await adminApiForSite(request)
+    if (generation !== siteGeneration) return
+    if (result.error) throw new Error(getMessage(result.error) || '删除失败')
+    saveResult.value = deletionFeedback(result.data, ids.length,
+      getMessage(result.data?.message) || trans.value.serverDeleted)
+    if (request.action === 'delete') showDeleteModal.value = false
+    if (saveResult.value.success) selectedServers.value = selectedServers.value.filter(id => !ids.includes(id))
   } catch (e) {
-    saveResult.value = { success: false, error: e.message }
+    if (generation === siteGeneration) saveResult.value = { success: false, error: e.message }
   }
+  // A failed multi-step delete can still have removed rows. Reconcile with D1.
+  if (generation !== siteGeneration) return
+  const refreshed = await loadServers({ refresh: true })
+  if (generation !== siteGeneration || !refreshed || refreshed.error) return
+  const remaining = new Set(servers.value.map(row => row.id))
+  selectedServers.value = selectedServers.value.filter(id => remaining.has(id))
 }
+
+const confirmDelete = () => deleteTargets({ action: 'delete', id: deleteServerId.value }, [deleteServerId.value])
 
 const batchDelete = async () => {
   if (selectedServers.value.length === 0) {
@@ -2214,22 +2226,11 @@ const confirmBatchDelete = async () => {
   const ids = deletionTargets.value.map(row => row.id)
   deletionTargets.value = []
 
-  try {
-    const result = await adminApiForSite({ action: 'batch_delete', ids })
-    if (!result.error) {
-      saveResult.value = { success: true, message: getMessage(result.data.message) || trans.value.serversDeleted }
-      selectedServers.value = []
-      loadServers()
-    } else {
-      saveResult.value = { success: false, error: getMessage(result.error) || 'Fail' }
-    }
-  } catch (e) {
-    saveResult.value = { success: false, error: e.message }
-  }
+  await deleteTargets({ action: 'batch_delete', ids }, ids)
 }
 
 const {
-  batchEditForm, batchEditEnabled, showBatchEditModal, batchEditing, receipt, sorting,
+  batchEditForm, batchEditEnabled, showBatchEditModal, batchEditing, receipt, sorting, sortMessage,
   openBatchEditModal, closeBatchEditModal, saveBatchEdit, handleDragStart, handleDrop, moveServer, getSelectedServerRows, resetOperations
 } = useServerOperations({
   servers, selectedServers, createEditFormFromServer, buildEditPayloadFromForm,

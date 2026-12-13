@@ -1,3 +1,4 @@
+import { subscriptionFrame } from '../../utils/liveSubscription.js'
 import { http } from './http'
 import { getApiBases, getWsBase, hasMultipleApiBases, getTitle } from './config'
 import { DEFAULT_SITE_TITLE, FRONTEND_WS_TIMEOUT_MINUTES_MAX, LATENCY_WINDOW, STORAGE } from './constants'
@@ -22,7 +23,10 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
   const timeoutMinutes = normalizeLiveSocketTimeoutMinutes(handlers.timeoutMinutes)
   const maxConnectionDurationMs = timeoutMinutes * 60 * 1000
   const shouldReplay = handlers.replay !== false
-  const scope = (subscribe || 'all').toLowerCase()
+  const requested = String(subscribe || 'all').trim()
+  const scope = requested.toLowerCase() === 'all' ? 'all' : requested
+  const frame = subscriptionFrame(scope, Array.isArray(serverIds) ? serverIds : [])
+  let heartbeat = null
   let ws = null
   let manualClose = false
   let reconnectTimer = null
@@ -149,8 +153,13 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
     reconnectTimer = null
     clearConnectionLifetimeTimer()
     clearReplayTimers()
+    clearInterval(heartbeat)
+    heartbeat = null
     const previous = ws
     ws = null
+    if (previous && openedAt !== null) {
+      try { previous.send(JSON.stringify({ type: 'unsubscribe', scope })) } catch {}
+    }
     openedAt = null
     try { previous?.close(1000, reason) } catch {}
   }
@@ -184,6 +193,7 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
     if (manualClose || hidden() || ws) return
     const epoch = ++generation
     let socket
+    let awaitingPong = false
     const active = () => epoch === generation && ws === socket && !manualClose && !hidden()
     try {
       const url = new URL(`${getWsBaseByIndex(apiIndex)}/api/ws`)
@@ -203,12 +213,22 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
       if (!active()) return
       openedAt = Date.now()
       try {
-        socket.send(JSON.stringify({
-          type: 'subscribe',
-          scope,
-          ids: Array.isArray(serverIds) ? serverIds : []
-        }))
-      } catch (_) {}
+        socket.send(JSON.stringify(frame))
+      } catch {
+        invalidate('subscribe failed')
+        scheduleReconnect('subscribe failed')
+        return
+      }
+      // Literal text lets the runtime answer without waking the Durable Object.
+      heartbeat = setInterval(() => {
+        if (!active()) return
+        if (!awaitingPong) {
+          awaitingPong = true
+          try { socket.send('ping'); return } catch {}
+        }
+        invalidate('heartbeat timeout')
+        scheduleReconnect('heartbeat timeout')
+      }, 30000)
       setStatus('live', 'connected')
       if (!active() || !maxConnectionDurationMs) return
       connectionLifetimeTimer = setTimeout(() => {
@@ -220,11 +240,27 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
 
     socket.addEventListener('message', (event) => {
       if (!active()) return
+      if (event.data === 'pong') {
+        awaitingPong = false
+        return
+      }
+      if (event.data === 'ping') {
+        socket.send('pong')
+        return
+      }
       let msg = null
       try {
         msg = typeof event.data === 'string' ? JSON.parse(event.data) : null
       } catch (_) { return }
       if (!msg) return
+      if (msg.type === 'pong') {
+        awaitingPong = false
+        return
+      }
+      if (msg.type === 'ping') {
+        socket.send(JSON.stringify({ type: 'pong' }))
+        return
+      }
 
       if (shouldReplay && msg.type === 'batchUpdate') {
         replayBatch(msg)

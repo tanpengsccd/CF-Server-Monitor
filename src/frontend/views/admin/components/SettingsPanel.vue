@@ -207,7 +207,7 @@
           </div>
         </div>
 
-        <div class="fleet-tools">WSS · {{ effectiveMode }} · 单机“仅 HTTP”优先，关闭总开关保留主机偏好。</div>
+        <div class="fleet-tools">WSS 设置预览 · {{ effectiveMode }} · 单机“仅 HTTP”优先，关闭总开关保留主机偏好。已保存的模式与近 24 小时实测协议可在主机列表查看。</div>
         <div v-if="settings.wss_report_enabled" class="wss-schedule">
           <div class="wss-schedule-header">
             <div>

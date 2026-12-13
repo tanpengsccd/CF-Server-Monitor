@@ -95,6 +95,7 @@
         </div>
       </div>
 
+      <ProtocolStatus v-if="show && protocol" :server="protocol" />
       <ReportPlan v-if="show" :settings="settings" :version="installVersion" :collect="collectInterval"
         :interval="reportInterval" :wss="wssReportInterval" :preference="connectionMode" />
       <div class="config-list">
@@ -168,10 +169,12 @@
 <script setup>
 import { computed, ref, watch } from 'vue'
 import ReportPlan from './ReportPlan.vue'
+import ProtocolStatus from './ProtocolStatus.vue'
 import HelpTooltip from '../../../components/HelpTooltip.vue'
 import { hasInvalidInstanceChars } from '../../../utils/instance-command.js'
 
 const props = defineProps({
+  protocol: Object,
   reportStatus: String,
   trans: { type: Object, required: true },
   settings: { type: Object, default: () => ({}) },

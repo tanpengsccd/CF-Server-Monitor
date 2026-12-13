@@ -40,6 +40,7 @@ export function useServerOperations({ servers, selectedServers, createEditFormFr
   const showBatchEditModal = ref(false)
   const batchEditing = ref(false)
   const sorting = ref(false)
+  const sortMessage = ref('')
   let patch
   let dragged
   const batchEditForm = ref(createBatchEditDefaults())
@@ -91,13 +92,14 @@ export function useServerOperations({ servers, selectedServers, createEditFormFr
     }
     batchEditing.value = true
     try {
-      await submitBatch(receipt.value, patch, retry, current, adminApiForSite, async id => {
+      const warning = await submitBatch(receipt.value, patch, retry, current, adminApiForSite, async id => {
         const row = servers.value.find(item => item.id === id)
         if (!row) return { error: '主机不在当前列表中' }
         const built = buildEditPayloadFromForm({ ...createEditFormFromServer(row), ...patch })
         return built.error ? built : adminApiForSite(built.payload)
       })
       if (current()) {
+        if (warning) alertMessage.value = warning
         selectedServers.value = receipt.value.filter(item => item.state !== 'done').map(item => item.id)
         await loadServers()
       }
@@ -119,17 +121,25 @@ export function useServerOperations({ servers, selectedServers, createEditFormFr
     const original = servers.value
     const moved = moveRow(original, index, index + delta)
     if (original === moved) return
+    sortMessage.value = ''
     sorting.value = true
     servers.value = moved
     const optimistic = servers.value
     try {
       const result = await adminApiForSite({ action: 'save_order', orders: moved.map(row => row.id) })
-      if (result.error) throw new Error()
+      if (context() !== generation) return
+      if (result.error || !result.data || result.data.success === false) throw new Error()
+      const count = result.data.changed_count
+      sortMessage.value = count == null ? '排序已保存' : `排序已保存，更新 ${count} 台`
     } catch {
       if (context() !== generation) return
-      if (servers.value === optimistic) servers.value = original
-      else await loadServers()
-      alertMessage.value = '排序保存失败，已恢复原顺序'
+      if (servers.value === optimistic) {
+        servers.value = original
+        alertMessage.value = '排序保存失败，已恢复原顺序'
+      } else {
+        alertMessage.value = '排序保存失败，请核对最新列表'
+        await loadServers({ refresh: true })
+      }
     } finally {
       if (context() === generation) sorting.value = false
     }
@@ -138,10 +148,11 @@ export function useServerOperations({ servers, selectedServers, createEditFormFr
     batchEditing.value = false
     sorting.value = false
     receipt.value = []
+    sortMessage.value = ''
     dragged = null
   }
   return {
-    batchEditForm, batchEditEnabled, showBatchEditModal, batchEditing, receipt, sorting,
+    batchEditForm, batchEditEnabled, showBatchEditModal, batchEditing, receipt, sorting, sortMessage,
     openBatchEditModal, closeBatchEditModal, saveBatchEdit, handleDragStart, handleDrop, moveServer, getSelectedServerRows, resetOperations
   }
 }

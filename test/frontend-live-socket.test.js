@@ -60,6 +60,15 @@ test('frontend WebSocket closes at its lifetime limit without reconnecting', asy
   globalThis.WebSocket = FakeWebSocket
   const originalDocument = globalThis.document
   const page = globalThis.document = Object.assign(new EventTarget(), { hidden: false })
+  const intervals = []
+  const originalSetInterval = globalThis.setInterval
+  const originalClearInterval = globalThis.clearInterval
+  globalThis.setInterval = (callback, delay) => {
+    const interval = { callback, delay, cleared: false }
+    intervals.push(interval)
+    return interval
+  }
+  globalThis.clearInterval = interval => { if (interval) interval.cleared = true }
   const timers = []
   globalThis.setTimeout = (callback, delay) => {
     const timer = { callback, delay, cleared: false }
@@ -84,10 +93,20 @@ test('frontend WebSocket closes at its lifetime limit without reconnecting', asy
 
     const socket = FakeWebSocket.instances[0]
     socket.emit('open')
+    assert.deepEqual(JSON.parse(socket.sent[0]), { type: 'subscribe', scope: 'all', ids: ['server-1'] })
+    intervals[0].callback()
+    assert.equal(socket.sent.at(-1), 'ping')
+    socket.emit('message', { data: 'pong' })
+    intervals[0].callback()
+    assert.equal(socket.sent.at(-1), 'ping')
+    socket.emit('message', { data: 'ping' })
+    assert.equal(socket.sent.at(-1), 'pong')
     assert.equal(timers.length, 1)
     assert.equal(timers[0].delay, 60 * 1000)
     timers[0].callback()
 
+    assert.ok(intervals[0].cleared)
+    assert.equal(JSON.parse(socket.sent.at(-1)).type, 'unsubscribe')
     assert.deepEqual(socket.closeCalls, [{
       code: 1000,
       reason: 'connection lifetime exceeded'
@@ -157,7 +176,32 @@ test('frontend WebSocket closes at its lifetime limit without reconnecting', asy
       timers.at(-1).callback()
       FakeWebSocket.instances.at(-1).emit('open')
     }
+    liveSocket.close()
+    const messages = []
+    liveSocket = createLiveSocket('Node-4', { replay: false, onMessage: msg => messages.push(msg) })
+    const detail = FakeWebSocket.instances.at(-1)
+    detail.emit('open')
+    const first = { type: 'subscribe', scope: 'Node-4', ids: ['Node-4'] }
+    assert.deepEqual(JSON.parse(detail.sent[0]), first)
+    assert.equal(new URL(detail.url).searchParams.get('subscribe'), first.scope)
+    page.hidden = true
+    page.dispatchEvent(new Event('visibilitychange'))
+    assert.deepEqual(JSON.parse(detail.sent.at(-1)), { type: 'unsubscribe', scope: first.scope })
+    assert.equal(detail.closeCalls.at(-1).reason, 'hidden')
+    page.hidden = false
+    page.dispatchEvent(new Event('visibilitychange'))
+    const resumed = FakeWebSocket.instances.at(-1)
+    resumed.emit('open')
+    assert.deepEqual(JSON.parse(resumed.sent[0]), first)
+    const batch = { type: 'batchUpdate', updates: [{ serverId: first.scope, samples: [] }] }
+    for (const peer of [detail, resumed]) peer.emit('message', { data: JSON.stringify(batch) })
+    assert.deepEqual(messages, [batch])
+    intervals.at(-1).callback()
+    intervals.at(-1).callback()
+    assert.equal(resumed.closeCalls.at(-1).reason, 'heartbeat timeout')
   } finally {
+    globalThis.setInterval = originalSetInterval
+    globalThis.clearInterval = originalClearInterval
     Math.random = originalRandom
     Date.now = originalNow
     liveSocket?.close()

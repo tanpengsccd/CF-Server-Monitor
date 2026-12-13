@@ -106,13 +106,13 @@ export function buildValidatedServerRowUpdate(existingRow, patch, sys) {
   }
 
   const rawConnMode = patch.connection_mode !== undefined ? patch.connection_mode : (existingRow.connection_mode || 'auto');
-  const effectiveConnectionMode = isWssReportConfigured(sys) ? rawConnMode : 'http';
+  // Persist the preference even when the global switch forces HTTP at runtime.
   const agentConfigResult = validateAgentConfigInput({
     collect_interval: patch.collect_interval !== undefined ? patch.collect_interval : (existingRow.collect_interval ?? 0),
     report_interval: patch.report_interval !== undefined ? patch.report_interval : (existingRow.report_interval ?? 60),
     wss_report_interval: patch.wss_report_interval !== undefined ? patch.wss_report_interval : (existingRow.wss_report_interval ?? 2),
     reset_day: patch.reset_day !== undefined ? patch.reset_day : (existingRow.reset_day ?? 1),
-    connection_mode: effectiveConnectionMode,
+    connection_mode: rawConnMode,
     ping_mode: patch.ping_mode !== undefined ? patch.ping_mode : (existingRow.ping_mode || 'tcp')
   });
   if (!agentConfigResult.valid) {

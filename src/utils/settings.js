@@ -697,6 +697,12 @@ export function isWssReportConfigured(settings = {}) {
   return normalizeBooleanSetting(settings?.wss_report_enabled) === 'true';
 }
 
+export function hasWssScheduleChange(settings, patch) {
+  if (patch.wss_report_enabled !== undefined && isWssReportConfigured(settings) !== isWssReportConfigured(patch)) return true;
+  return patch.wss_report_hours !== undefined &&
+    normalizeWssReportHours(settings?.wss_report_hours).join(',') !== normalizeWssReportHours(patch.wss_report_hours).join(',');
+}
+
 export function getWssReportScheduleState(settings = {}, now = Date.now()) {
   const date = now instanceof Date ? now : new Date(now);
   const safeDate = Number.isNaN(date.getTime()) ? new Date() : date;

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { serialize } from 'node:v8';
+import { subscriptionFrame, subscriptionGroups } from '../src/utils/liveSubscription.js';
 import { MetricsBroadcaster } from '../src/durable/MetricsBroadcaster.js';
 import { agentProtocolState } from '../src/utils/agentConfig.js';
 import { HISTORY_INSERT_COLUMNS } from '../src/utils/historyFields.js';
@@ -100,6 +101,30 @@ test('ten agents, overlapping viewers and cold close only change the demanded in
   assert.equal(agents[4].sent.at(-1).nextWssReportAfterMs, 60000);
   assert.equal(agents.flatMap(ws => ws.sent).length, 2);
   assert.equal((await health(obj)).subscribers, 0);
+});
+
+test('frontend subscription frames isolate detail demand, release on hide and resume after wake', async () => {
+  const target = agent('Node-4');
+  const other = agent('node-7');
+  const viewer = socket({ scope: 'all', pending: Date.now() + 10000 });
+  const { wake } = runtime([target, other, viewer]);
+  const send = msg => wake().webSocketMessage(viewer, JSON.stringify(msg));
+  const frame = subscriptionFrame('Node-4', ['node-7']);
+  await send(frame);
+  assert.deepEqual(viewer.deserializeAttachment().serverIds, ['Node-4']);
+  assert.equal(target.sent.at(-1).sampleNow, true);
+  await send({ type: 'unsubscribe', scope: frame.scope });
+  assert.equal(target.sent.at(-1).nextWssReportAfterMs, 60000);
+  await send(frame);
+  assert.equal(target.sent.at(-1).nextWssReportAfterMs, 2000);
+  assert.equal(other.sent.length, 0);
+  const groups = subscriptionGroups(Array.from({ length: 501 }, (_, i) => 'node-' + i));
+  assert.deepEqual(groups.map(ids => ids.length), [500, 1]);
+  await send(subscriptionFrame('all', groups[0]));
+  assert.equal(other.sent.at(-1).sampleNow, true);
+  await send({ type: 'subscribe', scope: 'all', serverIds: groups[1] });
+  assert.equal(other.sent.at(-1).sampleNow, false);
+  assert.equal(wake().sessions.hasDemand('node-500'), true);
 });
 
 test('health counts authenticated distinct hosts, pending peers, duplicates and legacy demand', async () => {

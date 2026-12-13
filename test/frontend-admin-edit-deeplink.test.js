@@ -108,6 +108,7 @@ test('useAdminEditDeepLink 在登录后加载完成服务器列表时自动打�
   }
 })
 
+import { useServerOperations } from '../src/frontend/views/admin/composables/useServerOperations.js'
 import { moveRow, submitBatch } from '../src/frontend/utils/batch.js'
 
 test('batch edits only selected fields and retries failed IDs without replaying successful writes', async () => {
@@ -124,6 +125,30 @@ test('batch edits only selected fields and retries failed IDs without replaying 
   assert.deepEqual(calls[0].fields, ['tags'])
   assert.deepEqual(calls[1].ids, ['b'])
   assert.ok(items.every(item => item.state === 'done'))
+})
+
+test('missing batch receipts stay unconfirmed and sorting rolls back on failed response', async () => {
+  const items = [{ id: 'a', state: 'pending' }]
+  const warning = await submitBatch(items, { tags: '' }, false, () => true,
+    async () => ({ data: { updated_count: 1, failed_count: 0, results: [] } }))
+  assert.ok(warning)
+  assert.equal(items[0].state, 'unknown')
+
+  const servers = ref([{ id: 'a' }, { id: 'b' }])
+  const alertMessage = ref('')
+  const replies = [{ success: true, changed_count: 0 }, { success: false }]
+  const operations = useServerOperations({
+    servers, alertMessage, context: () => 1,
+    adminApiForSite: async request => {
+      assert.equal(request.action, 'save_order')
+      return { data: replies.shift() }
+    }
+  })
+  await operations.moveServer(0, 1)
+  assert.match(operations.sortMessage.value, /0 台/)
+  await operations.moveServer(0, 1)
+  assert.deepEqual(servers.value.map(item => item.id), ['b', 'a'])
+  assert.match(alertMessage.value, /恢复/)
 })
 
 test('legacy fallback stops at authorization failure and leaves original ordering intact', async () => {

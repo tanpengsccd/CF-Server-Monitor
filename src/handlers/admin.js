@@ -5,7 +5,7 @@ import { routeSampleSnapshot } from '../utils/routeSamples.js';
 import { buildAuthCookie, buildClearAuthCookie, buildUaCookie, buildClearUaCookie, checkAuth, simpleAuthResponse, validateCredentials, generateToken, hasAppPasswordAccess } from '../middleware/auth.js';
 import { getLatestMetricsForAllServers } from '../database/schema.js';
 import { getAllServers, getServerDetail, clearServersListCache } from '../utils/cache.js';
-import { getWssReportScheduleState, clearAppearanceSettingsCache, isValidThemeOptions, isWssReportConfigured, isWssReportEnabled, normalizeAdminTheme, normalizeBooleanSetting, normalizeDefaultLanguage, normalizeDisplayMode, normalizeExpireNotificationTime, normalizeExpireReminder, normalizeFrontendWsTimeoutMinutes, normalizeLongHistoryPoints, normalizeNotificationLanguage, normalizeNotificationTemplate, normalizeNotificationTimezone, normalizeNotificationWebhookBody, normalizeNotificationWebhookFormat, normalizeNotificationWebhookHeaders, normalizeNotificationWebhookMethod, normalizePreferredTheme, normalizeResourceAlertRules, normalizeTgNotify, normalizeWssReportHours, saveSiteOptions, saveAppearanceOptions, saveThemeOptions, validateAdminTheme, validateAppPassword, validateUserAgent, SITE_FIELDS, APPEARANCE_FIELDS, IMPORTABLE_SITE_FIELDS, IMPORTABLE_APPEARANCE_FIELDS, loadSiteSettings, loadAppearanceOptions } from '../utils/settings.js';
+import { hasWssScheduleChange, getWssReportScheduleState, clearAppearanceSettingsCache, isValidThemeOptions, normalizeAdminTheme, normalizeBooleanSetting, normalizeDefaultLanguage, normalizeDisplayMode, normalizeExpireNotificationTime, normalizeExpireReminder, normalizeFrontendWsTimeoutMinutes, normalizeLongHistoryPoints, normalizeNotificationLanguage, normalizeNotificationTemplate, normalizeNotificationTimezone, normalizeNotificationWebhookBody, normalizeNotificationWebhookFormat, normalizeNotificationWebhookHeaders, normalizeNotificationWebhookMethod, normalizePreferredTheme, normalizeResourceAlertRules, normalizeTgNotify, normalizeWssReportHours, saveSiteOptions, saveAppearanceOptions, saveThemeOptions, validateAdminTheme, validateAppPassword, validateUserAgent, SITE_FIELDS, APPEARANCE_FIELDS, IMPORTABLE_SITE_FIELDS, IMPORTABLE_APPEARANCE_FIELDS, loadSiteSettings, loadAppearanceOptions } from '../utils/settings.js';
 import { mergeMetricsIntoServer } from '../utils/metrics.js';
 import { normalizePctOrNull, normalizeTrafficOveragePolicy } from '../utils/traffic.js';
 import { verifyTurnstileToken, hashPassword } from '../utils/common.js';
@@ -356,7 +356,11 @@ async function fetchCloudflareUsage(token, accountId, range) {
     startTime: range.startTime,
     endTime: range.endTime
   }, token);
-  const account = data.viewer?.accounts?.[0] || {};
+  const account = data?.viewer?.accounts?.[0] || {};
+  // Empty analytics groups mean zero. Missing groups cannot establish usage.
+  const d1 = Array.isArray(account.d1AnalyticsAdaptiveGroups);
+  const invocations = Array.isArray(account.durableObjectsInvocationsAdaptiveGroups);
+  const periodic = Array.isArray(account.durableObjectsPeriodicGroups);
   const groups = account.d1AnalyticsAdaptiveGroups || [];
   const usage = groups.reduce((total, group) => {
     total.rowsRead += Number(group.sum?.rowsRead || 0);
@@ -387,7 +391,14 @@ async function fetchCloudflareUsage(token, accountId, range) {
     durableObjectsRequestBillingRatio: DURABLE_OBJECTS_WEBSOCKET_MESSAGE_BILLING_RATIO,
     durableObjectsDuration,
     scope: {
-      account: { workersScriptFiltered: false, durableObjectsNamespaceFiltered: false, d1DatabaseFiltered: false },
+      account: {
+        workersScriptFiltered: false, durableObjectsNamespaceFiltered: false, d1DatabaseFiltered: false,
+        available: {
+          rowsRead: d1, rowsWritten: d1, workersRequests: Array.isArray(account.workersInvocationsAdaptive),
+          durableObjectsRequests: invocations && periodic, durableObjectsDuration: periodic,
+          invocations, periodic
+        }
+      },
       project: { workersRequests: null, durableObjectsRequests: null, durableObjectsDuration: null, rowsRead: null, rowsWritten: null }
     },
     raw: { ...usage, workersRequests, durableObjectsDuration, durableObjects: durableObjectsUsage.raw },
@@ -1251,17 +1262,15 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
       } catch (e) {
         console.error('[settings-save] 保存设置后补列失败:', e);
       }
-      const shouldCloseAgentWssReports = !isWssReportEnabled({ ...sys, ...siteOptions });
       // Keep existing states on rule edits so threshold increases can emit recovery notifications.
       // checkResourceAlerts prunes states for removed rules or servers on the next evaluation.
       if (hasResourceAlertRulesInput && !resourceAlertEnabled) {
         await clearResourceAlertState(env.DB);
       }
+      // Active schedule edits also need to reschedule the DO's next hour alarm.
+      const scheduleChanged = hasWssScheduleChange(sys, siteOptions);
       Object.assign(sys, shouldSaveAppearanceOptions ? appearanceOptions : {}, siteOptions);
-      if (shouldCloseAgentWssReports && (
-        settings.wss_report_enabled !== undefined ||
-        settings.wss_report_hours !== undefined
-      )) {
+      if (scheduleChanged) {
         scheduleAgentReportModeChanged(env, ctx);
       }
       return createSuccessResponse({

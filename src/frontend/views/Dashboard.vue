@@ -391,6 +391,7 @@ import ServerRingCard from '../components/ServerRingCard.vue'
 import Footer from '../components/Footer.vue'
 import OsIcon from '../components/OsIcon.vue'
 import LiveConnectionTimeoutModal from '../components/LiveConnectionTimeoutModal.vue'
+import { subscriptionGroups } from '../../utils/liveSubscription.js'
 import { fetchConfig, LAST_AGENT_VERSION, fetchServersAllWithProgress, formatBytes, createLiveSocket, getFlagRegionCode, isServerOnline, normalizeLiveSocketTimeoutMinutes } from '../utils/api.js'
 import { calcTrafficUsagePercent, getUsageColor } from '../composables/useServerCardData'
 import { getTitle, hasMultipleApiBases, getApiBases, getPublicAssetUrl } from '../utils/config'
@@ -1078,26 +1079,28 @@ const startLiveSocket = () => {
   stopLiveSockets()
   const bases = getApiBases()
   statuses.value = bases.map(() => ({ state: 'snapshot' }))
-  liveSockets = bases.map((source, i) => {
-    const ids = servers.value.filter(row => row.source === source).map(row => row.id)
-    if (!ids.length) return null
-    return createLiveSocket('all', {
+  liveSockets = bases.flatMap((source, i) => {
+    const groups = subscriptionGroups(servers.value.filter(row => row.source === source).map(row => String(row.id)))
+    const groupStates = groups.map(() => ({ state: 'snapshot' }))
+    return groups.map((ids, group) => createLiveSocket('all', {
       replay: false,
       timeoutMinutes: appConfig?.site_configs?.[i]?.frontend_ws_timeout_minutes ?? sysConfig.value.frontend_ws_timeout_minutes,
       onMessage: msg => queueLiveMessage(msg, { source }),
       onTimeout: () => { showLiveTimeoutModal.value = true },
       onStatus: status => {
-        const previous = statuses.value[i]
-        statuses.value[i] = status
+        const previous = groupStates[group]
+        groupStates[group] = status
+        statuses.value[i] = groupStates.find(item => !item.connected) || status
         if (disposed || !!previous?.connected === status.connected) return
         const at = status.connected ? null : Date.now()
-        for (const row of servers.value) {
-          if (row.source === source) row.snapshotAt = at
+        for (const id of ids) {
+          const row = index.get(serverKey({ source, id }))
+          if (row) row.snapshotAt = at
         }
         recomputeStats(Date.now())
       }
-    }, i, ids)
-  }).filter(Boolean)
+    }, i, ids))
+  })
 }
 
 const retry = async () => {

@@ -35,6 +35,7 @@
     <div class="batch-actions">
       <button class="btn" @click="toggleMode">{{ managing ? '结束操作' : '批量 / 排序' }}</button>
       <template v-if="managing">
+      <small v-if="sortMessage" role="status">{{ sortMessage }}</small>
       <small v-if="active">筛选中，清除筛选后可排序</small>
       <button @click="$emit('batch-edit')" class="btn btn-blue" :disabled="selectedServers.length === 0">✏️ {{ trans.batchEdit }}</button>
       <button @click="$emit('batch-delete')" class="btn btn-red" :disabled="!selectedServers.length">🗑 {{ trans.batchDelete }}</button>
@@ -88,6 +89,7 @@
                   </template>
                 </template>
               </ServerSummary>
+              <ProtocolStatus :server="server" />
             </td>
             <template v-if="!compact || expanded.has(server.id)">
             <td v-if="managing"
@@ -178,6 +180,7 @@
                 :class="[getAgentVersionClass(server.agent_version), { 'spec-copied': isSpecCopied(server, 'agent_version') }]"
                 @click.stop="emitCopySpec(server, 'agent_version', server.agent_version)"
               >{{ server.agent_version || '●' }}</span>
+              <ProtocolStatus v-if="!compact" :server="server" />
             </td>
             <td class="compact-duplicate">
               <span :style="{ color: server.is_online ? 'var(--accent-green)' : 'var(--accent-red)' }" class="font-bold">{{ (server.is_online ? '● ' + trans.online : '● ' + trans.offline).toUpperCase() }}</span>
@@ -209,6 +212,7 @@ import { behind } from '../../../utils/fleet.js'
 import { useCompactTable } from '../../../composables/useCompactTable.js'
 import { useFleet } from '../../../composables/useFleet.js'
 import FleetFilters from '../../../components/FleetFilters.vue'
+import ProtocolStatus from './ProtocolStatus.vue'
 import ServerSummary from '../../../components/ServerSummary.vue'
 import OsIcon from '../../../components/OsIcon.vue'
 import HelpTooltip from '../../../components/HelpTooltip.vue'
@@ -217,6 +221,7 @@ const props = defineProps({
   loading: Boolean,
   failed: Boolean,
   sorting: Boolean,
+  sortMessage: String,
   trans: { type: Object, required: true },
   servers: { type: Array, default: () => [] },
   selectedServers: { type: Array, default: () => [] },
