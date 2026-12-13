@@ -1,4 +1,4 @@
-import { computed } from 'vue'
+import { computed, inject } from 'vue'
 import { formatBytes, getFlagRegionCode, isServerOnline } from '../utils/api'
 import { getPublicAssetUrl } from '../utils/config'
 import { currentLang, useTranslation } from '../utils/i18n'
@@ -98,7 +98,9 @@ export const getUsageColor = (percent) => {
 export function useServerCardData(props) {
   const trans = useTranslation()
 
+  const clock = inject('dashboardClock', null)
   const currentTime = computed(() => {
+    if (clock) return clock.value
     const ts = Number(props.server.current_timestamp)
     if (Number.isFinite(ts) && ts > 0) {
       return ts < 10000000000 ? ts * 1000 : ts

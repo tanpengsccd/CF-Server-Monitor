@@ -21,7 +21,7 @@
       </div>
 
       <div class="modal-footer flex-justify-between">
-        <button type="button" class="btn" @click="$emit('close')">
+        <button type="button" class="btn" data-dismiss @click="$emit('close')">
           {{ trans.close }}
         </button>
         <button type="button" class="btn btn-primary" autofocus @click="$emit('continue')">
