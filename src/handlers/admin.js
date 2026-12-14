@@ -5,7 +5,7 @@ import { routeSampleSnapshot } from '../utils/routeSamples.js';
 import { buildAuthCookie, buildClearAuthCookie, buildUaCookie, buildClearUaCookie, checkAuth, simpleAuthResponse, validateCredentials, generateToken, hasAppPasswordAccess } from '../middleware/auth.js';
 import { getLatestMetricsForAllServers } from '../database/schema.js';
 import { getAllServers, getServerDetail, clearServersListCache } from '../utils/cache.js';
-import { hasWssScheduleChange, getWssReportScheduleState, clearAppearanceSettingsCache, isValidThemeOptions, normalizeAdminTheme, normalizeBooleanSetting, normalizeDefaultLanguage, normalizeDisplayMode, normalizeExpireNotificationTime, normalizeExpireReminder, normalizeFrontendWsTimeoutMinutes, normalizeLongHistoryPoints, normalizeNotificationLanguage, normalizeNotificationTemplate, normalizeNotificationTimezone, normalizeNotificationWebhookBody, normalizeNotificationWebhookFormat, normalizeNotificationWebhookHeaders, normalizeNotificationWebhookMethod, normalizePreferredTheme, normalizeResourceAlertRules, normalizeTgNotify, normalizeWssReportHours, saveSiteOptions, saveAppearanceOptions, saveThemeOptions, validateAdminTheme, validateAppPassword, validateUserAgent, SITE_FIELDS, APPEARANCE_FIELDS, IMPORTABLE_SITE_FIELDS, IMPORTABLE_APPEARANCE_FIELDS, loadSiteSettings, loadAppearanceOptions } from '../utils/settings.js';
+import { hasWssScheduleChange, getWssReportScheduleState, isValidThemeOptions, normalizeBooleanSetting, normalizeDefaultLanguage, normalizeExpireNotificationTime, normalizeExpireReminder, normalizeFrontendWsTimeoutMinutes, normalizeLongHistoryPoints, normalizeNotificationLanguage, normalizeNotificationTemplate, normalizeNotificationTimezone, normalizeNotificationWebhookBody, normalizeNotificationWebhookFormat, normalizeNotificationWebhookHeaders, normalizeNotificationWebhookMethod, normalizePreferredTheme, normalizeResourceAlertRules, normalizeTgNotify, normalizeWssReportHours, saveSiteOptions, saveAppearanceOptions, saveThemeOptions, validateAdminTheme, validateAppPassword, validateUserAgent, SITE_FIELDS, APPEARANCE_FIELDS, IMPORTABLE_SITE_FIELDS, IMPORTABLE_APPEARANCE_FIELDS, loadSiteSettings, loadAppearanceOptions } from '../utils/settings.js';
 import { mergeMetricsIntoServer } from '../utils/metrics.js';
 import { normalizePctOrNull, normalizeTrafficOveragePolicy } from '../utils/traffic.js';
 import { verifyTurnstileToken, hashPassword } from '../utils/common.js';
@@ -551,14 +551,14 @@ async function handleSaveThemeOptionsAction({ env, sys, data }) {
     return createBadRequestResponse('invalidThemeOptionsFormat');
   }
 
-  await saveThemeOptions(env.DB, themeOptions);
+  const saved = await saveThemeOptions(env.DB, themeOptions);
   if (sys) {
-    sys.theme_options = themeOptions;
+    sys.theme_options = saved;
   }
 
   return createSuccessResponse({
     success: true,
-    theme_options: themeOptions,
+    theme_options: saved,
     message: 'updateSuccess'
   });
 }
@@ -1022,11 +1022,11 @@ async function applyImportedSettings({ env, sys, settings }) {
   if (siteFields.length > 0) {
     await saveSiteOptions(env.DB, site.picked);
   }
-  if (appearanceFields.length > 0) {
-    await saveAppearanceOptions(env.DB, appearance.picked);
-  }
+  const savedAppearance = appearanceFields.length > 0
+    ? await saveAppearanceOptions(env.DB, appearance.picked)
+    : {};
   if (sys) {
-    Object.assign(sys, appearance.picked, site.picked);
+    Object.assign(sys, savedAppearance, site.picked);
   }
 
   return {
@@ -1146,10 +1146,10 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
       }
 
       const shouldSaveAppearanceOptions = hasAppearanceInput(settings);
-      const appearanceOptions = {};
+      let savedAppearance = {};
 
       if (shouldSaveAppearanceOptions) {
-        const existingAppearance = await loadAppearanceOptions(env.DB);
+        const appearanceOptions = {};
         const nestedAppearanceOptions = settings.appearance_options || {};
         for (const field of APPEARANCE_FIELDS) {
           const value = field === 'theme_options' ? nestedAppearanceOptions.theme_options : settings[field];
@@ -1159,8 +1159,6 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
               appearanceOptions[field] = sanitizeCspDomains(value);
             } else if (field === 'csp_frame_ancestors' || field === 'csp_admin_frame_ancestors') {
               appearanceOptions[field] = sanitizeFrameAncestorDomains(value);
-            } else if (field === 'display_mode') {
-              appearanceOptions[field] = normalizeDisplayMode(value);
             } else if (field === 'preferred_theme') {
               appearanceOptions[field] = normalizePreferredTheme(value);
             } else if (field === 'default_language') {
@@ -1181,19 +1179,7 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
             }
           }
         }
-        if (appearanceOptions.admin_theme === undefined) {
-          appearanceOptions.admin_theme = normalizeAdminTheme(existingAppearance?.admin_theme);
-        }
-        if (appearanceOptions.csp_frame_ancestors === undefined && existingAppearance?.csp_frame_ancestors) {
-          appearanceOptions.csp_frame_ancestors = sanitizeFrameAncestorDomains(existingAppearance.csp_frame_ancestors);
-        }
-        if (appearanceOptions.csp_admin_frame_ancestors === undefined && existingAppearance?.csp_admin_frame_ancestors) {
-          appearanceOptions.csp_admin_frame_ancestors = sanitizeFrameAncestorDomains(existingAppearance.csp_admin_frame_ancestors);
-        }
-        await env.DB.prepare(
-          'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
-        ).bind('appearance_options', JSON.stringify(appearanceOptions)).run();
-        clearAppearanceSettingsCache();
+        savedAppearance = await saveAppearanceOptions(env.DB, appearanceOptions);
       }
 
       const siteOptions = {};
@@ -1269,7 +1255,7 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
       }
       // Active schedule edits also need to reschedule the DO's next hour alarm.
       const scheduleChanged = hasWssScheduleChange(sys, siteOptions);
-      Object.assign(sys, shouldSaveAppearanceOptions ? appearanceOptions : {}, siteOptions);
+      Object.assign(sys, savedAppearance, siteOptions);
       if (scheduleChanged) {
         scheduleAgentReportModeChanged(env, ctx);
       }

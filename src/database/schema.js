@@ -1,6 +1,6 @@
 import { getAllServers, getLatestMetricsCache, setLatestMetricsCache, getMetricsHistoryCache, setMetricsHistoryCache, getCacheDuration, clearAllCaches } from '../utils/cache.js';
 import { saveSiteOptions, debug, normalizeLongHistoryPoints, DEFAULT_LONG_HISTORY_POINTS } from '../utils/settings.js';
-import { attachDiskMetricsObject, flattenDiskMetrics, isDisabledProbeMetric, normalizeProbeMetricRow } from '../utils/metrics.js';
+import { attachDiskMetricsObject, flattenDiskMetrics, coerceProbeValue, normalizeProbeMetricRow } from '../utils/metrics.js';
 import { ensureServerOptimization, buildHistoryId, getServerHistoryInfo, getHistoryIdRange } from './indexOptimization.js';
 import { addHistoryColumns } from './updateDatabase.js';
 import {
@@ -332,16 +332,11 @@ export async function getMetricsHistory(
 }
 
 function normalizeLatencyHistoryValue(value, metricType) {
-  if (isDisabledProbeMetric(value)) return false;
-  if (value === null || value === undefined || value === '') return null;
-
-  const number = Number(value);
-  if (!Number.isFinite(number)) return null;
-
-  if (metricType === 'loss') {
-    return Math.max(0, Math.min(100, Math.round(number)));
-  }
-  return number > 0 ? Math.round(number) : null;
+  const number = coerceProbeValue(value);
+  if (typeof number !== 'number') return number ?? null;
+  // 0 ms 保留为诊断值，不能截断正小数或把它转成超时。0% 是有效丢包率。
+  if (number < 0 || (metricType === 'loss' && number > 100)) return null;
+  return number;
 }
 
 function buildLatencyHistoryPoint(row, metricType, { includeEmpty = false } = {}) {
@@ -396,7 +391,6 @@ function normalizeDashboardLatencyWindow(sampleRows, { queryStart, intervalMs, p
 
     return {
       ...sample,
-      sample_timestamp: Number(sample.timestamp),
       timestamp: bucketTimestamp
     };
   });
@@ -596,20 +590,12 @@ export async function saveMetricsHistory(db, serverId, historyPartitionId, metri
     ? (rawTimestamp < 10000000000 ? rawTimestamp * 1000 : rawTimestamp)
     : Date.now();
 
-  const DISABLED_PROBE_VALUE = 'false';
-
-  const parsePing = (val) => {
-    if (isDisabledProbeMetric(val)) return DISABLED_PROBE_VALUE;
-    const num = parseInt(val);
-    return (num > 0) ? num : null;
+  const toProbeColumn = (value, type) => {
+    const normalized = normalizeLatencyHistoryValue(value, type);
+    return normalized === false ? 'false' : normalized;
   };
-
-  const parseLoss = (val) => {
-    if (isDisabledProbeMetric(val)) return DISABLED_PROBE_VALUE;
-    const num = parseInt(val);
-    if (Number.isNaN(num)) return null;
-    return Math.max(0, Math.min(100, num));
-  };
+  const parsePing = value => toProbeColumn(value, 'ping');
+  const parseLoss = value => toProbeColumn(value, 'loss');
 
   const insertHistoryRow = async () => {
     const diskMetrics = flattenDiskMetrics(metrics);

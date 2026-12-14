@@ -2,7 +2,7 @@ import { checkAuth, hasAppPasswordAccess, simpleAuthResponse } from '../middlewa
 import { getDashboardLatencyHistory, getLatestMetrics, getLatestMetricsForAllServers } from '../database/schema.js';
 import { getAllServers, getServerDetail } from '../utils/cache.js';
 import { mergeMetricsIntoServer, coerceNumericMetricFields } from '../utils/metrics.js';
-import { normalizeLongHistoryPoints } from '../utils/settings.js';
+import { normalizeBooleanSetting, normalizeDisplayMode, normalizeLongHistoryPoints } from '../utils/settings.js';
 import { createSuccessResponse, createBadRequestResponse, createNotFoundResponse } from '../utils/errors.js';
 import {
   cacheLatestReportUpdate,
@@ -18,7 +18,34 @@ import {
 
 const PROBE_FIELDS = ['ct', 'cu', 'cm', 'bd', 'node_1', 'node_2', 'node_3', 'node_4'];
 
-// REST 接口中，丢包值为 null 表示该探针没有可用样本；此时隐藏对应的延迟和丢包字段。
+// 仅投影公开展示项，不能把整个外观配置或第三方主题选项带入仪表盘。
+function buildPublicDisplayConfig(sys) {
+  const rawCount = sys.theme_options?.three_net_panel_count;
+  const count = typeof rawCount === 'string' && rawCount.trim() ? Number(rawCount) : rawCount;
+  return {
+    show_price: normalizeBooleanSetting(sys.show_price) === 'true',
+    show_expire: normalizeBooleanSetting(sys.show_expire) === 'true',
+    show_tf: normalizeBooleanSetting(sys.show_tf) === 'true',
+    show_three_net_details: normalizeBooleanSetting(sys.show_three_net_details) === 'true',
+    custom_ct_name: sys.custom_ct_name || '电信',
+    custom_cu_name: sys.custom_cu_name || '联通',
+    custom_cm_name: sys.custom_cm_name || '移动',
+    custom_bd_name: sys.custom_bd_name || 'BGP',
+    node_1_name: sys.node_1_name || 'Node 1',
+    node_2_name: sys.node_2_name || 'Node 2',
+    node_3_name: sys.node_3_name || 'Node 3',
+    node_4_name: sys.node_4_name || 'Node 4',
+    display_mode: normalizeDisplayMode(sys.display_mode),
+    three_net_panel_count: Number.isInteger(count) && count >= 0 && count <= 8 ? count : 3,
+    long_history_points: Number(normalizeLongHistoryPoints(sys.long_history_points)),
+    latency_window: {
+      points: DASHBOARD_LATENCY_WINDOW_POINTS,
+      hours: DASHBOARD_LATENCY_WINDOW_HOURS
+    }
+  };
+}
+
+// 仅 /api/history/all 沿用原有裁剪。列表和单机都保留当前测量的原始配对，包括双 null。
 export function omitNullLossProbeFields(item) {
   if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
   const result = { ...item };
@@ -221,11 +248,9 @@ export async function handleServerAPI(request, env, sys) {
   ]);
   mergeMetricsIntoServer(server, latestMetrics);
   server.latestReportUpdates = realtimeState.latestReportUpdates;
-  server.sysConfig = {
-    long_history_points: Number(normalizeLongHistoryPoints(sys.long_history_points))
-  };
+  server.sysConfig = buildPublicDisplayConfig(sys);
   
-  return createSuccessResponse(omitNullLossProbeFields(withoutPrivateServerFields(server, { includeRealIp: isLoggedIn })));
+  return createSuccessResponse(withoutPrivateServerFields(server, { includeRealIp: isLoggedIn }));
 }
 
 export async function handleServersAPI(request, env, sys) {
@@ -238,13 +263,13 @@ export async function handleServersAPI(request, env, sys) {
   markFrontendRealtimeActive();
   
   const results = (await getAllServers(env.DB, canViewPrivate)).map(s => withoutPrivateServerFields(s, { includeRealIp: isLoggedIn }));
-  const shouldIncludeLatencyHistory = sys.show_three_net_details === 'true';
+  const sysConfig = buildPublicDisplayConfig(sys);
   
   const serverIds = results.map(server => server.id).filter(Boolean);
   const [latestMetricsMap, realtimeState, latencyHistory] = await Promise.all([
     getLatestMetricsForAllServers(env.DB),
     getRealtimeStateForServers(env, serverIds),
-    shouldIncludeLatencyHistory
+    sysConfig.show_three_net_details
       ? getDashboardLatencyHistory(env.DB, results)
       : Promise.resolve(new Map())
   ]);
@@ -296,25 +321,7 @@ export async function handleServersAPI(request, env, sys) {
       globalNetRx
     },
     regionStats,
-    sysConfig: {
-      show_price: sys.show_price === 'true',
-      show_expire: sys.show_expire === 'true',
-      show_tf: sys.show_tf === 'true',
-      show_three_net_details: sys.show_three_net_details === 'true',
-      custom_ct_name: sys.custom_ct_name || '电信',
-      custom_cu_name: sys.custom_cu_name || '联通',
-      custom_cm_name: sys.custom_cm_name || '移动',
-      custom_bd_name: sys.custom_bd_name || 'BGP',
-      node_1_name: sys.node_1_name || 'Node 1',
-      node_2_name: sys.node_2_name || 'Node 2',
-      node_3_name: sys.node_3_name || 'Node 3',
-      node_4_name: sys.node_4_name || 'Node 4',
-      display_mode: sys.display_mode || 'bar',
-      latency_window: {
-        points: DASHBOARD_LATENCY_WINDOW_POINTS,
-        hours: DASHBOARD_LATENCY_WINDOW_HOURS
-      }
-    }
+    sysConfig
   };
 
   return createSuccessResponse(data);

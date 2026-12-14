@@ -432,16 +432,15 @@ async function dispatch(request, env, ctx, url) {
           return createBadRequestResponse('invalidThemeOptionsFormat');
         }
 
-        await saveThemeOptions(env.DB, themeOptions);
-        sys.theme_options = themeOptions;
+        const saved = await saveThemeOptions(env.DB, themeOptions);
         return createSuccessResponse({
           success: true,
-          theme_options: themeOptions,
+          theme_options: saved,
           message: 'updateSuccess'
         });
       }},
       { method: 'GET', path: '/api/server', handler: async () => {
-        await ensureSiteSettings();
+        await ensureFullSettings();
         return handleServerAPI(request, env, sys);
       }},
       { method: 'GET', path: '/api/servers', handler: async () => {

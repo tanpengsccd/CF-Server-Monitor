@@ -383,7 +383,7 @@ CORS_ALLOWED_ORIGINS=https://status.example.com,https://admin.example.com
 | `udp_conn`       | string\|number | -   | 是  | UDP 套接字数                                    |
 | `ip_v4`          | string\|number | -   | 是  | 公网 IPv4 地址；`0` 表示不可达；兼容旧探针 `1` 表示可达但未上报地址 |
 | `ip_v6`          | string\|number | -   | 是  | 公网 IPv6 地址；`0` 表示不可达；兼容旧探针 `1` 表示可达但未上报地址 |
-| `ping_ct`        | string\|number\|false\|null | ms  | 否  | 电信节点延时(ms)：`false` / `"false"` 表示未配置/未上报/未取样（前端不显示）；`null` 表示该轮探测全部超时/未取到有效 RTT（前端显示 Timeout）；正数才是有效 RTT |
+| `ping_ct`        | string\|number\|false\|null | ms  | 否  | 电信节点延时，正数含小数为有效 RTT。`false` / `"false"` 表示未启用或未取样，`null` 需结合丢包字段判断，见下表 |
 | `ping_cu`        | string\|number\|false\|null | ms  | 否  | 联通节点延时，语义同 `ping_ct`                   |
 | `ping_cm`        | string\|number\|false\|null | ms  | 否  | 移动节点延时，语义同 `ping_ct`                   |
 | `ping_bd`        | string\|number\|false\|null | ms  | 否  | BGP 节点延时，语义同 `ping_ct`                  |
@@ -391,16 +391,27 @@ CORS_ALLOWED_ORIGINS=https://status.example.com,https://admin.example.com
 | `ping_node_2`    | string\|number\|false\|null | ms  | 否  | 自定义节点 2 延时，语义同 `ping_ct`              |
 | `ping_node_3`    | string\|number\|false\|null | ms  | 否  | 自定义节点 3 延时，语义同 `ping_ct`              |
 | `ping_node_4`    | string\|number\|false\|null | ms  | 否  | 自定义节点 4 延时，语义同 `ping_ct`              |
-| `loss_ct`        | string\|number\|false|null | %   | 否  | 电信丢包率(%)：`false` / `"false"` 表示未配置/未上报/未取样；`100` 与对应 `ping_*` 的 `null` 同时出现表示该轮全超时；`0` 是有效值 |
-| `loss_cu`        | string\|number\|false|null | %   | 否  | 联通丢包率，语义同 `loss_ct`                    |
-| `loss_cm`        | string\|number\|false|null | %   | 否  | 移动丢包率，语义同 `loss_ct`                    |
-| `loss_bd`        | string\|number\|false|null | %   | 否  | BGP 丢包率，语义同 `loss_ct`                   |
-| `loss_node_1`    | string\|number\|false|null | %   | 否  | 自定义节点 1 丢包率，语义同 `loss_ct`           |
-| `loss_node_2`    | string\|number\|false|null | %   | 否  | 自定义节点 2 丢包率，语义同 `loss_ct`           |
-| `loss_node_3`    | string\|number\|false|null | %   | 否  | 自定义节点 3 丢包率，语义同 `loss_ct`           |
-| `loss_node_4`    | string\|number\|false|null | %   | 否  | 自定义节点 4 丢包率，语义同 `loss_ct`           |
+| `loss_ct`        | string\|number\|false\|null | %   | 否  | 电信丢包率(%)：`false` / `"false"` 表示未配置/未上报/未取样；`100` 与对应 `ping_*` 的 `null` 同时出现表示该轮全超时；`0` 是有效值 |
+| `loss_cu`        | string\|number\|false\|null | %   | 否  | 联通丢包率，语义同 `loss_ct`                    |
+| `loss_cm`        | string\|number\|false\|null | %   | 否  | 移动丢包率，语义同 `loss_ct`                    |
+| `loss_bd`        | string\|number\|false\|null | %   | 否  | BGP 丢包率，语义同 `loss_ct`                   |
+| `loss_node_1`    | string\|number\|false\|null | %   | 否  | 自定义节点 1 丢包率，语义同 `loss_ct`           |
+| `loss_node_2`    | string\|number\|false\|null | %   | 否  | 自定义节点 2 丢包率，语义同 `loss_ct`           |
+| `loss_node_3`    | string\|number\|false\|null | %   | 否  | 自定义节点 3 丢包率，语义同 `loss_ct`           |
+| `loss_node_4`    | string\|number\|false\|null | %   | 否  | 自定义节点 4 丢包率，语义同 `loss_ct`           |
 
-> **Ping/丢包取值约定（2026-09-07 修订）**：WebSocket 采样不携带探针字段时字段直接缺失（`undefined`）；REST `/api/server`、`/api/history/all` 因历史表列固定，统一把“未配置/未上报/未取样”归为 `false`，前端遇 `false` 或字段缺失均不显示。`null` 只用于表示该轮明确探测超时/未取到有效 RTT，前端按 “Timeout/超时” 展示。
+**Ping / 丢包取值约定**（八条线路通用）
+
+| 同一采样、同一线路的值 | 含义 |
+| --- | --- |
+| 字段缺失或空串 | 没有该指标的新样本。WebSocket 增量缺字段时不刷新该指标的采样时间。 |
+| `false` 或 `"false"` | 未启用或未取样，输出为布尔 `false`。 |
+| `ping: null` 且 `loss: 100` | 该轮全超时。实时样本仅显式上报 `ping: null`、未带丢包字段时，可按超时展示，丢包率仍未知。 |
+| `ping: null` 且 `loss: null` | 无可确认的样本，不计为超时或整机离线。 |
+| `ping > 0` 且 `loss: null` | RTT 有效，丢包率缺测。 |
+| 数值或数字字符串 | 丢包率 `0`–`100` 有效，包括 `0` 和小数。正 RTT 如 `0.6` ms 保留精度，RTT 为 `0` 时仅作诊断值，不计为有效 RTT 或超时。 |
+
+`/api/servers` 与 `/api/server` 保留相同的当前探测字段，包括双 `null`。D1 固定列可能将缺报存为 `null`，无法还原所有实时字段的存在性。独立历史接口 `/api/history/all` 沿用旧规则，若结果行含 `loss_*=null`，省略该线路的延迟和丢包字段。
 
 **Response**
 
@@ -593,7 +604,7 @@ CORS_ALLOWED_ORIGINS=https://status.example.com,https://admin.example.com
 | `theme_options`      | object       | 第三方主题自定义配置；未配置时为空对象，匿名请求也会返回 |
 | `frontend_ws_timeout_minutes` | number | 前端实时订阅连接超时分钟数，范围 `0`-`1440`；默认 `0` 表示不超时 |
 | `long_history_points` | number      | 长历史查询返回的采样点数，后台可选 `60`、`120`、`180`、`240` |
-| `latency_window` | object      | `/api/servers` 的 `servers[].ping` / `servers[].loss` 窗口参数；`points` 为最多真实点数，`hours` 为回看小时数 |
+| `latency_window` | object      | `/api/servers` 的 `servers[].ping` / `servers[].loss` 窗口参数；`points` 为时间槽数（20），`hours` 为回看小时数（2） |
 
 > ~~`X-Turnstile-Token` 携带且验证成功时，响应头会同步设置 `X-Turnstile-Verified`。~~ **2026-07-26 修订**：当前前端从响应体的 `turnstile_verified` 保存凭证；响应 Header 尚未实际写入。
 
@@ -625,7 +636,8 @@ CORS_ALLOWED_ORIGINS=https://status.example.com,https://admin.example.com
 
 - `theme_options` 必须是非数组对象；传数组、字符串、`null` 会返回 `400 invalidThemeOptionsFormat`。
 - 只更新 `settings` 表中 `appearance_options.theme_options`，保留 `appearance_options` 内其他字段，不写入或重写 `site_options`。
-- 读取端仍使用 `/api/config` 返回的 `theme_options`。
+- 按 JSON Merge Patch 递归合并对象。未传键保留，数组整体替换，`false`、`0` 原样保存。`{"theme_options":{"accent":null}}` 仅删除 `accent`，空对象不会清空已有配置。
+- 成功响应返回合并后的完整 `theme_options`，可通过 `/api/config` 回读。
 
 **Response 200**
 
@@ -691,7 +703,18 @@ CORS_ALLOWED_ORIGINS=https://status.example.com,https://admin.example.com
     "show_expire": true,
     "show_tf": true,
     "show_three_net_details": true,
-    "display_mode": "bar"
+    "custom_ct_name": "电信",
+    "custom_cu_name": "联通",
+    "custom_cm_name": "移动",
+    "custom_bd_name": "BGP",
+    "node_1_name": "Node 1",
+    "node_2_name": "Node 2",
+    "node_3_name": "Node 3",
+    "node_4_name": "Node 4",
+    "display_mode": "bar",
+    "three_net_panel_count": 3,
+    "long_history_points": 120,
+    "latency_window": { "points": 20, "hours": 2 }
   }
 }
 ```
@@ -702,9 +725,15 @@ CORS_ALLOWED_ORIGINS=https://status.example.com,https://admin.example.com
 | `latestReportUpdates` | 每台服务器最近一次批量上报的采样回放数据，用于新页面连续回放；来自 Worker/DO 内存状态，保留约 5 分钟，进程重启或 DO 回收后允许为空。REST 响应中的样本统一为 `{ ts, data }`，`data` 按探针批量采样包透传；内置探针默认只在普通采样点上报 `cpu`、`ram_total`、`ram_used`、`swap_total`、`swap_used`、`net_in_speed`、`net_out_speed` |
 | `stats`       | 聚合统计：在线阈值 300 秒（5 分钟无上报视为离线）                                          |
 | `regionStats` | 按 ISO 区域码（大写）统计的服务器数                                                  |
-| `sysConfig`   | 当前站点开关：`show_price`、`show_expire`、`show_tf`、`show_three_net_details`、`display_mode`。主题配置请从 `/api/config` 的 `theme_options` 读取。~~旧版示例中的 `site_title` 不在该对象内。~~（2026-07-26 修订） |
+| `sysConfig`   | 与 `/api/server` 相同的公开展示配置。含四个布尔开关、八条线路名、`display_mode`（`bar` / `ring` / `table`）、`three_net_panel_count`（取自同名主题键，整数 0–8，默认 3，0 隐藏首页面板）、`long_history_points` 和 `latency_window`。展示开关不控制数据访问权限，完整主题配置从 `/api/config` 读取。 |
 
-> `/api/servers` 的 `latestReportUpdates` 每次请求都会读取 DO 实时状态，并与当前 Worker isolate 内约 5 分钟的最近上报回放合并。`servers[].ping` / `servers[].loss` 只在 `sysConfig.show_three_net_details === true` 时从 D1 最近 2 小时历史抽样返回，最多 20 个真实样本点；主题可从 `/api/config.latency_window` 读取这两个窗口参数。抽样结果在当前 Worker isolate 内缓存约 5 分钟；关闭三网详情时返回空数组且不触发这部分 D1 查询。抽样点保留真实上报时间，不做固定时间戳对齐，也不会用最近点补齐缺口。
+`latestReportUpdates` 每次请求都会读取 DO 实时状态，并与当前 Worker isolate 内约 5 分钟的最近上报回放合并。
+
+**首页延迟窗口**（`servers[].ping` / `servers[].loss`）
+
+- 仅 `sysConfig.show_three_net_details === true` 时查询首页历史。关闭时两数组为空，当前单点值仍可返回，独立详情历史查询不受影响。
+- 窗口参数见 `sysConfig.latency_window` 或 `/api/config` 的 `latency_window`。正常查询把最近 2 小时分为 20 个约 6 分钟的时间槽，按时间升序排列，每槽从 D1 倒序取一条记录。结果在 Worker isolate 内按服务器缓存约 5 分钟。无历史分区或查询失败时可能返回空数组。
+- 两数组按 `ts` 配对。**`ts` 是桶起点的毫秒时间戳**，不能当作精确上报时刻。槽内线路键为 `ct`、`cu`、`cm`、`bd`、`node_1` 至 `node_4`，取值遵循 §1.1 的探测约定。空槽只有 `{"ts":1737638400000}`，不补最近值，不计入均值或超时率分母。
 
 ***
 
@@ -804,12 +833,29 @@ CORS_ALLOWED_ORIGINS=https://status.example.com,https://admin.example.com
       ]
     }
   ],
-  "sysConfig": { "long_history_points": 120 }
+  "sysConfig": {
+    "show_price": true,
+    "show_expire": true,
+    "show_tf": true,
+    "show_three_net_details": true,
+    "custom_ct_name": "电信",
+    "custom_cu_name": "联通",
+    "custom_cm_name": "移动",
+    "custom_bd_name": "BGP",
+    "node_1_name": "Node 1",
+    "node_2_name": "Node 2",
+    "node_3_name": "Node 3",
+    "node_4_name": "Node 4",
+    "display_mode": "bar",
+    "three_net_panel_count": 3,
+    "long_history_points": 120,
+    "latency_window": { "points": 20, "hours": 2 }
+  }
 }
 ```
 
 > `last_updated` 来自最新指标；`timestamp` 是服务器配置记录的创建/导入时间字段，普通编辑不会刷新它。~~两者都表示最近上报时间。~~（2026-07-26 修订）
-> `/api/server` 详情接口不返回新增的 `ping` / `loss` 窗口数组；详情页仍可使用 `ping_ct` / `ping_cu` / `ping_cm` / `ping_bd` 与 `loss_ct` / `loss_cu` / `loss_cm` / `loss_bd` 当前单点值。`latestReportUpdates` 与 `/api/servers` 同名字段形状一致，仅包含当前服务器最近一次批量上报的采样回放包；用于详情页打开时连续回放。REST 样本统一为 `{ ts, data }`，`data` 按探针采样包透传。回放状态保留约 5 分钟，Worker/DO 重启后允许为空数组。
+> `sysConfig` 与 §2.2 的列表响应一致。`/api/server` 详情接口不返回 `ping` / `loss` 窗口数组；详情页仍可使用 `ping_ct` / `ping_cu` / `ping_cm` / `ping_bd` 与 `loss_ct` / `loss_cu` / `loss_cm` / `loss_bd` 当前单点值。`latestReportUpdates` 与 `/api/servers` 同名字段形状一致，仅包含当前服务器最近一次批量上报的采样回放包；用于详情页打开时连续回放。REST 样本统一为 `{ ts, data }`，`data` 按探针采样包透传。回放状态保留约 5 分钟，Worker/DO 重启后允许为空数组。
 
 **失败返回**：
 
@@ -1409,7 +1455,7 @@ Header：`X-Turnstile-Token: <token>`（当 `site_options.turnstile_enabled` 或
 **字段分类**：
 
 - `APPEARANCE_FIELDS`（写入 `appearance_options` JSON）：`site_title`、`custom_bg`、`custom_bg_mobile`、`favicon`、`custom_head`、`custom_script`、`csp_static`、`csp_api`、`display_mode`、`preferred_theme`、`default_language`、`theme_options`
-- `SITE_FIELDS`（写入 `site_options` JSON）：`auto_discovery`（站点级自动发现开关，`'true'|'false'`，默认 `'false'`，详见 [§1.1](#11-post-update---指标上报agent-入口)）、`is_public`、`show_price`、`show_expire`、`show_tf`、`wss_report_enabled`、`wss_report_hours`、`frontend_ws_timeout_minutes`、`long_history_points`、通知、Turnstile、账号、Cloudflare、Ping 节点及其显示名称（`custom_ct_name`、`custom_cu_name`、`custom_cm_name`、`custom_bd_name`）、`expire_reminder`、`notification_timezone`、`expire_notification_time`、`theme_url`、历史优化字段等站点级配置。`wss_report_hours` 是允许 Agent WSS 上报的 UTC 小时数组（`0-23`）；缺失时默认全天，空数组表示所有时段均关闭
+- `SITE_FIELDS`（写入 `site_options` JSON）：`auto_discovery`（站点级自动发现开关，`'true'|'false'`，默认 `'false'`，详见 [§1.1](#11-post-update---指标上报agent-入口)）、`is_public`、`show_price`、`show_expire`、`show_tf`、`show_three_net_details`、`wss_report_enabled`、`wss_report_hours`、`frontend_ws_timeout_minutes`、`long_history_points`、通知、Turnstile、账号、Cloudflare、Ping 节点及其显示名称（`custom_ct_name`、`custom_cu_name`、`custom_cm_name`、`custom_bd_name`）、`expire_reminder`、`notification_timezone`、`expire_notification_time`、`theme_url`、历史优化字段等站点级配置。`wss_report_hours` 是允许 Agent WSS 上报的 UTC 小时数组（`0-23`）；缺失时默认全天，空数组表示所有时段均关闭
 - 任何未列出的字段会被忽略
 
 **特殊处理**：
@@ -1424,7 +1470,7 @@ Header：`X-Turnstile-Token: <token>`（当 `site_options.turnstile_enabled` 或
 - `appearance_options` / `theme_options`：必须是非数组对象；`display_mode` 规范为 `bar` / `ring` / `table`；`preferred_theme` 规范为 `auto` / `dark` / `light`，默认 `auto`；`default_language` 规范为 `auto` / `zh` / `en`，默认 `auto`
 - `frontend_ws_timeout_minutes`：规范为 `0`-`1440` 的整数分钟；缺失或非法值回退为 `0`，即前端连接不超时
 - `csp_static` / `csp_api`：逗号分隔，只保留不带凭据、路径、查询或 fragment 的 HTTPS origin，非法项会被静默过滤
-- 外观设置不是字段级合并：请求中只要出现任一外观字段或 `appearance_options`，后端就会用本次提供的外观字段重写整个 `appearance_options` JSON；部分更新时应先读取并回传完整外观对象
+- 外观设置只更新请求中提供的字段。`settings.appearance_options.theme_options` 采用 §2.1.1 的按键合并规则。`settings.display_mode` 兼容旧值 `list`（映射为 `table`），省略或传入 `card` 等非协议值时保留原模式。
 - 第三方主题如只需更新 `theme_options`，应使用 `POST /api/theme_options` 或 `action: save_theme_options`；这些接口不会影响其他 settings
 - `jwt_secret` 不在保存阶段校验长度；只有长度至少 32 的值会用于签名，空值或短值在下一次加载设置时会被新生成并持久化的随机密钥替换
 
@@ -1521,7 +1567,8 @@ Header：`X-Turnstile-Token: <token>`（当 `site_options.turnstile_enabled` 或
 - `theme_options` 必须是非数组对象；传数组、字符串、`null` 会返回 `400 invalidThemeOptionsFormat`。
 - 只更新 `settings` 表中 `appearance_options.theme_options`，保留 `appearance_options` 内其他字段，不写入或重写 `site_options`。
 - 推荐第三方主题直接调用 `POST /api/theme_options`；该 action 用于兼容 `/admin/api` action 路由体系。
-- 读取端仍使用 `/api/config` 返回的 `theme_options`。
+- 按 JSON Merge Patch 递归合并对象。未传键保留，数组整体替换，`false`、`0` 原样保存。`{"theme_options":{"accent":null}}` 仅删除 `accent`，空对象不会清空已有配置。
+- 成功响应返回合并后的完整 `theme_options`，可通过 `/api/config` 回读。
 
 **Response 200**
 
@@ -1926,9 +1973,9 @@ UUID 缺失或格式非法时返回 `400 { "error": "invalidServerId", "code": 4
 | `processes`                                   | number             | 进程数                       |
 | `tcp_conn`                                    | number             | TCP 连接数                   |
 | `udp_conn`                                    | number             | UDP 套接字数                  |
-| `ping_ct` / `ping_cu` / `ping_cm` / `ping_bd` / `ping_node_1` 至 `ping_node_4` | number\|null\|false | 各运营商及自定义节点延时 (ms)；`false` 表示未配置/未上报/未取样（不显示），`null` 表示该轮超时/未取到有效 RTT（显示 Timeout） |
+| `ping_ct` / `ping_cu` / `ping_cm` / `ping_bd` / `ping_node_1` 至 `ping_node_4` | number\|null\|false | 各线路延时 (ms)，正数有效。`false` 表示未启用或未取样，`null` 需结合丢包判断，双 `null` 表示无样本，详见 §1.1 |
 | `loss_ct` / `loss_cu` / `loss_cm` / `loss_bd` / `loss_node_1` 至 `loss_node_4` | number\|null\|false | 各运营商及自定义节点丢包率 (%)；`false` 表示未配置/未上报/未取样（不显示），`null` 表示没有丢包样本，`0`–`100` 是有效值，`100` 配合对应 `ping_*` 的 `null` 表示全超时 |
-| `ping` / `loss`                               | array              | 仅 `/api/servers` 的 `servers[]` 列表项返回，`/api/server` 详情接口不返回；后台开启三网详情时，从 D1 最近 2 小时历史按时间范围抽样最多 20 个真实样本点，当前 Worker isolate 内缓存约 5 分钟；关闭三网详情时为空数组且不触发这部分 D1 查询。点格式为 `{ ts, ct, cu, cm, bd }`，`ct/cu/cm/bd` 分别对应电信、联通、移动、BGP。`ts` 为真实上报时间，不强制等差对齐，也不会用最近点补齐缺口 |
+| `ping` / `loss`                               | array              | 仅列表项返回。开启首页三网详情后通常为 2 小时、20 槽，`ts` 为桶起点，空槽仅有 `ts`。详见 §2.2。 |
 | `ram_total` / `ram_used`                      | number             | MB                        |
 | `swap_total` / `swap_used`                    | number             | MB                        |
 | `disk_total` / `disk_used`                    | number             | MB                        |
@@ -1946,7 +1993,7 @@ UUID 缺失或格式非法时返回 `400 { "error": "invalidServerId", "code": 4
 | `boot_time`                                   | string             | 启动时间（毫秒）                  |
 | `last_updated`                                | number             | 最新指标记录的 `timestamp`（毫秒） |
 | `is_online`                                   | boolean            | 5 分钟内是否有上报（仅 `list` 接口计算） |
-| `sysConfig`                                   | object             | 站点级开关（仅部分接口附带）            |
+| `sysConfig`                                   | object             | 列表与单机均在响应顶层返回，详见 §2.2。 |
 
 ### 5.2 Metrics 对象（探针上报 payload）
 

@@ -189,6 +189,15 @@ export function isDisabledProbeMetric(value) {
   return value === false || value === 'false';
 }
 
+// 保留显式 null 和停用标志，空字符串等缺测值不能经 Number() 变成 0。
+export function coerceProbeValue(value) {
+  if (isDisabledProbeMetric(value)) return false;
+  if (value === null) return null;
+  if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return undefined;
+  const number = Number(value);
+  return Number.isFinite(number) ? number : undefined;
+}
+
 // 将探针上报的指标字段统一转换为数字类型，与 /api/servers 的 servers[] 字段类型保持一致。
 // 数据库 D1 对 REAL/INTEGER 列返回 JS number，而探针 POST 的原始字段可能是字符串，
 // latestReportUpdates 和 WebSocket 推送直接透传探针数据，需要在此统一类型。
@@ -206,15 +215,9 @@ export function coerceNumericMetricFields(payload) {
 
   for (const field of PROBE_METRIC_FIELDS) {
     if (!Object.prototype.hasOwnProperty.call(result, field)) continue;
-    const value = result[field];
-    if (value === false || value === 'false') {
-      result[field] = false;
-    } else if (value === null || value === undefined) {
-      continue;
-    } else {
-      const num = Number(value);
-      result[field] = Number.isFinite(num) ? num : null;
-    }
+    const value = coerceProbeValue(result[field]);
+    if (value === undefined) delete result[field];
+    else result[field] = value;
   }
 
   if (Object.prototype.hasOwnProperty.call(result, 'disk')) {
@@ -258,22 +261,9 @@ export function mergeMetricsIntoServer(server, metrics) {
   server.processes = metrics.processes || 0;
   server.tcp_conn = metrics.tcp_conn || 0;
   server.udp_conn = metrics.udp_conn || 0;
-  server.ping_ct = normalizeProbeMetric(metrics.ping_ct);
-  server.ping_cu = normalizeProbeMetric(metrics.ping_cu);
-  server.ping_cm = normalizeProbeMetric(metrics.ping_cm);
-  server.ping_bd = normalizeProbeMetric(metrics.ping_bd);
-  server.loss_ct = normalizeProbeMetric(metrics.loss_ct);
-  server.loss_cu = normalizeProbeMetric(metrics.loss_cu);
-  server.loss_cm = normalizeProbeMetric(metrics.loss_cm);
-  server.loss_bd = normalizeProbeMetric(metrics.loss_bd);
-  server.ping_node_1 = normalizeProbeMetric(metrics.ping_node_1);
-  server.ping_node_2 = normalizeProbeMetric(metrics.ping_node_2);
-  server.ping_node_3 = normalizeProbeMetric(metrics.ping_node_3);
-  server.ping_node_4 = normalizeProbeMetric(metrics.ping_node_4);
-  server.loss_node_1 = normalizeProbeMetric(metrics.loss_node_1);
-  server.loss_node_2 = normalizeProbeMetric(metrics.loss_node_2);
-  server.loss_node_3 = normalizeProbeMetric(metrics.loss_node_3);
-  server.loss_node_4 = normalizeProbeMetric(metrics.loss_node_4);
+  for (const field of PROBE_METRIC_FIELDS) {
+    if (hasOwnMetric(metrics, field)) server[field] = normalizeProbeMetric(metrics[field]);
+  }
   server.ram_total = metrics.ram_total || 0;
   server.ram_used = metrics.ram_used || 0;
   server.swap_total = metrics.swap_total || 0;

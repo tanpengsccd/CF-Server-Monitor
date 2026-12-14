@@ -589,11 +589,15 @@ function copyFields(target, source, fields) {
   }
 }
 
-export function normalizeDisplayMode(value, fallback = 'bar') {
+function parseDisplayMode(value) {
   const mode = String(value || '').trim().toLowerCase();
   if (mode === 'list') return 'table';
   if (mode === 'bar' || mode === 'ring' || mode === 'table') return mode;
-  return fallback === 'ring' || fallback === 'table' ? fallback : 'bar';
+  return undefined;
+}
+
+export function normalizeDisplayMode(value, fallback = 'bar') {
+  return parseDisplayMode(value) ?? (fallback === 'ring' || fallback === 'table' ? fallback : 'bar');
 }
 
 export function normalizePreferredTheme(value, fallback = 'auto') {
@@ -956,47 +960,33 @@ export function isValidThemeOptions(value) {
 }
 
 export async function saveThemeOptions(db, themeOptions) {
-  await db.prepare(
-    `INSERT INTO settings (key, value)
-     VALUES ('appearance_options', json_object('theme_options', json(?)))
-     ON CONFLICT(key) DO UPDATE SET value = CASE
-       WHEN json_valid(value) THEN CASE
-         WHEN json_type(value) = 'object' THEN json_set(value, '$.theme_options', json(?))
-         ELSE json_object('theme_options', json(?))
-       END
-       ELSE json_object('theme_options', json(?))
-     END`
-  ).bind(
-    JSON.stringify(themeOptions),
-    JSON.stringify(themeOptions),
-    JSON.stringify(themeOptions),
-    JSON.stringify(themeOptions)
-  ).run();
-
-  clearAppearanceSettingsCache();
-  return themeOptions;
+  const saved = await saveAppearanceOptions(db, { theme_options: themeOptions });
+  return saved.theme_options;
 }
 
-// 导入外观设置时按字段合并写入，避免只带部分字段的备份把未涉及的字段清空。
+// 只归一化本次传入的字段。D1 在同一条语句中合并并返回结果，避免并发保存覆盖其它主题。
+// JSON Merge Patch 按键递归合并对象，数组整体替换，显式 null 删除对应键。
 export async function saveAppearanceOptions(db, updates = {}) {
+  const patch = {};
+  copyFields(patch, updates, APPEARANCE_FIELDS);
+  // 外置主题的 card 等非协议值不能把现有模式改回默认值。
+  if ('display_mode' in patch && !parseDisplayMode(patch.display_mode)) delete patch.display_mode;
+  normalizeAppearanceOptions(patch);
+
+  const json = JSON.stringify(patch);
   const row = await db.prepare(
-    "SELECT value FROM settings WHERE key = 'appearance_options'"
-  ).first();
-  const existing = row && row.value ? tryParseJSON(row.value) || {} : {};
-
-  const merged = { ...existing, ...updates };
-  const appearanceOptions = {};
-  for (const field of APPEARANCE_FIELDS) {
-    if (field in merged) appearanceOptions[field] = merged[field];
-  }
-  normalizeAppearanceOptions(appearanceOptions);
-
-  await db.prepare(
-    'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
-  ).bind('appearance_options', JSON.stringify(appearanceOptions)).run();
+    `INSERT INTO settings (key, value)
+     VALUES ('appearance_options', json_patch('{}', ?))
+     ON CONFLICT(key) DO UPDATE SET value = json_patch(
+       CASE WHEN json_valid(value) THEN value ELSE '{}' END, ?
+     )
+     RETURNING value`
+  ).bind(json, json).first();
 
   clearAppearanceSettingsCache();
-  return appearanceOptions;
+  const saved = {};
+  copyFields(saved, JSON.parse(row.value), APPEARANCE_FIELDS);
+  return normalizeAppearanceOptions(saved);
 }
 
 export async function loadSettings(db) {

@@ -18,48 +18,6 @@ import {
   saveThemeOptions
 } from '../src/utils/settings.js';
 
-function makeSettingsDb(initialRows = {}) {
-  const store = new Map(Object.entries(initialRows));
-  const calls = [];
-  return {
-    store,
-    calls,
-    prepare(sql) {
-      calls.push({ type: 'prepare', sql });
-      const statement = {
-        params: [],
-        bind(...params) {
-          statement.params = params;
-          return statement;
-        },
-        async first() {
-          calls.push({ type: 'first', sql, params: statement.params });
-          throw new Error('saveThemeOptions should not read appearance_options before writing');
-        },
-        async run() {
-          calls.push({ type: 'run', sql, params: statement.params });
-          if (/INSERT INTO settings/.test(sql) && /json_set/.test(sql)) {
-            const themeOptions = JSON.parse(statement.params[0]);
-            let existing = {};
-            try {
-              const parsed = JSON.parse(store.get('appearance_options') || '{}');
-              existing = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
-            } catch (_) {
-              existing = {};
-            }
-            store.set('appearance_options', JSON.stringify({
-              ...existing,
-              theme_options: themeOptions
-            }));
-          }
-          return { success: true };
-        }
-      };
-      return statement;
-    }
-  };
-}
-
 assert.equal(estimateDurableObjectsBillableRequests(0), 0);
 assert.equal(estimateDurableObjectsBillableRequests(1), 1);
 assert.equal(estimateDurableObjectsBillableRequests(20), 1);
@@ -173,41 +131,40 @@ assert.equal(Object.hasOwn(safeAdminSettings, 'jwt_secret'), false);
 assert.equal(safeAdminSettings.password_configured, true);
 assert.equal(sanitizeAdminSettings({ password: '' }).password_configured, false);
 
-const themeOptionsDb = makeSettingsDb({
-  appearance_options: JSON.stringify({
-    site_title: 'Keep Title',
-    csp_api: 'https://api.example.com',
-    theme_options: { old: true }
-  }),
-  site_options: JSON.stringify({
-    is_public: 'false',
-    theme_url: 'https://github.com/example/theme/tree/main'
-  })
-});
+async function checkThemeOptionsPatch(db) {
+  await db.prepare('CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT)').run();
+  const appearance = {
+    site_title: 'Keep Title', display_mode: 'ring',
+    theme_options: { three_net_panel_count: 0, other: { keep: true, obsolete: 'remove' } }
+  };
+  const site = { is_public: 'false' };
+  await db.prepare('INSERT INTO settings (key, value) VALUES (?, ?), (?, ?)')
+    .bind('appearance_options', JSON.stringify(appearance), 'site_options', JSON.stringify(site)).run();
 
-const savedAppearanceOptions = await saveThemeOptions(themeOptionsDb, {
-  layout: 'compact',
-  color: 'green'
-});
-
-assert.deepEqual(savedAppearanceOptions, {
-  layout: 'compact',
-  color: 'green'
-});
-assert.deepEqual(JSON.parse(themeOptionsDb.store.get('appearance_options')), {
-  site_title: 'Keep Title',
-  csp_api: 'https://api.example.com',
-  theme_options: {
-    layout: 'compact',
-    color: 'green'
-  }
-});
-assert.deepEqual(JSON.parse(themeOptionsDb.store.get('site_options')), {
-  is_public: 'false',
-  theme_url: 'https://github.com/example/theme/tree/main'
-});
-assert.equal(themeOptionsDb.calls.some(call => call.type === 'first'), false);
-assert.equal(themeOptionsDb.calls.some(call => call.type === 'run' && /\$\.theme_options/.test(call.sql)), true);
+  // 用真实 D1 检查单条语句合并和返回值，禁止在写入前读出旧值再覆盖。
+  const writes = [];
+  const observed = {
+    prepare(sql) {
+      writes.push(sql);
+      return db.prepare(sql);
+    }
+  };
+  const saved = await saveThemeOptions(observed, {
+    layout: 'compact', other: { obsolete: null, enabled: false }, missing: null
+  });
+  assert.equal(writes.length, 1);
+  assert.deepEqual(saved, {
+    three_net_panel_count: 0, other: { keep: true, enabled: false }, layout: 'compact'
+  });
+  assert.deepEqual(await saveThemeOptions(db, {}), saved);
+  const read = async key => JSON.parse((await db.prepare('SELECT value FROM settings WHERE key = ?').bind(key).first()).value);
+  assert.deepEqual(await read('appearance_options'), { ...appearance, theme_options: saved });
+  assert.deepEqual(await read('site_options'), site);
+  await Promise.all([saveThemeOptions(db, { layout: null }), saveThemeOptions(db, { palette: ['blue'] })]);
+  assert.deepEqual((await read('appearance_options')).theme_options, {
+    three_net_panel_count: 0, other: { keep: true, enabled: false }, palette: ['blue']
+  });
+}
 
 function makeSortOrderDb() {
   const calls = [];
@@ -296,10 +253,11 @@ assert.deepEqual(validOrderDb.batches[0], [
 const miniflare = new Miniflare({
   modules: true,
   script: 'export default { fetch() { return new Response("OK"); } }',
-  d1Databases: { DB: 'admin-save-order-test' }
+  d1Databases: { DB: 'admin-save-order-test', THEMES: 'theme-options-test' }
 });
 try {
   const d1 = await miniflare.getD1Database('DB');
+  await checkThemeOptionsPatch(await miniflare.getD1Database('THEMES'));
   await d1.prepare('CREATE TABLE servers (id TEXT PRIMARY KEY, sort_order INTEGER)').run();
   await d1.prepare('INSERT INTO servers (id, sort_order) VALUES (?, 0), (?, 1)').bind(firstServerId, secondServerId).run();
 

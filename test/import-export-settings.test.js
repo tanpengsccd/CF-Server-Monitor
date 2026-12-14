@@ -492,3 +492,31 @@ test('导出 → 导入 → 再导出：设置与服务器保持一致', async (
   clearSiteSettingsCache();
   clearAppearanceSettingsCache();
 });
+
+test('管理端局部保存保留跨主题键，外置 card 不改写内置显示模式', async () => {
+  const original = { three_net_panel_count: 0, vendor: { keep: 1 }, old: 'remove' };
+  await seedSettings({}, { site_title: 'Keep', display_mode: 'ring', theme_options: original });
+  const { status, data } = await adminCall({
+    action: 'save_theme_options', settings: { theme_options: { defaultViewMode: 'card', old: null } }
+  });
+  assert.equal(status, 200);
+  const merged = { three_net_panel_count: 0, vendor: { keep: 1 }, defaultViewMode: 'card' };
+  assert.deepEqual(data.theme_options, merged);
+  assert.deepEqual(SYS.theme_options, merged);
+  const save = async settings => {
+    const response = await adminCall({ action: 'save_settings', settings });
+    assert.equal(response.status, 200);
+    return readSetting('appearance_options');
+  };
+  const updated = await save({
+    display_mode: 'card',
+    appearance_options: { theme_options: { vendor: { extra: false }, defaultViewMode: 'list' } }
+  });
+  assert.deepEqual(updated, {
+    site_title: 'Keep', display_mode: 'ring',
+    theme_options: { three_net_panel_count: 0, vendor: { keep: 1, extra: false }, defaultViewMode: 'list' }
+  });
+  assert.deepEqual(await save({ site_title: 'Changed' }), { ...updated, site_title: 'Changed' });
+  assert.equal((await save({ display_mode: 'list' })).display_mode, 'table');
+  assert.equal((await save({ display_mode: 'bar' })).display_mode, 'bar');
+});
