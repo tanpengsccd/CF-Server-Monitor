@@ -37,7 +37,6 @@ import {
   loadSiteSettings,
   normalizeBooleanSetting,
   normalizeDefaultLanguage,
-  normalizeDisplayMode,
   normalizeExpireNotificationTime,
   normalizeExpireReminder,
   normalizeFrontendWsTimeoutMinutes,
@@ -1389,8 +1388,6 @@ export async function patchSettingsForHarness(env, ctx, principal, patchInput = 
         appearanceUpdates[field] = sanitizeCspDomains(patch[field]);
       } else if (field === 'csp_frame_ancestors' || field === 'csp_admin_frame_ancestors') {
         appearanceUpdates[field] = parseFrameAncestorOrigins(patch[field]).join(',');
-      } else if (field === 'display_mode') {
-        appearanceUpdates[field] = normalizeDisplayMode(patch[field]);
       } else if (field === 'preferred_theme') {
         appearanceUpdates[field] = normalizePreferredTheme(patch[field]);
       } else if (field === 'default_language') {

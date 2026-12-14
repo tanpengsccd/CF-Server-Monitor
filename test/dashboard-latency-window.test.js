@@ -5,6 +5,7 @@ import { Miniflare } from 'miniflare';
 import worker from '../src/index.js';
 import { clearAllCaches } from '../src/utils/cache.js';
 import { coerceNumericMetricFields } from '../src/utils/metrics.js';
+import { getHistoryMetrics } from '../src/utils/metricsIngestion.js';
 import { generateToken } from '../src/middleware/auth.js';
 import { loadSiteSettings, saveAppearanceOptions, saveSiteOptions } from '../src/utils/settings.js';
 import { clearDashboardLatencyHistoryCache, getDashboardLatencyHistory, initDatabase, saveMetricsHistory } from '../src/database/schema.js';
@@ -162,6 +163,26 @@ test('live probe samples distinguish absence, disabled, timeout, unknown loss an
     ping_cm: false, loss_cm: false, ping_bd: null, loss_bd: null,
     ping_node_1: 0, loss_node_1: 0.25, ping_node_2: null
   });
+
+  // 批量聚合必须忽略空白串和布尔值，不能经 Number(' ') 污染为 0，同时保留真实 0 与小数。
+  const latestSample = {
+    ts: 2000,
+    metrics: { ping_ct: ' ', loss_ct: true, ping_cu: null, loss_cu: null, ping_cm: 'false', loss_cm: 'false' }
+  };
+  const aggregated = getHistoryMetrics(
+    {},
+    [
+      { ts: 1000, metrics: { ping_ct: '0.6', loss_ct: '0', ping_cu: null, loss_cu: null } },
+      latestSample
+    ],
+    latestSample
+  );
+  assert.equal(aggregated.ping_ct, 0.6);
+  assert.equal(aggregated.loss_ct, 0);
+  assert.equal(aggregated.ping_cu, null);
+  assert.equal(aggregated.loss_cu, null);
+  assert.equal(aggregated.ping_cm, 'false');
+  assert.equal(aggregated.loss_cm, 'false');
 });
 
 test('public detail and list routes share display settings and D1 probe values for every switch combination', async () => {

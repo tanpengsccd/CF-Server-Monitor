@@ -160,10 +160,49 @@ async function checkThemeOptionsPatch(db) {
   const read = async key => JSON.parse((await db.prepare('SELECT value FROM settings WHERE key = ?').bind(key).first()).value);
   assert.deepEqual(await read('appearance_options'), { ...appearance, theme_options: saved });
   assert.deepEqual(await read('site_options'), site);
-  await Promise.all([saveThemeOptions(db, { layout: null }), saveThemeOptions(db, { palette: ['blue'] })]);
+  await Promise.all([
+    saveThemeOptions(db, { layout: null, themeA: { dense: true, drop: null } }),
+    saveThemeOptions(db, { palette: ['blue'], themeB: { columns: 2 } })
+  ]);
   assert.deepEqual((await read('appearance_options')).theme_options, {
-    three_net_panel_count: 0, other: { keep: true, enabled: false }, palette: ['blue']
+    three_net_panel_count: 0,
+    other: { keep: true, enabled: false },
+    palette: ['blue'],
+    themeA: { dense: true },
+    themeB: { columns: 2 }
   });
+  // 数组按 RFC 7396 整体替换，不逐元素合并。
+  assert.deepEqual(
+    (await saveThemeOptions(db, { palette: ['green'] })).palette,
+    ['green']
+  );
+
+  // 库中旧值为缺失、NULL、空串、损坏 JSON 或非对象 JSON 时，json_patch 不应抛错。
+  const malformedValues = [
+    undefined,
+    null,
+    '',
+    '{broken',
+    '[]',
+    '"abc"',
+    '123',
+    'null',
+    JSON.stringify({ site_title: 'Keep', theme_options: [] }),
+    JSON.stringify({ site_title: 'Keep', theme_options: 'abc' }),
+    JSON.stringify({ site_title: 'Keep', theme_options: null })
+  ];
+  for (const rawValue of malformedValues) {
+    await db.prepare("DELETE FROM settings WHERE key = 'appearance_options'").run();
+    if (rawValue !== undefined) {
+      await db.prepare("INSERT INTO settings (key, value) VALUES ('appearance_options', ?)").bind(rawValue).run();
+    }
+    const patched = await saveThemeOptions(db, { accent: 'teal', removed: null });
+    assert.deepEqual(patched, { accent: 'teal' });
+    const stored = await read('appearance_options');
+    assert.deepEqual(stored.theme_options, { accent: 'teal' });
+  }
+  await db.prepare("DELETE FROM settings WHERE key = 'appearance_options'").run();
+  assert.deepEqual(await saveThemeOptions(db, { removed: null }), {});
 }
 
 function makeSortOrderDb() {

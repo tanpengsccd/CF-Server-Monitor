@@ -520,3 +520,27 @@ test('管理端局部保存保留跨主题键，外置 card 不改写内置显�
   assert.equal((await save({ display_mode: 'list' })).display_mode, 'table');
   assert.equal((await save({ display_mode: 'bar' })).display_mode, 'bar');
 });
+
+test('导入外观设置采用 Merge Patch 保留跨主题键，显式 null 删除键，非协议 display_mode 不覆盖原值', async () => {
+  await seedSettings({}, {
+    site_title: 'Keep',
+    display_mode: 'ring',
+    theme_options: { three_net_panel_count: 0, localOnly: true, obsolete: 'drop' }
+  });
+  const { status, data } = await adminCall({
+    action: 'import_servers',
+    settings: {
+      appearance: {
+        display_mode: 'card',
+        theme_options: { imported: { flag: false }, obsolete: null }
+      }
+    }
+  });
+  assert.equal(status, 200);
+  assert.equal(data.settings.imported, true);
+  assert.deepEqual(await readSetting('appearance_options'), {
+    site_title: 'Keep',
+    display_mode: 'ring',
+    theme_options: { three_net_panel_count: 0, localOnly: true, imported: { flag: false } }
+  });
+});

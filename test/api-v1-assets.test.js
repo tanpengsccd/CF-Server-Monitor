@@ -188,14 +188,22 @@ test('full server lifecycle: one-shot create, safe partial PATCH, DO skip on met
   });
   assert.deepEqual(reordered.json.data.ordered_ids, [srv2.id, srv1.id]);
 
-  // 5. Partial settings PATCH preserves omitted appearance fields
+  // 5. Partial settings PATCH preserves omitted appearance fields, merges theme_options, and keeps display_mode on non-protocol values
   const settingsPatch = await apiV1(env, token, 'PATCH', '/api/v1/settings', {
-    site_title: 'Updated Ops Dashboard'
+    site_title: 'Updated Ops Dashboard',
+    display_mode: 'card',
+    theme_options: { extra: 0 }
   });
   assert.equal(settingsPatch.status, 200);
   assert.equal(settingsPatch.json.data.settings.site_title, 'Updated Ops Dashboard');
   assert.equal(settingsPatch.json.data.settings.display_mode, 'ring');
-  assert.deepEqual(settingsPatch.json.data.settings.theme_options, { accent: 'emerald' });
+  assert.deepEqual(settingsPatch.json.data.settings.theme_options, { accent: 'emerald', extra: 0 });
+
+  const settingsDeleteKey = await apiV1(env, token, 'PATCH', '/api/v1/settings', {
+    theme_options: { extra: null }
+  });
+  assert.equal(settingsDeleteKey.status, 200);
+  assert.deepEqual(settingsDeleteKey.json.data.settings.theme_options, { accent: 'emerald' });
 
   // 6. Export backup, wipe servers + asset_meta, and restore via /api/v1/backup/import
   const exported = await apiV1(env, token, 'GET', '/api/v1/backup/export');
