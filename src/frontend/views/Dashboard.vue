@@ -120,6 +120,7 @@
       {{ failedSites.length === getApiBases().length ? '全部站点请求失败' : '部分站点请求失败' }} · {{ failedSites.length }} 站
       <span v-for="detail in failedDetails" :key="detail">{{ detail }}</span>
       <span v-if="servers.length">已保留最近成功数据</span>
+      <a v-if="needsVerification" :href="pageUrl" target="_blank" rel="noopener noreferrer">{{ trans.refreshToRetry }} ↗</a>
       <button class="btn" @click="retry">重试</button>
     </div>
     <div class="global-stats" :class="{ 'mikus-global-stats': isMikusTheme }">
@@ -377,6 +378,7 @@
 </template>
 
 <script setup>
+import { safeStorage } from '../utils/safeStorage.js'
 import { ref, computed, inject, provide, nextTick, onMounted, onUnmounted, watch } from 'vue'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
 import ConnectionBar from '../components/ConnectionBar.vue'
@@ -451,6 +453,8 @@ const filterMoreOpen = ref(false)
 const mapContainer = ref(null)
 const statuses = ref([])
 const failedSites = ref([])
+const pageUrl = window.location.href
+const needsVerification = computed(() => failedSites.value.some(site => site.reason === 'verificationFailed'))
 const { compact, expanded, toggleRow } = useCompactTable()
 const index = new Map()
 const lifecycle = new AbortController()
@@ -458,7 +462,7 @@ let disposed = false
 let request = null
 const failedDetails = computed(() => failedSites.value.map(({ source, reason }) => {
   const sample = servers.value.reduce((time, row) => row.source === source ? Math.max(time, sampleTime(row)) : time, 0)
-  const issue = reason === 'timeout' ? '超时' : '请求失败'
+  const issue = reason === 'verificationFailed' ? trans.value.verificationFailed : reason === 'timeout' ? '超时' : '请求失败'
   return `站点 ${getApiBases().indexOf(source) + 1} · ${issue} · ${ageText(sample, now.value)}`
 }))
 const lastSample = computed(() => servers.value.reduce((max, row) => Math.max(max, sampleTime(row)), 0))
@@ -709,7 +713,7 @@ const currentCardComponent = computed(() => currentView.value === 'ring' ? Serve
 const switchView = (viewName) => {
   const normalizedView = normalizeDashboardView(viewName, sysConfig.value.display_mode)
   currentView.value = normalizedView
-  localStorage.setItem(STORAGE.VIEW_PREFERENCE, normalizedView)
+  safeStorage.setItem(STORAGE.VIEW_PREFERENCE, normalizedView)
 }
 
 const setFilter = (code) => {
@@ -1104,6 +1108,10 @@ const startLiveSocket = () => {
 }
 
 const retry = async () => {
+  if (needsVerification.value) {
+    window.location.reload()
+    return
+  }
   liveConnectionClosedByUser = false
   showLiveTimeoutModal.value = false
   stopLiveSockets()
@@ -1315,11 +1323,11 @@ onMounted(async () => {
 
   await loadDashboardConfig()
   if (disposed) return
-  const rawSavedView = localStorage.getItem(STORAGE.VIEW_PREFERENCE)
+  const rawSavedView = safeStorage.getItem(STORAGE.VIEW_PREFERENCE)
   const savedView = normalizeDashboardView(rawSavedView, sysConfig.value.display_mode)
   currentView.value = savedView
   if (rawSavedView && rawSavedView !== savedView) {
-    localStorage.setItem(STORAGE.VIEW_PREFERENCE, savedView)
+    safeStorage.setItem(STORAGE.VIEW_PREFERENCE, savedView)
   }
   const fresh = await refreshData()
   await nextTick()

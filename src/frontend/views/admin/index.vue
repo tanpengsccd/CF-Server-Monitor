@@ -506,6 +506,7 @@
 </template>
 
 <script setup>
+import { safeStorage } from '../../utils/safeStorage.js'
 import { defineAsyncComponent, ref, computed, onMounted, onScopeDispose, watch, nextTick, inject } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import TerminalHeader from '../../components/TerminalHeader.vue'
@@ -837,7 +838,7 @@ const adminApiForSite = data => adminApi(data, selectedApiIndex.value,
 const isLoggedIn = ref(false)
 const {
   loginForm, loginError, loginLoading, loginConfigReady, verification, passkeyLoginStage,
-  turnstileEnabled, turnstileLoginEnabled, turnstileSiteKey, turnstileToken, turnstileVerified,
+  turnstileEnabled, turnstileLoginEnabled, turnstileSiteKey, turnstileVerified,
   clearTurnstile, handleLogin, handlePasskeyLogin, handleApiIndexChange, loadTurnstileConfig
 } = useAdminLogin({
   selectedApiIndex, isLoggedIn, isMultipleMode, passkeyAvailable, trans, syncApiIndexQuery,
@@ -1156,7 +1157,7 @@ const logout = async () => {
 }
 
 const checkLoginStatus = () => {
-  const token = localStorage.getItem(STORAGE.JWT_TOKEN)
+  const token = safeStorage.getItem(STORAGE.JWT_TOKEN)
   const config = appConfig.site_configs ? appConfig.site_configs[selectedApiIndex.value]
     : selectedApiIndex.value === (appConfig.startupApiIndex ?? 0) ? appConfig : null
   return !!token || config?.authorization === true
@@ -1167,10 +1168,6 @@ const initAdmin = async () => {
   if (hasCreds) {
     isLoggedIn.value = true
     syncApiIndexQuery()
-    const savedTurnstileToken = localStorage.getItem(STORAGE.TURNSTILE_TOKEN)
-    if (savedTurnstileToken) {
-      turnstileToken.value = savedTurnstileToken
-    }
     await Promise.all([
       loadSettings(),
       loadServers(),

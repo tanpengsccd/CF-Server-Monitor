@@ -344,7 +344,7 @@ export default {
   loginRequired: '請先登入以查看 1 天以上的歷史資料',
   loginRequiredTitle: '需要登入',
   verificationFailed: '驗證失敗',
-  refreshToRetry: '請重新整理頁面後重試',
+  refreshToRetry: '請重新整理後重試，或在新分頁中開啟',
   verificationError: '驗證錯誤',
   turnstileNotSupported: '不支援 Turnstile',
   turnstileNotSupportedDesc: '偵測到其中一個遠端端點已開啟 Turnstile，請在該站台關閉後繼續使用。',

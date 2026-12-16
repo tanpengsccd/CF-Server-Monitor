@@ -65,7 +65,7 @@ export function applyCors(response, request, allowedOrigins) {
   newHeaders.set('Access-Control-Allow-Credentials', 'true');
   
   const vary = newHeaders.get('Vary') || '';
-  if (!vary.includes('Origin')) {
+  if (!vary.split(',').some(name => ['origin', '*'].includes(name.trim().toLowerCase()))) {
     newHeaders.set('Vary', vary ? `${vary}, Origin` : 'Origin');
   }
   

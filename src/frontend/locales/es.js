@@ -343,7 +343,7 @@ export default {
   loginRequired: 'Inicia sesión para ver datos históricos de más de 1 día',
   loginRequiredTitle: 'Inicio de sesión requerido',
   verificationFailed: 'Falló la verificación',
-  refreshToRetry: 'Actualiza la página para intentarlo de nuevo',
+  refreshToRetry: 'Actualiza para reintentar o abre esta página en otra pestaña',
   verificationError: 'Error de verificación',
   turnstileNotSupported: 'Turnstile no compatible',
   turnstileNotSupportedDesc: 'Turnstile está activado en uno de los endpoints remotos. Desactívalo en el sitio remoto para usar este panel.',

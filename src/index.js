@@ -105,7 +105,7 @@ async function isTurnstileVerified(request, env, sys) {
   
   try {
     const decrypted = await decryptTurnstileData(verifiedHeader, env, sys);
-    return decrypted && decrypted.expires && Date.now() < decrypted.expires * 1000;
+    return Boolean(decrypted?.expires && Date.now() < decrypted.expires * 1000);
   } catch {
     return false;
   }
@@ -258,12 +258,13 @@ async function dispatch(request, env, ctx, url) {
       await initDatabase(env.DB);
     }
 
-    // /api/config 在不带 X-Turnstile-Token 且不带 X-Turnstile-Verified 时仍然 bypass（用于初始化判断是否需要验证），
-    // 带 token 或 verified header 时则走完整验证流程，以便复用 verified 字段返回验证结果
+    // 配置探测由处理器报告旧票状态。提交新挑战时仍必须经过 Siteverify。
+    const isConfig = method === 'GET' && path === '/api/config';
+    const turnstileToken = request.headers.get('X-Turnstile-Token');
     const isTurnstileBypassed = (reqPath) => {
       if (bypassTurnstilePaths.includes(reqPath)) return true;
       if (reqPath === '/api/v1' || reqPath.startsWith('/api/v1/')) return true;
-      if (reqPath === '/api/config' && !request.headers.get('X-Turnstile-Token') && !request.headers.get('X-Turnstile-Verified')) return true;
+      if (isConfig && !turnstileToken) return true;
       return false;
     };
 
@@ -279,14 +280,15 @@ async function dispatch(request, env, ctx, url) {
       // turnstile_login_enabled 仅在登录时验证，不在此处拦截
       // 携带正确 App 访问口令的第三方客户端与已通过管理员登录鉴权的会话放行；登录处的 Turnstile 校验同样可由 App 口令绕过。
       if (turnstileEnabled && !hasAppPasswordAccess(request, sys)) {
-        const hasValidCookie = await isTurnstileVerified(request, env, sys) || await checkAuth(request, env, sys);
+        const alreadyVerified = (!turnstileToken && await isTurnstileVerified(request, env, sys))
+          || await checkAuth(request, env, sys);
         
-        if (!hasValidCookie) {
-          const turnstileToken = request.headers.get('X-Turnstile-Token');
+        if (!alreadyVerified) {
           const isVerified = await verifyTurnstileToken(turnstileToken, turnstileSecretKey);
           
           if (!isVerified) {
             const response = createErrorResponse(new AppError('Turnstile verification failed', 403));
+            response.headers.set('Cache-Control', 'private, no-store');
             return applyCors(response, request, corsAllowedOrigins);
           }
           
@@ -342,9 +344,8 @@ async function dispatch(request, env, ctx, url) {
         let turnstileVerified = null;
 
         if (turnstileEnabled) {
-          verified = isLoggedIn || await isTurnstileVerified(request, env, sys);
+          verified = setTurnstileVerified || isLoggedIn || await isTurnstileVerified(request, env, sys);
           if (setTurnstileVerified) {
-            verified = true;
             const expires = Math.floor(Date.now() / 1000) + 3600;
             const cookieData = { expires, verified: true, timestamp: Date.now() };
             turnstileVerified = await encryptTurnstileData(cookieData, env, sys);
@@ -488,17 +489,9 @@ async function dispatch(request, env, ctx, url) {
           return response;
         }
 
-        if (setTurnstileVerified) {
-          const finalHeaders = new Headers(response.headers);
-          finalHeaders.set('Access-Control-Allow-Origin', request.headers.get('Origin') || '');
-          finalHeaders.set('Access-Control-Allow-Credentials', 'true');
-          finalHeaders.set('Vary', 'Origin');
-
-          return new Response(response.body, {
-            status: response.status,
-            statusText: response.statusText,
-            headers: finalHeaders
-          });
+        // 配置探测、登录校验和带票的 API 响应均不可共享缓存。
+        if (isConfig || path === '/admin/api' || (isApiRequest && (turnstileToken || request.headers.has('X-Turnstile-Verified')))) {
+          response.headers.set('Cache-Control', 'private, no-store');
         }
 
         return applyCors(response, request, corsAllowedOrigins);

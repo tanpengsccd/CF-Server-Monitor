@@ -343,7 +343,7 @@ export default {
   loginRequired: 'Please log in to view historical data longer than 1 day',
   loginRequiredTitle: 'Login Required',
   verificationFailed: 'Verification failed',
-  refreshToRetry: 'Please refresh the page to try again',
+  refreshToRetry: 'Refresh to retry or open this page in a new tab',
   verificationError: 'Verification error',
   turnstileNotSupported: 'Turnstile Not Supported',
   turnstileNotSupportedDesc: 'Turnstile is enabled on one of the remote endpoints. Please disable it on the remote site to use this dashboard.',

@@ -87,6 +87,7 @@
 </template>
 
 <script setup>
+import { safeStorage } from '../utils/safeStorage.js'
 import { inject, onUnmounted, ref } from 'vue'
 import { http } from '../utils/http'
 import { useTranslation } from '../utils/i18n'
@@ -187,7 +188,7 @@ const saveConfig = async () => {
     return
   }
 
-  if (!localStorage.getItem(STORAGE.JWT_TOKEN)) {
+  if (!safeStorage.getItem(STORAGE.JWT_TOKEN)) {
     errorMessage.value = trans.value.themeConfigLoginRequired
     return
   }

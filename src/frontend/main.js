@@ -4,30 +4,22 @@ import router from './router'
 import { ADMIN_ENTRY_URL, isAdminPath } from './router/adminEntryUrl'
 import './styles/main.css'
 import './styles/light.css'
-import { STORAGE } from './utils/constants'
-import { applyDefaultLanguage, currentLang, normalizeLanguagePreference, resolveLanguagePreference, translations } from './utils/i18n'
-import { http, DEFAULT_REQUEST_TIMEOUT_MS } from './utils/http'
+import { applyDefaultLanguage, currentLang, normalizeLanguagePreference, translations } from './utils/i18n'
 import { initConfig, getApiBases, hasMultipleApiBases } from './utils/config'
 import { LAST_AGENT_VERSION, LAST_WORKERS_VERSION, VERSION, normalizeLiveSocketTimeoutMinutes } from './utils/api'
 import { resolveDisplayMode } from './utils/displayMode'
 import { applyCustomColors, getMikusAssetUrl, isMikusThemeEnabled, normalizeThemeOptions, setMikusThemeClass } from './utils/themeOptions'
 import { applyDefaultTheme } from './composables/useTheme'
 import {
-  clearTurnstileToken,
+  exchangeTurnstileToken,
   fetchAllTurnstileConfigs,
   getTurnstileEnabledSites,
-  hasTurnstileSiteKeyMismatch,
+  fetchTurnstileConfigByIndex,
   isTurnstileValueEnabled,
-  loadTurnstileScript,
-  setTurnstileToken
+  loadTurnstileScript
 } from './utils/turnstile'
 
-const getTranslation = () => {
-  const lang = currentLang.value || resolveLanguagePreference(localStorage.getItem(STORAGE.LANGUAGE_PREFERENCE) || 'auto')
-  return translations[lang] || translations.en
-}
-
-const trans = () => getTranslation()
+const trans = () => translations[currentLang.value] || translations.en
 
 const escapeHtml = (value) => String(value ?? '').replace(/[&<>"']/g, (char) => ({
   '&': '&amp;',
@@ -76,14 +68,7 @@ const applyStartupThemeOptions = (config) => {
 
 async function fetchConfig(apiIndex = 0) {
   try {
-    let result = await http.getByIndex('/api/config', apiIndex, { includeAuth: true, includeTurnstile: true, autoRedirect: false, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS })
-
-    // 超时或 403：清掉可疑的 Turnstile 缓存，不带 header 重试走 bypass 路径
-    if (result.error && (result.timeout || result.status === 403)) {
-      localStorage.removeItem(STORAGE.TURNSTILE_TOKEN)
-      localStorage.removeItem(STORAGE.TURNSTILE_VERIFIED)
-      result = await http.getByIndex('/api/config', apiIndex, { includeAuth: true, includeTurnstile: false, includeTurnstileVerified: false, autoRedirect: false, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS })
-    }
+    const result = await fetchTurnstileConfigByIndex(apiIndex)
 
     if (result.error) {
       return {
@@ -191,33 +176,24 @@ async function fetchConfig(apiIndex = 0) {
 }
 
 async function verifyTurnstileByIndex(siteKey, apiIndex = 0) {
-  return new Promise((resolve) => {
-    window.turnstile.render('#turnstile-container', {
-      sitekey: siteKey,
-      callback: async (token) => {
-        setTurnstileToken(token)
-        try {
-          const result = await http.getByIndex('/api/config', apiIndex, { includeAuth: false, includeTurnstile: true, autoRedirect: false, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS })
-          if (!result.error) {
-            resolve(result.data && result.data.verified === true)
-          } else {
-            resolve(false)
-          }
-        } catch (e) {
-          console.error('Failed to verify token:', e)
-          resolve(false)
-        }
-      },
-      'error-callback': (error) => {
-        console.error('Turnstile error:', error)
-        resolve(false)
-      },
-      'expired-callback': () => {
-        clearTurnstileToken()
-        resolve(false)
-      }
+  let widget
+  try {
+    return await new Promise((resolve) => {
+      let submitted = false
+      widget = window.turnstile.render('#turnstile-container', {
+        sitekey: siteKey,
+        callback: (token) => {
+          if (submitted) return
+          submitted = true
+          resolve(exchangeTurnstileToken(token, apiIndex))
+        },
+        'error-callback': () => resolve(false),
+        'expired-callback': () => resolve(false)
+      })
     })
-  })
+  } finally {
+    if (widget != null) window.turnstile.remove(widget)
+  }
 }
 
 const getPrivateAccessState = (results) => {
@@ -235,18 +211,10 @@ const showTurnstileError = (title, desc) => {
       <div class="loading-content">
         <div style="font-size: 48px; margin-bottom: 16px;">⚠️</div>
         <div class="loading-text" style="color: #f85149;">${title}</div>
-        <div style="font-size: 12px; color: #6b7280; margin-top: 12px; max-width: 480px; text-align: center; line-height: 1.6;">${desc}</div>
+        <div style="font-size: 12px; color: #6b7280; margin-top: 12px; max-width: 480px; text-align: center; line-height: 1.6;"><a target="_blank" rel="noopener noreferrer" href="${escapeHtml(window.location.href)}">${desc} ↗</a></div>
       </div>
     `
   }
-}
-
-const showTurnstileUnsupported = () => {
-  showTurnstileError(trans().turnstileNotSupported, trans().turnstileNotSupportedDesc)
-}
-
-const showTurnstileSiteKeyMismatch = () => {
-  showTurnstileError(trans().turnstileSiteKeyMismatch, trans().turnstileSiteKeyMismatchDesc)
 }
 
 const renderStartupTurnstile = async (siteKey, apiIndex) => {
@@ -262,35 +230,16 @@ const renderStartupTurnstile = async (siteKey, apiIndex) => {
   }
 
   try {
-    await loadTurnstileScript()
-    const verified = await verifyTurnstileByIndex(siteKey, apiIndex)
-
-    if (!verified) {
-      if (loading) {
-        loading.innerHTML = `
-          <div class="loading-content">
-            <div style="font-size: 48px; margin-bottom: 16px;">❌</div>
-            <div class="loading-text" style="color: #f85149;">${trans().verificationFailed}</div>
-            <div style="font-size: 12px; color: #6b7280; margin-top: 8px;">${trans().refreshToRetry}</div>
-          </div>
-        `
-      }
-      return false
+    if (siteKey) {
+      await loadTurnstileScript()
+      if (await verifyTurnstileByIndex(siteKey, apiIndex)) return true
     }
-    return true
+    showTurnstileError(trans().verificationFailed, trans().refreshToRetry)
   } catch (e) {
     console.error('Turnstile error:', e)
-    if (loading) {
-      loading.innerHTML = `
-        <div class="loading-content">
-          <div style="font-size: 48px; margin-bottom: 16px;">❌</div>
-          <div class="loading-text" style="color: #f85149;">${trans().verificationError}</div>
-          <div style="font-size: 12px; color: #6b7280; margin-top: 8px;">${trans().refreshToRetry}</div>
-        </div>
-      `
-    }
-    return false
+    showTurnstileError(trans().verificationError, trans().refreshToRetry)
   }
+  return false
 }
 
 async function initApp() {
@@ -305,29 +254,25 @@ async function initApp() {
   const currentHash = window.location.hash || ''
   const isAdmin = isAdminPath() || currentHash.startsWith('#admin') || currentHash.startsWith('#/admin')
 
-  // 多站模式公开页面：一次 getAll 获取所有站点配置，检查 Turnstile key 是否可共享。
+  // 每个未验证站点单独挑战，即使多个站点使用相同的 site key。
+  let challenges = []
   let config
   if (isMultipleMode && !isAdmin) {
     try {
       const results = await fetchAllTurnstileConfigs()
-      const enabledTurnstileSites = getTurnstileEnabledSites(results, 'global')
+      const enabledTurnstileSites = getTurnstileEnabledSites(results)
+      challenges = enabledTurnstileSites.filter(site => !site.verified)
       const first = results.find(r => !r.error && r.data)
-      const sharedTurnstileSite = enabledTurnstileSites[0] || null
       const privateAccess = getPrivateAccessState(results)
-      if (!privateAccess.hasPrivateSite && hasTurnstileSiteKeyMismatch(enabledTurnstileSites)) {
-        showTurnstileSiteKeyMismatch()
-        return
-      }
       config = first ? {
-        turnstile_enabled: isTurnstileValueEnabled(first.data.turnstile_enabled),
+        turnstile_enabled: enabledTurnstileSites.length > 0,
         turnstile_login_enabled: isTurnstileValueEnabled(first.data.turnstile_login_enabled),
-        turnstile_site_key: sharedTurnstileSite?.siteKey || first.data.turnstile_site_key || '',
-        turnstile_api_index: sharedTurnstileSite?.index || 0,
+        turnstile_site_key: first.data.turnstile_site_key || '',
         site_configs: results.map(result => (!result.error && result.data) ? result.data : null),
         version: first.data.version || '',
         last_workers_version: first.data.last_workers_version || '',
         last_agent_version: first.data.last_agent_version || '',
-        verified: sharedTurnstileSite ? enabledTurnstileSites.every(site => site.verified) : first.data.verified === true,
+        verified: enabledTurnstileSites.length > 0 && !challenges.length,
         is_public: !privateAccess.hasPrivateSite,
         authorization: !privateAccess.hasUnauthorizedPrivateSite,
         site_title: first.data.site_title || '',
@@ -336,17 +281,12 @@ async function initApp() {
         default_language: normalizeLanguagePreference(first.data.default_language),
         frontend_ws_timeout_minutes: normalizeLiveSocketTimeoutMinutes(first.data.frontend_ws_timeout_minutes),
         theme_options: normalizeThemeOptions(first.data.theme_options)
-      } : { turnstile_enabled: false, turnstile_login_enabled: false, turnstile_site_key: '', turnstile_api_index: 0, version: '', last_workers_version: '', last_agent_version: '', verified: false, is_public: true, authorization: false, site_title: '', display_mode: 'bar', preferred_theme: 'auto', default_language: 'auto', frontend_ws_timeout_minutes: 0, theme_options: {} }
-      if (sharedTurnstileSite) {
-        config.turnstile_enabled = true
-        config.turnstile_site_key = sharedTurnstileSite.siteKey
-        config.turnstile_api_index = sharedTurnstileSite.index
-      }
+      } : { turnstile_enabled: false, turnstile_login_enabled: false, turnstile_site_key: '', version: '', last_workers_version: '', last_agent_version: '', verified: false, is_public: true, authorization: false, site_title: '', display_mode: 'bar', preferred_theme: 'auto', default_language: 'auto', frontend_ws_timeout_minutes: 0, theme_options: {} }
       if (config.version) VERSION.value = config.version
       LAST_WORKERS_VERSION.value = config.last_workers_version || ''
       LAST_AGENT_VERSION.value = config.last_agent_version || ''
     } catch (_) {
-      config = { turnstile_enabled: false, turnstile_login_enabled: false, turnstile_site_key: '', turnstile_api_index: 0, version: '', last_workers_version: '', last_agent_version: '', verified: false, is_public: true, authorization: false, site_title: '', display_mode: 'bar', preferred_theme: 'auto', default_language: 'auto', frontend_ws_timeout_minutes: 0, theme_options: {} }
+      config = { turnstile_enabled: false, turnstile_login_enabled: false, turnstile_site_key: '', version: '', last_workers_version: '', last_agent_version: '', verified: false, is_public: true, authorization: false, site_title: '', display_mode: 'bar', preferred_theme: 'auto', default_language: 'auto', frontend_ws_timeout_minutes: 0, theme_options: {} }
     }
   } else {
     const query = new URLSearchParams(currentHash.split('?')[1])
@@ -354,6 +294,9 @@ async function initApp() {
     const apiIndex = Number.isInteger(selected) && getApiBases()[selected] ? selected : 0
     config = await fetchConfig(apiIndex)
     config.startupApiIndex = apiIndex
+    if (config.turnstile_enabled && !config.verified) {
+      challenges.push({ index: apiIndex, data: config, siteKey: config.turnstile_site_key })
+    }
   }
 
   applyDefaultTheme(config?.preferred_theme)
@@ -361,17 +304,11 @@ async function initApp() {
   applyStartupThemeOptions(config)
 
   // 仅全局模式需要在启动时验证 Turnstile；登录模式在 Admin 页面的登录表单中验证
-  if (config.turnstile_enabled) {
-    if (isMultipleMode) {
-      if (!config.verified && config.turnstile_site_key) {
-        const verified = await renderStartupTurnstile(config.turnstile_site_key, config.turnstile_api_index ?? config.startupApiIndex ?? 0)
-        if (!verified) return
-      }
-    } else if (config.turnstile_site_key && !config.verified) {
-      const verified = await renderStartupTurnstile(config.turnstile_site_key, config.startupApiIndex || 0)
-      if (!verified) return
-    }
+  for (const site of challenges) {
+    if (!await renderStartupTurnstile(site.siteKey, site.index)) return
+    site.data.verified = true
   }
+  if (challenges.length) config.verified = true
 
   const app = createApp(App)
   app.provide('appConfig', config || {})

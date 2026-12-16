@@ -1,3 +1,4 @@
+import { safeStorage } from '../../../utils/safeStorage.js'
 import { ref, watch, nextTick, computed, onScopeDispose } from 'vue'
 import { login } from '../../../utils/api.js'
 import { STORAGE } from '../../../utils/constants.js'
@@ -13,7 +14,7 @@ export function useAdminLogin({ selectedApiIndex, isLoggedIn, isMultipleMode, pa
   const {
     verification, dispose, turnstileEnabled, turnstileLoginEnabled, turnstileSiteKey,
     turnstileToken, turnstileVerified,
-    hasSharedTurnstileVerified, loadTurnstileConfig: loadTurnstileConfigBase,
+    loadTurnstileConfig: loadTurnstileConfigBase,
     renderTurnstile, resetTurnstile, clearTurnstile
   } = useTurnstile()
 
@@ -24,7 +25,8 @@ export function useAdminLogin({ selectedApiIndex, isLoggedIn, isMultipleMode, pa
   let passkeyPromptActive = false
   const fetchPasskeyLoginOptions = async (apiIndex, includeTurnstile = true) => {
     const result = await http.postByIndex('/admin/api', { action: 'passkey_login_options' }, apiIndex, {
-      autoRedirect: false, includeAuth: false, includeTurnstile, includeTurnstileVerified: false, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS
+      autoRedirect: false, includeAuth: false, includeTurnstileVerified: false, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS,
+      turnstileToken: includeTurnstile ? turnstileToken.value : ''
     })
     if (result.status === 429) throw new Error('passkeyRateLimited')
     if (result.error || !result.data?.options || !result.data?.challengeId) throw new Error(result.error || 'options')
@@ -61,7 +63,6 @@ export function useAdminLogin({ selectedApiIndex, isLoggedIn, isMultipleMode, pa
     isLoggedIn.value = true
     syncApiIndexQuery()
     clearTurnstile()
-    turnstileVerified.value = hasSharedTurnstileVerified()
     dispose()
     await loadAdmin()
   }
@@ -114,7 +115,6 @@ export function useAdminLogin({ selectedApiIndex, isLoggedIn, isMultipleMode, pa
       let prepared = canPreparePasskey.value ? preparedPasskeyOptions.take() : null
       if (!prepared) {
         passkeyLoginStage.value = 'preparing'
-        if (turnstileToken.value) localStorage.setItem(STORAGE.TURNSTILE_TOKEN, turnstileToken.value)
         if (canPreparePasskey.value) {
           await preparedPasskeyOptions.prepare()
           prepared = preparedPasskeyOptions.take()
@@ -135,7 +135,7 @@ export function useAdminLogin({ selectedApiIndex, isLoggedIn, isMultipleMode, pa
       }, apiIndex, { autoRedirect: false, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS })
       if (context !== passkeyLoginContext) return
       if (result.error || !result.data?.token) throw new Error(result.error || 'authentication')
-      localStorage.setItem(STORAGE.JWT_TOKEN, result.data.token)
+      safeStorage.setItem(STORAGE.JWT_TOKEN, result.data.token)
       await completeLogin()
     } catch (error) {
       if (context !== passkeyLoginContext) return
@@ -183,6 +183,6 @@ export function useAdminLogin({ selectedApiIndex, isLoggedIn, isMultipleMode, pa
   }
 
   return { loginForm, loginError, loginLoading, loginConfigReady, verification, passkeyLoginStage,
-    turnstileEnabled, turnstileLoginEnabled, turnstileSiteKey, turnstileToken, turnstileVerified,
+    turnstileEnabled, turnstileLoginEnabled, turnstileSiteKey, turnstileVerified,
     clearTurnstile, handleLogin, handlePasskeyLogin, handleApiIndexChange, loadTurnstileConfig }
 }

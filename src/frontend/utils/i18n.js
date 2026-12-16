@@ -1,3 +1,4 @@
+import { safeStorage } from './safeStorage.js'
 import { ref, reactive, computed } from 'vue'
 import { STORAGE } from './constants.js'
 import {
@@ -65,7 +66,7 @@ export const resolveLanguagePreference = (lang) => {
   return value === AUTO_LANGUAGE ? getBrowserLanguage() : value
 }
 
-const currentLang = ref(resolveLanguagePreference(localStorage.getItem(LANGUAGE_STORAGE_KEY) || defaultLanguage))
+const currentLang = ref(resolveLanguagePreference(safeStorage.getItem(LANGUAGE_STORAGE_KEY) || defaultLanguage))
 
 const loadLanguage = (code) => {
   if (loadedLanguages.has(code)) return Promise.resolve(true)
@@ -100,7 +101,7 @@ export const setLanguage = async (lang) => {
   const loaded = await loadLanguage(resolvedLang)
   if (!loaded) return false
   currentLang.value = resolvedLang
-  localStorage.setItem(LANGUAGE_STORAGE_KEY, resolvedLang)
+  safeStorage.setItem(LANGUAGE_STORAGE_KEY, resolvedLang)
   window.dispatchEvent(new CustomEvent('languageChanged', { detail: { lang: resolvedLang } }))
   return true
 }
@@ -110,7 +111,7 @@ export const getLanguage = () => currentLang.value
 export const applyDefaultLanguage = async (lang) => {
   defaultLanguage = normalizeLanguagePreference(lang)
   // 没有有效的本地偏好时使用站点默认语言，再将 auto 解析为浏览器语言。
-  const storedLanguage = normalizeLanguagePreference(localStorage.getItem(LANGUAGE_STORAGE_KEY), defaultLanguage)
+  const storedLanguage = normalizeLanguagePreference(safeStorage.getItem(LANGUAGE_STORAGE_KEY), defaultLanguage)
   const resolvedLang = resolveLanguagePreference(storedLanguage)
   const loaded = await loadLanguage(resolvedLang)
   const nextLang = loaded ? resolvedLang : DEFAULT_LANGUAGE

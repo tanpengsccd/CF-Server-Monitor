@@ -1,12 +1,8 @@
 import { ref } from 'vue'
 import {
-  clearTurnstileToken,
   fetchTurnstileConfigByIndex,
-  getTurnstileToken,
-  hasSharedTurnstileVerified,
   isTurnstileValueEnabled,
-  loadTurnstileScript,
-  setTurnstileToken
+  loadTurnstileScript
 } from '../../../utils/turnstile'
 
 export function useTurnstile() {
@@ -48,21 +44,18 @@ export function useTurnstile() {
           if (generation !== widgetGeneration) return
           verification.value = 'verified'
           turnstileToken.value = token
-          setTurnstileToken(token)
           callbacks.onSuccess?.(token)
         },
         'error-callback': () => {
           if (generation !== widgetGeneration) return
           verification.value = 'failed'
           turnstileToken.value = ''
-          clearTurnstileToken()
           callbacks.onError?.()
         },
         'expired-callback': () => {
           if (generation !== widgetGeneration) return
           verification.value = 'expired'
           turnstileToken.value = ''
-          clearTurnstileToken()
           callbacks.onExpired?.()
         }
       })
@@ -88,7 +81,7 @@ export function useTurnstile() {
 
     const requiresTurnstile = turnstileEnabled.value || turnstileLoginEnabled.value
     turnstileSiteKey.value = requiresTurnstile ? (config.turnstile_site_key || '') : ''
-    turnstileVerified.value = turnstileEnabled.value && (config.verified === true || hasSharedTurnstileVerified())
+    turnstileVerified.value = turnstileEnabled.value && config.verified === true
 
     if (turnstileSiteKey.value && (turnstileLoginEnabled.value || (turnstileEnabled.value && !turnstileVerified.value))) {
       verification.value = 'loading'
@@ -105,7 +98,7 @@ export function useTurnstile() {
       turnstileEnabled.value = false
       turnstileLoginEnabled.value = false
       turnstileSiteKey.value = ''
-      turnstileToken.value = getTurnstileToken()
+      turnstileToken.value = ''
       turnstileVerified.value = false
       if (loginError) loginError.value = ''
       removeTurnstile('#admin-turnstile-container')
@@ -116,7 +109,6 @@ export function useTurnstile() {
         await applyTurnstileConfig(result.data)
       }
       if (version !== configRequestVersion) return false
-      turnstileToken.value = getTurnstileToken()
       const config = result.data
       const valid = !result.error && !!config && ['turnstile_enabled', 'turnstile_login_enabled']
         .every(key => [true, false, 'true', 'false'].includes(config[key]))
@@ -124,7 +116,6 @@ export function useTurnstile() {
       return valid
     } catch (e) {
       if (version !== configRequestVersion) return false
-      turnstileToken.value = getTurnstileToken()
       verification.value = 'failed'
       console.error('Failed to load Turnstile config:', e)
       return false
@@ -133,13 +124,13 @@ export function useTurnstile() {
 
   const clearTurnstile = () => {
     turnstileToken.value = ''
-    clearTurnstileToken()
   }
 
   return {
     verification,
     dispose() {
       configRequestVersion++
+      clearTurnstile()
       removeTurnstile('#admin-turnstile-container')
     },
     turnstileEnabled,
@@ -147,7 +138,6 @@ export function useTurnstile() {
     turnstileSiteKey,
     turnstileToken,
     turnstileVerified,
-    hasSharedTurnstileVerified,
     loadTurnstileConfig,
     renderTurnstile,
     resetTurnstile,

@@ -343,7 +343,7 @@ export default {
   loginRequired: '1 日を超える履歴データを表示するにはログインしてください',
   loginRequiredTitle: 'ログインが必要です',
   verificationFailed: '検証に失敗しました',
-  refreshToRetry: 'ページを更新して再試行してください',
+  refreshToRetry: '再読み込みして再試行するか、新しいタブで開いてください',
   verificationError: '検証エラー',
   turnstileNotSupported: 'Turnstile 非対応',
   turnstileNotSupportedDesc: 'リモートエンドポイントの 1 つで Turnstile が有効になっています。このダッシュボードを使用するには、リモートサイトで無効にしてください。',

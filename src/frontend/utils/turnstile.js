@@ -1,9 +1,8 @@
-import { http, DEFAULT_REQUEST_TIMEOUT_MS } from './http'
-import { STORAGE } from './constants'
+import { http, DEFAULT_REQUEST_TIMEOUT_MS } from './http.js'
+import { getApiBases } from './config.js'
+import { getTurnstileState } from './turnstileStorage.js'
 
 const TURNSTILE_SCRIPT_SRC = 'https://challenges.cloudflare.com/turnstile/v0/api.js'
-const TURNSTILE_TOKEN_KEY = STORAGE.TURNSTILE_TOKEN
-const TURNSTILE_VERIFIED_KEY = STORAGE.TURNSTILE_VERIFIED
 
 let turnstileScriptPromise = null
 
@@ -11,19 +10,27 @@ export const isTurnstileValueEnabled = (value) => value === true || value === 't
 
 const normalizeTurnstileSiteKey = (value) => String(value || '').trim()
 
-export const setTurnstileToken = (token) => {
-  if (token) {
-    localStorage.setItem(TURNSTILE_TOKEN_KEY, token)
-  }
+// A challenge belongs to one API only. Parallel callbacks share its request,
+// and ordinary requests can wait for the ticket without sending the challenge.
+export const exchangeTurnstileToken = (token, apiIndex = 0) => {
+  const baseUrl = getApiBases()[apiIndex]
+  if (!baseUrl || !token) return Promise.resolve(false)
+  const site = getTurnstileState(baseUrl)
+  if (site.exchange) return site.exchange.promise
+
+  const exchange = { token }
+  exchange.promise = http.get('/api/config', {
+    baseUrl,
+    turnstileToken: exchange.token,
+    includeAuth: false,
+    includeTurnstileVerified: false,
+    autoRedirect: false,
+    timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS
+  }).then(({ data }) => data?.verified === true && !!(data.turnstile_verified || data.authorization))
+    .finally(() => { site.exchange = null })
+  site.exchange = exchange
+  return exchange.promise
 }
-
-export const getTurnstileToken = () => localStorage.getItem(TURNSTILE_TOKEN_KEY) || ''
-
-export const clearTurnstileToken = () => {
-  localStorage.removeItem(TURNSTILE_TOKEN_KEY)
-}
-
-export const hasSharedTurnstileVerified = () => !!localStorage.getItem(TURNSTILE_VERIFIED_KEY)
 
 export const getTurnstileEnabledSites = (results, mode = 'global') => {
   return results
@@ -43,30 +50,12 @@ export const getTurnstileEnabledSites = (results, mode = 'global') => {
     }))
 }
 
-export const hasTurnstileSiteKeyMismatch = (sites) => {
-  const keys = [...new Set(sites.map(site => site.siteKey).filter(Boolean))]
-  return sites.some(site => !site.siteKey) || keys.length > 1
-}
+const configOptions = { autoRedirect: false, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS }
 
-export const fetchAllTurnstileConfigs = async () => {
-  let results = await http.getAll('/api/config', { includeAuth: true, includeTurnstile: true, autoRedirect: false, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS })
-  if (results.some(r => r.status === 403 || r.timeout)) {
-    localStorage.removeItem(STORAGE.TURNSTILE_TOKEN)
-    localStorage.removeItem(STORAGE.TURNSTILE_VERIFIED)
-    results = await http.getAll('/api/config', { includeAuth: true, includeTurnstile: false, includeTurnstileVerified: false, autoRedirect: false, timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS })
-  }
-  return results
-}
+export const fetchAllTurnstileConfigs = () => http.getAll('/api/config', configOptions)
 
-export const fetchTurnstileConfigByIndex = async (apiIndex = 0) => {
-  return http.getByIndex('/api/config', apiIndex, {
-    includeAuth: true,
-    includeTurnstile: false,
-    includeTurnstileVerified: false,
-    autoRedirect: false,
-    timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS
-  })
-}
+export const fetchTurnstileConfigByIndex = (apiIndex = 0) =>
+  http.getByIndex('/api/config', apiIndex, configOptions)
 
 export const loadTurnstileScript = () => {
   if (typeof window !== 'undefined' && window.turnstile) {

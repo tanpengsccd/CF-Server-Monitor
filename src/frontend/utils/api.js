@@ -1,10 +1,11 @@
+import { safeStorage } from './safeStorage.js'
 import { subscriptionFrame } from '../../utils/liveSubscription.js'
-import { http } from './http'
-import { getApiBases, getWsBase, hasMultipleApiBases, getTitle } from './config'
-import { DEFAULT_SITE_TITLE, FRONTEND_WS_TIMEOUT_MINUTES_MAX, LATENCY_WINDOW, STORAGE } from './constants'
+import { http, isVerificationFailure } from './http.js'
+import { getApiBases, getWsBase, hasMultipleApiBases, getTitle } from './config.js'
+import { DEFAULT_SITE_TITLE, FRONTEND_WS_TIMEOUT_MINUTES_MAX, LATENCY_WINDOW, STORAGE } from './constants.js'
 import { ref } from 'vue'
 import { normalizeTimestamp } from './time.js'
-import { TIME } from './constants'
+import { TIME } from './constants.js'
 import { resolveDisplayMode } from './displayMode.js'
 
 export const VERSION = ref('')
@@ -53,13 +54,7 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
     return getWsBase()
   }
 
-  const getJwtToken = () => {
-    try {
-      return localStorage.getItem(STORAGE.JWT_TOKEN) || ''
-    } catch (_) {
-      return ''
-    }
-  }
+  const getJwtToken = () => safeStorage.getItem(STORAGE.JWT_TOKEN) || ''
 
   const isSameHostWebSocket = (url) => {
     if (typeof window === 'undefined' || !window.location) return false
@@ -366,9 +361,11 @@ const createEmptyMergedData = () => ({
   }
 })
 
-const mergeSiteResult = (mergedData, { data, error, baseUrl }, multiSite, localTitle) => {
+const mergeSiteResult = (mergedData, result, multiSite, localTitle) => {
+  const { data, error, baseUrl } = result
   if (error || !data || data.error || (!Array.isArray(data.servers) && !data.latestMetricsMap)) {
-    mergedData.failedSites.push({ source: baseUrl, reason: error || data?.error || 'empty response' })
+    const reason = isVerificationFailure(result) ? 'verificationFailed' : error || data?.error || 'empty response'
+    mergedData.failedSites.push({ source: baseUrl, reason })
     return
   }
   mergedData.loadedSites.push(baseUrl)
@@ -458,23 +455,20 @@ export const adminApi = async (data, apiIndex = 0, options) => {
 }
 
 export const login = async (username, password, turnstileToken = '', apiIndex = 0, current = () => true) => {
-  if (turnstileToken) {
-    localStorage.setItem(STORAGE.TURNSTILE_TOKEN, turnstileToken)
-  }
-  const result = await http.postByIndex('/admin/api', { action: 'login', username, password }, apiIndex, { autoRedirect: false, timeoutMs: 15000 })
+  const result = await http.postByIndex('/admin/api', { action: 'login', username, password }, apiIndex, { turnstileToken, autoRedirect: false, timeoutMs: 15000 })
   
   if (current() && !result.error && result.data && result.data.token) {
-    localStorage.setItem(STORAGE.JWT_TOKEN, result.data.token)
+    safeStorage.setItem(STORAGE.JWT_TOKEN, result.data.token)
   }
   return result
 }
 
 export const logout = () => {
-  localStorage.removeItem(STORAGE.JWT_TOKEN)
+  safeStorage.removeItem(STORAGE.JWT_TOKEN)
 }
 
 export const fetchConfig = async (apiIndex = 0, options) => {
-  const result = await http.getByIndex('/api/config', apiIndex, { ...options, includeAuth: true, includeTurnstile: false })
+  const result = await http.getByIndex('/api/config', apiIndex, { ...options, includeAuth: true })
   if (result.error) return null
   if (result.data && result.data.version) {
     VERSION.value = result.data.version

@@ -343,7 +343,7 @@ export default {
   loginRequired: 'Connectez-vous pour voir l’historique de plus d’un jour',
   loginRequiredTitle: 'Connexion requise',
   verificationFailed: 'Échec de la vérification',
-  refreshToRetry: 'Veuillez actualiser la page pour réessayer',
+  refreshToRetry: 'Actualisez la page pour réessayer ou ouvrez-la dans un nouvel onglet',
   verificationError: 'Erreur de vérification',
   turnstileNotSupported: 'Turnstile non pris en charge',
   turnstileNotSupportedDesc: 'Turnstile est activé sur l’un des points d’accès distants. Désactivez-le sur le site distant pour utiliser ce tableau de bord.',

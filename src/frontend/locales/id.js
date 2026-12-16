@@ -343,7 +343,7 @@ export default {
   loginRequired: 'Silakan masuk untuk melihat data historis lebih dari 1 hari',
   loginRequiredTitle: 'Perlu Login',
   verificationFailed: 'Verifikasi gagal',
-  refreshToRetry: 'Segarkan halaman untuk mencoba lagi',
+  refreshToRetry: 'Muat ulang untuk mencoba lagi atau buka halaman ini di tab baru',
   verificationError: 'Kesalahan verifikasi',
   turnstileNotSupported: 'Turnstile Tidak Didukung',
   turnstileNotSupportedDesc: 'Turnstile diaktifkan pada salah satu endpoint remote. Nonaktifkan di situs remote untuk memakai dasbor ini.',

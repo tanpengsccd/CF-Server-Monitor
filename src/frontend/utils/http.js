@@ -1,5 +1,7 @@
-import { getApiBases } from './config'
-import { STORAGE } from './constants'
+import { getApiBases } from './config.js'
+import { STORAGE } from './constants.js'
+import { safeStorage } from './safeStorage.js'
+import { clearVerified, getTurnstileState, saveVerified } from './turnstileStorage.js'
 
 const DEFAULT_ERROR_MESSAGES = {
   401: 'Unauthorized',
@@ -8,7 +10,6 @@ const DEFAULT_ERROR_MESSAGES = {
   500: 'Internal Server Error'
 }
 
-const TURNSTILE_VERIFIED_KEY = STORAGE.TURNSTILE_VERIFIED
 // 启动路径等关键请求的超时时长，需通过 options.timeoutMs 显式启用；
 // 未启用的请求（如 /updateDatabase、长历史查询）保持无超时，避免误伤合法慢接口
 export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000
@@ -30,94 +31,39 @@ const redirectToAdminLogin = () => {
   window.location.assign(adminPath)
 }
 
-const createHeaders = (includeAuth = true, includeTurnstile = true, baseUrl = null, options = {}) => {
-  const {
-    includeTurnstileToken = includeTurnstile,
-    includeTurnstileVerified = true
-  } = options
-  const headers = {
-    'Content-Type': 'application/json'
-  }
-  
+const createHeaders = (site, turnstileToken, { includeAuth = true, includeTurnstileVerified = true }) => {
+  const headers = { 'Content-Type': 'application/json' }
   if (includeAuth) {
-    const token = localStorage.getItem(STORAGE.JWT_TOKEN)
-    if (token) {
-      headers['Authorization'] = 'Bearer ' + token
-    }
+    const token = safeStorage.getItem(STORAGE.JWT_TOKEN)
+    if (token) headers.Authorization = 'Bearer ' + token
   }
-  
-  if (includeTurnstile && includeTurnstileToken) {
-    const turnstileToken = localStorage.getItem(STORAGE.TURNSTILE_TOKEN)
-    if (turnstileToken) {
-      headers['X-Turnstile-Token'] = turnstileToken
-    }
+  if (turnstileToken) {
+    headers['X-Turnstile-Token'] = turnstileToken
+  } else if (includeTurnstileVerified && site.verified) {
+    headers['X-Turnstile-Verified'] = site.verified
   }
-
-  if (includeTurnstileVerified) {
-    const turnstileVerified = localStorage.getItem(TURNSTILE_VERIFIED_KEY)
-    if (turnstileVerified) {
-      headers['X-Turnstile-Verified'] = turnstileVerified
-    }
-  }
-  
   return headers
 }
 
-const handleResponse = async (res, options = {}) => {
-  const { autoRedirect = true, baseUrl = null } = options
-  
+const handleResponse = async (res, { autoRedirect = true }) => {
+  let payload
+  try { payload = await res.json() } catch { payload = null }
+  if (res.ok) return { data: payload, status: res.status }
+
+  const code = payload?.code ?? res.status
+  const message = payload?.message ?? null
+  const error = payload?.error || (typeof code === 'string' && code) || message ||
+    DEFAULT_ERROR_MESSAGES[res.status] || 'Request failed'
   if (res.status === 401) {
-    localStorage.removeItem(STORAGE.JWT_TOKEN)
-    if (autoRedirect) {
-      redirectToAdminLogin()
-    }
-    return { error: DEFAULT_ERROR_MESSAGES[401], status: 401 }
+    safeStorage.removeItem(STORAGE.JWT_TOKEN)
+    if (autoRedirect) redirectToAdminLogin()
   }
-  
-  if (res.status === 403) {
-    localStorage.removeItem(STORAGE.TURNSTILE_TOKEN)
-    localStorage.removeItem(TURNSTILE_VERIFIED_KEY)
-    if (autoRedirect) {
-      window.location.reload()
-    }
-    return { error: DEFAULT_ERROR_MESSAGES[403], status: 403 }
-  }
-  
-  if (!res.ok) {
-    let errorMessage = DEFAULT_ERROR_MESSAGES[res.status] || 'Request failed'
-    let errorCode = res.status
-    let errorMessageKey = null
-    try {
-      const data = await res.json()
-      if (data.message) {
-        errorMessageKey = data.message
-      }
-      if (data.error) {
-        errorMessage = data.error
-      }
-      if (data.code) {
-        errorCode = data.code
-        if (!data.error && typeof data.code === 'string') {
-          errorMessage = data.code
-        }
-      }
-    } catch (e) {
-      // ignore
-    }
-    return { error: errorMessage, code: errorCode, status: res.status, message: errorMessageKey }
-  }
-  
-  try {
-    const data = await res.json()
-    if (data && data.turnstile_verified) {
-      localStorage.setItem(TURNSTILE_VERIFIED_KEY, data.turnstile_verified)
-      localStorage.removeItem(STORAGE.TURNSTILE_TOKEN)
-    }
-    return { data, status: res.status }
-  } catch (e) {
-    return { data: null, status: res.status }
-  }
+  return { error, code, status: res.status, message }
 }
+
+export const isVerificationFailure = (result) => result.status === 403 &&
+  [result.error, result.code, result.message].some(value =>
+    value === 'Turnstile verification failed' || value === 'verificationFailed')
 
 const doFetch = async (url, init, timeoutMs = null) => {
   if (!timeoutMs) {
@@ -136,47 +82,52 @@ const doFetch = async (url, init, timeoutMs = null) => {
   }
 }
 
-const request = async (method, url, body, options = {}) => {
-  const { includeAuth = true, includeTurnstile = true, autoRedirect = true, baseUrl = null, timeoutMs = null } = options
-  const headers = createHeaders(includeAuth, includeTurnstile, baseUrl, options)
-  const base = baseUrl || getApiBases()[0]
-
-  try {
-    const res = await doFetch(`${base}${url}`, {
-      method,
-      headers,
-      body: body != null ? JSON.stringify(body) : undefined,
-      signal: options.signal,
-      credentials: 'include'
-    }, timeoutMs)
-    return { ...(await handleResponse(res, { autoRedirect, baseUrl: base })), baseUrl: base }
-  } catch (e) {
-    if (e.name === 'AbortError') {
-      return { error: 'timeout', status: 0, baseUrl: base, timeout: true }
-    }
-    return { error: e.message || 'Network error', status: 0, baseUrl: base }
+// Only single-target requests may supply a challenge, never getAll/postAll.
+const fetchWithBase = async (baseUrl, url, options, method = 'GET', body = null, turnstileToken = '') => {
+  const site = getTurnstileState(baseUrl)
+  if (site.exchange && !turnstileToken && options.includeTurnstileVerified !== false) {
+    await site.exchange.promise
   }
-}
 
-const fetchWithBase = async (baseUrl, url, options, method = 'GET', body = null) => {
-  const { includeAuth = true, includeTurnstile = true, autoRedirect = true, timeoutMs = null } = options
-  const headers = createHeaders(includeAuth, includeTurnstile, baseUrl, options)
+  const headers = createHeaders(site, turnstileToken, options)
+  const sent = headers['X-Turnstile-Verified']
+  const fetchOnce = async (requestHeaders) => {
+    const res = await doFetch(`${baseUrl.replace(/\/+$/, '')}${url}`, {
+      method, headers: requestHeaders, body, signal: options.signal, credentials: 'include'
+    }, options.timeoutMs)
+    return handleResponse(res, options)
+  }
 
   try {
-    const res = await doFetch(`${baseUrl}${url}`, {
-      method,
-      headers,
-      body,
-      signal: options.signal,
-      credentials: 'include'
-    }, timeoutMs)
-    const result = await handleResponse(res, { autoRedirect, baseUrl })
+    let result = await fetchOnce(headers)
+    const isConfig = method === 'GET' && url === '/api/config'
+    // Old Workers reject stale config tickets. Never replay a challenge, a
+    // write, or an unrelated permission denial.
+    if (sent && method === 'GET' && (isVerificationFailure(result) ||
+        (isConfig && result.status === 403 && result.error === 'Forbidden'))) {
+      clearVerified(site, sent)
+      result = await fetchOnce(createHeaders(site, '', options))
+    }
+    if (isConfig && result.data?.verified === false) clearVerified(site, sent)
+    if (isConfig && result.data?.verified === true && result.data.turnstile_verified) {
+      saveVerified(site, result.data.turnstile_verified)
+    }
     return { ...result, baseUrl }
   } catch (e) {
     if (e.name === 'AbortError') {
       return { error: 'timeout', status: 0, baseUrl, timeout: true }
     }
     throw e
+  }
+}
+
+const request = async (method, url, body, options = {}) => {
+  const baseUrl = options.baseUrl || getApiBases()[0]
+  try {
+    const payload = body != null ? JSON.stringify(body) : null
+    return await fetchWithBase(baseUrl, url, options, method, payload, options.turnstileToken)
+  } catch (e) {
+    return { error: e.message || 'Network error', status: 0, baseUrl }
   }
 }
 
@@ -263,7 +214,7 @@ export const http = {
 }
 
 export const isAdminLoggedIn = () => {
-  return !!localStorage.getItem(STORAGE.JWT_TOKEN)
+  return !!safeStorage.getItem(STORAGE.JWT_TOKEN)
 }
 
 export default http
