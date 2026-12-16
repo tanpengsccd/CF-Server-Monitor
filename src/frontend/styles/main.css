@@ -5582,6 +5582,14 @@ body.mikus-theme .mikus-stats-mascot-img {
     font-size: 12px;
     color: var(--text-primary);
 }
+.fleet-tools a {
+    color: var(--accent-blue);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+}
+.fleet-tools a:hover {
+    color: var(--accent-green);
+}
 .fleet-tools .toolbar-input { flex: 1 1 200px; min-width: 0; }
 .fleet-tools .btn[aria-pressed="true"] {
     border-color: var(--accent-green);

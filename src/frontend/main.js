@@ -208,10 +208,10 @@ const showTurnstileError = (title, desc) => {
   const loading = document.getElementById('loading')
   if (loading) {
     loading.innerHTML = `
-      <div class="loading-content">
+      <div class="loading-content" style="padding: 0 16px; max-width: 100%; box-sizing: border-box;">
         <div style="font-size: 48px; margin-bottom: 16px;">⚠️</div>
-        <div class="loading-text" style="color: #f85149;">${title}</div>
-        <div style="font-size: 12px; color: #6b7280; margin-top: 12px; max-width: 480px; text-align: center; line-height: 1.6;"><a target="_blank" rel="noopener noreferrer" href="${escapeHtml(window.location.href)}">${desc} ↗</a></div>
+        <div class="loading-text" style="color: var(--accent-red, #f85149); animation: none;">${escapeHtml(title)}</div>
+        <div style="font-size: 13px; margin-top: 12px; max-width: 480px; text-align: center; line-height: 1.6;"><a target="_blank" rel="noopener noreferrer" href="${escapeHtml(window.location.href)}" style="color: var(--accent-blue, #4da6ff); text-decoration: underline; text-underline-offset: 3px;">${escapeHtml(desc)} ↗</a></div>
       </div>
     `
   }
