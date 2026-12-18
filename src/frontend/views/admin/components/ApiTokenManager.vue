@@ -7,22 +7,12 @@
       <p v-if="envKeyConfigured" class="api-token-env-badge">✓ {{ trans.apiTokenEnvHint }}</p>
 
       <div class="api-mcp-endpoints">
-        <div class="api-mcp-endpoint-card">
-          <div class="api-mcp-endpoint-label">{{ trans.apiMcpOAuthEndpointLabel }}</div>
+        <div v-for="endpoint in endpoints" :key="endpoint.kind" class="api-mcp-endpoint-card">
+          <div class="api-mcp-endpoint-label">{{ endpoint.label }}</div>
           <div class="api-mcp-endpoint-row">
-            <code class="api-mcp-endpoint-url">{{ mcpEndpointUrl }}</code>
-            <button type="button" class="btn btn-sm" @click="copyEndpoint('mcp')">
-              {{ copiedKind === 'mcp' ? `✓ ${trans.apiTokenCopied}` : `📋 ${trans.apiMcpCopyUrl}` }}
-            </button>
-          </div>
-        </div>
-
-        <div class="api-mcp-endpoint-card">
-          <div class="api-mcp-endpoint-label">OpenAPI 3.1 / REST API v1</div>
-          <div class="api-mcp-endpoint-row">
-            <code class="api-mcp-endpoint-url">{{ openApiUrl }}</code>
-            <button type="button" class="btn btn-sm" @click="copyEndpoint('openapi')">
-              {{ copiedKind === 'openapi' ? `✓ ${trans.apiTokenCopied}` : `🔗 ${trans.apiMcpCopyUrl}` }}
+            <code class="api-mcp-endpoint-url">{{ endpoint.url }}</code>
+            <button type="button" class="btn btn-sm" @click="copyEndpoint(endpoint.kind, endpoint.url)">
+              {{ copiedKind === endpoint.kind ? `✓ ${trans.apiTokenCopied}` : `📋 ${trans.apiMcpCopyUrl}` }}
             </button>
           </div>
         </div>
@@ -130,12 +120,18 @@
             {{ copiedKind === 'raw' ? `✓ ${trans.apiTokenCopied}` : trans.apiTokenCopyToken }}
           </button>
         </div>
+        <div class="api-token-created-row">
+          <span>{{ trans.apiTokenBaseUrl }} · <code class="api-token-code">{{ urls.root }}</code></span>
+          <button type="button" class="btn btn-sm" @click="copyEndpoint('createdRoot', urls.root)">
+            {{ copiedKind === 'createdRoot' ? `✓ ${trans.apiTokenCopied}` : trans.apiMcpCopyUrl }}
+          </button>
+        </div>
       </div>
 
       <div class="form-row">
         <div class="form-group flex-1">
           <label class="form-label" for="api-token-name">{{ trans.apiTokenName }}</label>
-          <input id="api-token-name" v-model.trim="name" class="form-input" type="text" maxlength="80" :disabled="busy" :placeholder="trans.apiTokenNamePlaceholder">
+          <input ref="nameInput" id="api-token-name" v-model.trim="name" class="form-input" type="text" maxlength="80" :disabled="busy" :placeholder="trans.apiTokenNamePlaceholder">
         </div>
         <div class="form-group flex-1">
           <label class="form-label" for="api-token-scope">{{ trans.apiTokenScope }}</label>
@@ -157,7 +153,7 @@
 
       <div class="form-group">
         <label class="form-label" for="api-token-password">{{ trans.apiTokenPassword }}</label>
-        <input id="api-token-password" v-model="password" class="form-input" type="password" autocomplete="current-password" :disabled="busy" :placeholder="trans.apiTokenPassword" @keyup.enter="create">
+        <input id="api-token-password" v-model="password" class="form-input" type="password" autocomplete="current-password" :disabled="busy" :placeholder="trans.apiTokenPassword">
       </div>
 
       <button type="button" class="btn btn-primary" :disabled="busy || !name || !password" @click="create">
@@ -206,9 +202,12 @@
 import { computed, nextTick, onScopeDispose, ref, watch } from 'vue'
 import { http } from '../../../utils/http.js'
 import { getApiBases } from '../../../utils/config.js'
+import { getApiTokenUrls } from '../../../utils/apiTokenUrls.js'
 import { copyTextToClipboard } from '../../../utils/clipboard.js'
 
+const emit = defineEmits(['prefilled'])
 const props = defineProps({
+  prefill: { type: Object, default: null },
   trans: { type: Object, required: true },
   apiIndex: { type: Number, default: 0 },
   activeTab: { type: String, default: '' }
@@ -218,6 +217,7 @@ const isActive = computed(() => props.activeTab === 'apiMcp')
 
 const tokens = ref([])
 const envKeyConfigured = ref(false)
+const nameInput = ref(null)
 const name = ref('')
 const scope = ref('full')
 const expiresInDays = ref('')
@@ -246,6 +246,17 @@ const currentBaseUrl = computed(() => {
 
 const mcpEndpointUrl = computed(() => `${currentBaseUrl.value}/mcp`)
 const openApiUrl = computed(() => `${currentBaseUrl.value}/api/v1/openapi.json`)
+
+const urls = getApiTokenUrls(window.location.origin)
+const endpoints = computed(() => [
+  { kind: 'root', label: props.trans.apiTokenBaseUrl, url: urls.root },
+  { kind: 'rest', label: 'REST API v1', url: urls.rest },
+  { kind: 'mcp', label: props.trans.apiMcpOAuthEndpointLabel, url: urls.mcp },
+  ...(currentBaseUrl.value === urls.root ? [] : [
+    { kind: 'siteMcp', label: 'MCP · ' + currentBaseUrl.value, url: mcpEndpointUrl.value }
+  ]),
+  { kind: 'openapi', label: 'OpenAPI 3.1', url: openApiUrl.value }
+])
 
 const auditFilterOptions = computed(() => [
   { key: 'all', label: props.trans.apiMcpAuditFilterAll },
@@ -334,6 +345,17 @@ watch(() => [isActive.value, props.apiIndex], ([active]) => {
   }
 }, { immediate: true })
 
+watch(() => props.prefill, async draft => {
+  if (!draft) return
+  name.value = draft.name
+  scope.value = draft.scope
+  password.value = ''
+  await nextTick()
+  nameInput.value?.focus()
+  nameInput.value?.scrollIntoView({ block: 'center' })
+  emit('prefilled')
+}, { immediate: true })
+
 const markCopied = (kind) => {
   copiedKind.value = kind
   if (copyTimer) clearTimeout(copyTimer)
@@ -345,8 +367,7 @@ const copyRawToken = async () => {
   if (await copyTextToClipboard(newlyCreatedToken.value)) markCopied('raw')
 }
 
-const copyEndpoint = async (kind) => {
-  const url = kind === 'mcp' ? mcpEndpointUrl.value : openApiUrl.value
+const copyEndpoint = async (kind, url) => {
   if (url && await copyTextToClipboard(url)) {
     markCopied(kind)
   }
@@ -485,7 +506,7 @@ const confirmRevoke = async (item) => {
 .section-title-inline { margin-bottom: 0 !important; }
 .api-token-hint { margin: 0 0 12px; font-size: 0.86em; opacity: 0.78; line-height: 1.5; }
 .api-token-env-badge { margin: 0 0 12px; font-size: 0.84em; color: #10b981; }
-.api-mcp-endpoints { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; margin-bottom: 14px; }
+.api-mcp-endpoints { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr)); gap: 12px; margin-bottom: 14px; }
 .api-mcp-endpoint-card { padding: 10px 12px; border: 1px solid var(--border-color, #444); border-radius: 8px; background: rgba(128, 128, 128, 0.06); }
 .api-mcp-endpoint-label { font-size: 0.82em; opacity: 0.8; margin-bottom: 6px; }
 .api-mcp-endpoint-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
@@ -494,6 +515,7 @@ const confirmRevoke = async (item) => {
 .api-token-created-box { padding: 10px 12px; margin-bottom: 14px; border: 1px solid rgba(16, 185, 129, 0.45); border-radius: 6px; background: rgba(16, 185, 129, 0.08); }
 .api-token-created-tip { font-size: 0.84em; margin-bottom: 6px; font-weight: 600; }
 .api-token-created-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.api-token-created-row + .api-token-created-row { margin-top: 8px; }
 .api-token-code { word-break: break-all; font-size: 0.88em; user-select: all; }
 .api-token-list { list-style: none; padding: 0; margin: 0; }
 .api-token-item { border-bottom: 1px solid var(--border-color, #444); padding: 10px 0; }

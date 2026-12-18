@@ -672,6 +672,7 @@ export default {
   apiMcpService: 'Layanan API/MCP',
   apiMcpQuickConnectTitle: 'Koneksi Cepat & Endpoint',
   apiMcpOAuthEndpointLabel: 'Endpoint MCP Jarak Jauh (mendukung OAuth 2.1 Gemini / Claude.ai / ChatGPT)',
+  apiTokenBaseUrl: 'URL dasar panel / API',
   apiMcpCopyUrl: 'Salin URL',
   apiMcpAuthorizedTokensTitle: 'Token Resmi & Koneksi OAuth',
   apiMcpCreateTokenTitle: 'Buat Token API Statis',

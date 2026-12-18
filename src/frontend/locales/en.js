@@ -672,6 +672,7 @@ export default {
   apiMcpService: 'API / MCP',
   apiMcpQuickConnectTitle: 'Quick Connect & Endpoints',
   apiMcpOAuthEndpointLabel: 'Remote MCP Endpoint (Gemini / Claude.ai / ChatGPT OAuth 2.1 ready)',
+  apiTokenBaseUrl: 'Panel / API base URL',
   apiMcpCopyUrl: 'Copy URL',
   apiMcpAuthorizedTokensTitle: 'Authorized Tokens & OAuth Connections',
   apiMcpCreateTokenTitle: 'Create Static API Token',

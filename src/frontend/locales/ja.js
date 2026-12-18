@@ -672,6 +672,7 @@ export default {
   apiMcpService: 'API/MCP サービス',
   apiMcpQuickConnectTitle: 'クイック接続とエンドポイント',
   apiMcpOAuthEndpointLabel: 'リモート MCP エンドポイント（Gemini / Claude.ai / ChatGPT OAuth 2.1 対応）',
+  apiTokenBaseUrl: 'パネル / API ベース URL',
   apiMcpCopyUrl: 'URL をコピー',
   apiMcpAuthorizedTokensTitle: '承認済みトークンと OAuth 接続',
   apiMcpCreateTokenTitle: '静的 API トークンを作成',

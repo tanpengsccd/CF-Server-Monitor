@@ -182,6 +182,8 @@
         />
 
         <ApiTokenManager v-if="activeTab === 'apiMcp'"
+          :prefill="tokenPrefill"
+          @prefilled="consumeTokenLink"
           :trans="trans"
           :active-tab="activeTab"
           :api-index="selectedApiIndex"
@@ -546,6 +548,7 @@ import { normalizeDisplayMode, resolveDisplayMode } from '../../utils/displayMod
 import { applyMikusThemeOptions } from '../../utils/themeOptions.js'
 import { FRONTEND_WS_TIMEOUT_MINUTES_MAX, HISTORY, STORAGE } from '../../utils/constants.js'
 import { usePasswordVisibility } from '../../composables/usePasswordVisibility'
+import { useApiTokenDeepLink } from './composables/useApiTokenDeepLink'
 import { useAdminEditDeepLink } from './composables/useAdminEditDeepLink'
 import { detectBillingCycle, detectCurrencySymbol, normalizeBillingCycle, normalizeCurrency, normalizePrice, renewExpireDateIfNeeded } from '../../utils/server.js'
 
@@ -1997,6 +2000,10 @@ const openEditModal = (server) => {
   currentServerName.value = server.name || ''
   showEditModal.value = true
 }
+
+const { prefill: tokenPrefill, consume: consumeTokenLink } = useApiTokenDeepLink({
+  route, router, isLoggedIn, activeTab, settingsReady
+})
 
 useAdminEditDeepLink({ route, router, isLoggedIn, servers, activeTab, openEditModal })
 

@@ -672,6 +672,7 @@ export default {
   apiMcpService: 'API/MCP 服务',
   apiMcpQuickConnectTitle: '快速接入与端点',
   apiMcpOAuthEndpointLabel: 'MCP 远程端点（支持 Gemini / Claude.ai / ChatGPT OAuth 2.1 直连）',
+  apiTokenBaseUrl: '面板 / API 根地址',
   apiMcpCopyUrl: '复制地址',
   apiMcpAuthorizedTokensTitle: '已授权令牌与 OAuth 连接',
   apiMcpCreateTokenTitle: '新建静态 API Token',
