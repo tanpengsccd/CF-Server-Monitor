@@ -11,11 +11,22 @@ import {
 } from './serverMutations.js';
 export { ServiceError } from './serverMutations.js';
 
-import { initDatabase, getLatestMetricsForAllServers, getMetricsHistory, clearHistory } from '../database/schema.js';
+import { initDatabase, getLatestMetrics, getLatestMetricsForAllServers, getMetricsHistory, clearHistory } from '../database/schema.js';
 import { updateDatabase, addServerColumns } from '../database/updateDatabase.js';
 import { HISTORY_PARTITION_PICK_SQL, insertServerWithPartition } from '../database/indexOptimization.js';
-import { getAllServers, getServerDetail, clearServersListCache } from '../utils/cache.js';
-import { mergeMetricsIntoServer } from '../utils/metrics.js';
+import {
+  getAllServers,
+  getServerDetail,
+  clearServersListCache,
+  getLatestMetricsCache,
+  clearLatestMetricsCache
+} from '../utils/cache.js';
+import { DASHBOARD_LATEST_REPORT_ID_CHUNK_SIZE } from '../utils/config.js';
+import {
+  getLatestReportSampleTimestamp,
+  getWorkerLatestReportUpdates
+} from '../utils/latestReportCache.js';
+import { coerceNumericMetricFields, mergeMetricsIntoServer } from '../utils/metrics.js';
 import { parseFrameAncestorOrigins } from '../utils/csp.js';
 import {
   GB,
@@ -84,20 +95,39 @@ import {
   getAssetMeta,
   getAssetMetaMap,
   invalidateAssetMetaCache,
+  invalidateDdnsCache,
   isAssetMetaEmpty,
   listAuditLogs,
+  loadCachedDdnsMap,
   mergeAndValidateAssetMeta,
+  parseDdnsDomains,
   recordAuditLog,
   upsertAssetMeta,
   upsertServerDdnsConfig
 } from './harnessStorage.js';
 import {
+  isValidIpv4,
+  isValidIpv6,
   listDdnsOverview,
   syncDdnsTargets,
   testCloudflareDdnsConnection
 } from './ddnsService.js';
 
 const ONLINE_THRESHOLD_MS = 300000;
+const LIVE_WORKER_FRESH_MS = 30 * 1000;
+const LIVE_OVERLAY_DYNAMIC_FIELDS = Object.freeze([
+  'cpu',
+  'ram_used', 'ram_total',
+  'swap_used', 'swap_total',
+  'disk_used', 'disk_total',
+  'net_in_speed', 'net_out_speed',
+  'net_rx', 'net_tx',
+  'processes', 'tcp_conn', 'udp_conn',
+  'ping_ct', 'ping_cu', 'ping_cm', 'ping_bd',
+  'ping_node_1', 'ping_node_2', 'ping_node_3', 'ping_node_4',
+  'loss_ct', 'loss_cu', 'loss_cm', 'loss_bd',
+  'loss_node_1', 'loss_node_2', 'loss_node_3', 'loss_node_4'
+]);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SECRET_SETTING_FIELDS = ['tg_bot_token', 'cloudflare_token', 'cf_dns_token', 'turnstile_secret_key', 'app_password'];
 const CREDENTIAL_FIELDS = ['username', 'password', 'jwt_secret'];
@@ -452,6 +482,266 @@ function toCompactServerItem(item) {
   return compact;
 }
 
+function isTruthyFlag(value) {
+  return value === true || value === 'true' || value === '1' || value === 1;
+}
+
+function normalizeLiveTimestampMs(value, fallback = 0) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return fallback;
+  return num < 10000000000 ? num * 1000 : num;
+}
+
+function computeUptimeSeconds(bootTime, referenceMs) {
+  if (bootTime === null || bootTime === undefined || bootTime === '') return null;
+  let bootTimeMs = null;
+  const num = Number(bootTime);
+  if (Number.isFinite(num) && num > 0) {
+    bootTimeMs = num < 1e12 ? num * 1000 : num;
+  } else {
+    const parsed = Date.parse(String(bootTime).trim());
+    if (Number.isFinite(parsed) && parsed > 0) {
+      bootTimeMs = parsed;
+    }
+  }
+  if (bootTimeMs === null) return null;
+  const refMs = Number(referenceMs);
+  if (!Number.isFinite(refMs) || refMs <= 0) return null;
+  const normalizedRefMs = refMs < 1e12 ? refMs * 1000 : refMs;
+  const diffSec = Math.floor((normalizedRefMs - bootTimeMs) / 1000);
+  return diffSec >= 0 ? diffSec : null;
+}
+
+function projectCardProbeMetric(item, configField, metricField) {
+  const cfgVal = item?.[configField];
+  if (cfgVal === 0 || cfgVal === '0') return false;
+  const value = item?.[metricField];
+  if (value === false || value === 'false') return false;
+  return value ?? null;
+}
+
+function buildDdnsSummaryForServer(ddnsCfg, item) {
+  const domains = ddnsCfg ? parseDdnsDomains(ddnsCfg.domains?.length ? ddnsCfg.domains : ddnsCfg.domain) : [];
+  const enabled = Boolean(ddnsCfg?.enabled);
+  const recordTypes = ddnsCfg?.record_types || 'both';
+  const lastSyncedIpv4 = ddnsCfg?.last_synced_ipv4 || '';
+  const lastSyncedIpv6 = ddnsCfg?.last_synced_ipv6 || '';
+  const currentIpv4 = isValidIpv4(item?.ip_v4_address || item?.ip_v4)
+    ? String(item.ip_v4_address || item.ip_v4).trim()
+    : '';
+  const currentIpv6 = isValidIpv6(item?.ip_v6_address || item?.ip_v6)
+    ? String(item.ip_v6_address || item.ip_v6).trim()
+    : '';
+  const ipv4Drifted = Boolean(
+    enabled && domains.length > 0 &&
+    (recordTypes === 'A' || recordTypes === 'both') &&
+    currentIpv4 && currentIpv4 !== lastSyncedIpv4
+  );
+  const ipv6Drifted = Boolean(
+    enabled && domains.length > 0 &&
+    (recordTypes === 'AAAA' || recordTypes === 'both') &&
+    currentIpv6 && currentIpv6 !== lastSyncedIpv6
+  );
+  return {
+    enabled,
+    domains,
+    record_types: recordTypes,
+    proxied: Boolean(ddnsCfg?.proxied),
+    last_synced_ipv4: lastSyncedIpv4,
+    last_synced_ipv6: lastSyncedIpv6,
+    last_status: ddnsCfg?.last_status || '',
+    ip_drifted: ipv4Drifted || ipv6Drifted
+  };
+}
+
+function toCardServerItem(item, ddnsSummary = undefined) {
+  const ramTotal = Number(item.ram_total) || 0;
+  const ramUsed = Number(item.ram_used) || 0;
+  const diskTotal = Number(item.disk_total) || 0;
+  const diskUsed = Number(item.disk_used) || 0;
+  const isOnline = Boolean(item.is_online);
+
+  const card = {
+    id: item.id,
+    name: item.name,
+    server_group: item.server_group,
+    region: item.region,
+    tags: item.tags,
+    note: item.note || '',
+    is_hidden: item.is_hidden === '1' || item.is_hidden === 1,
+    sort_order: Number(item.sort_order) || 0,
+    price: item.price,
+    currency: item.currency,
+    billing_cycle: item.billing_cycle,
+    expire_date: item.expire_date,
+    auto_renewal: item.auto_renewal === '1' || item.auto_renewal === 1,
+    days_until_expire: item.days_until_expire,
+    traffic_limit: item.traffic_limit,
+    traffic_calc_type: item.traffic_calc_type,
+    traffic_overage_action: item.traffic_overage_action || 'none',
+    traffic_throttle_kbps: item.traffic_throttle_kbps ?? null,
+    traffic_exhausted: Boolean(item.traffic_exhausted),
+    traffic_alert_active: Boolean(item.traffic_alert_active),
+    reset_day: item.reset_day ?? 1,
+    traffic_used_percent: item.traffic_used_percent,
+    status: isOnline ? 'online' : 'offline',
+    is_online: isOnline,
+    degraded: Boolean(item.probe_health?.degraded),
+    last_updated: item.last_updated,
+    uptime_seconds: computeUptimeSeconds(item.boot_time, item.last_updated),
+    cpu: Number(item.cpu) || 0,
+    load_avg: item.load_avg ?? '0 0 0',
+    ram_used: ramUsed,
+    ram_total: ramTotal,
+    ram_percent: ramTotal > 0 ? Number(((ramUsed / ramTotal) * 100).toFixed(1)) : 0,
+    swap_used: Number(item.swap_used) || 0,
+    swap_total: Number(item.swap_total) || 0,
+    disk_used: diskUsed,
+    disk_total: diskTotal,
+    disk_percent: diskTotal > 0 ? Number(((diskUsed / diskTotal) * 100).toFixed(1)) : 0,
+    net_in_speed: Number(item.net_in_speed) || 0,
+    net_out_speed: Number(item.net_out_speed) || 0,
+    net_rx: Number(item.net_rx) || 0,
+    net_tx: Number(item.net_tx) || 0,
+    net_rx_monthly: Number(item.net_rx_monthly) || 0,
+    net_tx_monthly: Number(item.net_tx_monthly) || 0,
+    processes: Number(item.processes) || 0,
+    tcp_conn: Number(item.tcp_conn) || 0,
+    udp_conn: Number(item.udp_conn) || 0,
+    ping_ct: projectCardProbeMetric(item, 'custom_ct', 'ping_ct'),
+    ping_cu: projectCardProbeMetric(item, 'custom_cu', 'ping_cu'),
+    ping_cm: projectCardProbeMetric(item, 'custom_cm', 'ping_cm'),
+    ping_bd: projectCardProbeMetric(item, 'custom_bd', 'ping_bd'),
+    loss_ct: projectCardProbeMetric(item, 'custom_ct', 'loss_ct'),
+    loss_cu: projectCardProbeMetric(item, 'custom_cu', 'loss_cu'),
+    loss_cm: projectCardProbeMetric(item, 'custom_cm', 'loss_cm'),
+    loss_bd: projectCardProbeMetric(item, 'custom_bd', 'loss_bd'),
+    ip_v4_address: item.ip_v4_address || '',
+    ip_v6_address: item.ip_v6_address || '',
+    os: item.os || '',
+    arch: item.arch || '',
+    kernel_version: item.kernel_version || '',
+    agent_version: item.agent_version || '',
+    cpu_cores: Number(item.cpu_cores) || 0,
+    cpu_info: item.cpu_info || '',
+    boot_time: item.boot_time || '',
+    asset_meta: {
+      provider: item.asset_meta?.provider || '',
+      instance_id: item.asset_meta?.instance_id || '',
+      ssh_alias: item.asset_meta?.ssh_alias || '',
+      ssh_host: item.asset_meta?.ssh_host || '',
+      ssh_port: Number(item.asset_meta?.ssh_port) || 22,
+      ssh_user: item.asset_meta?.ssh_user || '',
+      panel_url: item.asset_meta?.panel_url || '',
+      renewal_url: item.asset_meta?.renewal_url || '',
+      purpose: item.asset_meta?.purpose || ''
+    }
+  };
+
+  if (ddnsSummary !== undefined) {
+    card.ddns = ddnsSummary;
+  }
+
+  return card;
+}
+
+async function loadLiveUpdatesForServers(env, serverIds, { bypassWorkerFreshness = false, now = Date.now() } = {}) {
+  const normalizedIds = Array.from(new Set(
+    (Array.isArray(serverIds) ? serverIds : [])
+      .map(id => String(id || '').trim())
+      .filter(Boolean)
+  ));
+  const merged = new Map();
+  if (normalizedIds.length === 0) return merged;
+
+  for (const update of getWorkerLatestReportUpdates(normalizedIds, now)) {
+    if (!update?.serverId || !Array.isArray(update.samples) || update.samples.length === 0) continue;
+    merged.set(String(update.serverId), update);
+  }
+
+  const idsForDo = bypassWorkerFreshness
+    ? normalizedIds
+    : normalizedIds.filter(id => {
+        const cached = merged.get(id);
+        return !cached || (now - Number(cached.reportTs || 0)) >= LIVE_WORKER_FRESH_MS;
+      });
+
+  if (idsForDo.length === 0 || !env?.METRICS_BROADCASTER) {
+    return merged;
+  }
+
+  try {
+    const stub = env.METRICS_BROADCASTER.get(env.METRICS_BROADCASTER.idFromName('global'));
+    for (let offset = 0; offset < idsForDo.length; offset += DASHBOARD_LATEST_REPORT_ID_CHUNK_SIZE) {
+      const chunk = idsForDo.slice(offset, offset + DASHBOARD_LATEST_REPORT_ID_CHUNK_SIZE);
+      const res = await stub.fetch('http://internal/latest-report-updates', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ serverIds: chunk })
+      });
+      if (!res.ok) continue;
+      const payload = await res.json();
+      if (!Array.isArray(payload?.updates)) continue;
+      for (const update of payload.updates) {
+        if (!update?.serverId || !Array.isArray(update.samples) || update.samples.length === 0) continue;
+        const sid = String(update.serverId);
+        const existing = merged.get(sid);
+        if (!existing || getLatestReportSampleTimestamp(update) > getLatestReportSampleTimestamp(existing)) {
+          merged.set(sid, update);
+        }
+      }
+    }
+  } catch (_) {
+    // 静默降级：保留 Worker 缓存与 D1 指标，不影响主响应
+  }
+
+  return merged;
+}
+
+function overlayLiveSampleOnMetrics(baseMetrics, liveUpdate) {
+  if (!liveUpdate || !Array.isArray(liveUpdate.samples) || liveUpdate.samples.length === 0) {
+    return baseMetrics;
+  }
+
+  let latestSample = null;
+  let latestSampleTs = 0;
+  for (const sample of liveUpdate.samples) {
+    if (!sample || typeof sample !== 'object') continue;
+    const rawData = sample.data || sample.payload || sample.metrics;
+    if (!rawData || typeof rawData !== 'object' || Array.isArray(rawData)) continue;
+    const ts = normalizeLiveTimestampMs(
+      sample.ts ?? sample.timestamp ?? rawData.sample_timestamp ?? rawData.last_updated ?? rawData.timestamp ?? liveUpdate.reportTs,
+      0
+    );
+    if (ts >= latestSampleTs) {
+      latestSampleTs = ts;
+      latestSample = rawData;
+    }
+  }
+
+  if (!latestSample || latestSampleTs <= 0) return baseMetrics;
+  const baseTs = Number(baseMetrics?.timestamp || 0);
+  if (latestSampleTs <= baseTs) return baseMetrics;
+
+  const coerced = coerceNumericMetricFields(latestSample);
+  const next = baseMetrics ? { ...baseMetrics } : {};
+
+  for (const field of LIVE_OVERLAY_DYNAMIC_FIELDS) {
+    if (Object.prototype.hasOwnProperty.call(coerced, field) && coerced[field] !== undefined) {
+      next[field] = coerced[field];
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(coerced, 'load') && coerced.load !== undefined) {
+    delete next.load;
+    next.load_avg = String(coerced.load);
+  } else if (Object.prototype.hasOwnProperty.call(coerced, 'load_avg') && coerced.load_avg !== undefined) {
+    delete next.load;
+    next.load_avg = String(coerced.load_avg);
+  }
+  next.timestamp = latestSampleTs;
+  return next;
+}
+
 // ============================================================================
 // 1. Overview & Fleet / Billing Summary
 // ============================================================================
@@ -629,20 +919,35 @@ export async function listServersForHarness(env, principal, filters = {}) {
   assertReadPermission(principal);
   await initDatabase(env.DB);
 
-  if (filters.refresh === true || filters.refresh === 'true') {
+  const refresh = isTruthyFlag(filters.refresh);
+  const includeDdns = isTruthyFlag(filters.include_ddns);
+  const live = isTruthyFlag(filters.live);
+  const view = filters.view === 'card' ? 'card' : '';
+
+  if (refresh) {
     clearServersListCache();
+    clearLatestMetricsCache();
     invalidateAssetMetaCache(env.DB);
+    invalidateDdnsCache(env.DB);
   }
 
-  const [servers, latestMetricsMap, assetMetaMap, sys] = await Promise.all([
+  const [servers, latestMetricsMap, assetMetaMap, sys, ddnsMap] = await Promise.all([
     getAllServers(env.DB, true),
     getLatestMetricsForAllServers(env.DB),
     getAssetMetaMap(env.DB),
-    loadSiteSettings(env.DB)
+    loadSiteSettings(env.DB),
+    includeDdns ? loadCachedDdnsMap(env.DB) : Promise.resolve(null)
   ]);
 
   const globalTrafficThreshold = normalizePct(sys?.traffic_alert_threshold);
   const now = Date.now();
+  const liveUpdatesMap = live
+    ? await loadLiveUpdatesForServers(
+        env,
+        servers.map(s => s.id).filter(Boolean),
+        { bypassWorkerFreshness: refresh, now }
+      )
+    : null;
 
   const statusFilter = String(filters.status || 'all').trim().toLowerCase();
   const groupFilter = String(filters.group || '').trim().toLowerCase();
@@ -654,18 +959,27 @@ export async function listServersForHarness(env, principal, filters = {}) {
   const expiringDays = filters.expiring_within_days !== undefined && filters.expiring_within_days !== ''
     ? Number(filters.expiring_within_days)
     : null;
-  const compact = filters.compact === true || filters.compact === 'true';
+  const compact = view !== 'card' && (filters.compact === true || filters.compact === 'true');
 
   const matched = [];
   for (const server of servers) {
+    const baseMetrics = latestMetricsMap.get(server.id);
+    const effectiveMetrics = liveUpdatesMap
+      ? overlayLiveSampleOnMetrics(baseMetrics, liveUpdatesMap.get(String(server.id)))
+      : baseMetrics;
+
     const enriched = enrichServerItem(
       server,
-      latestMetricsMap.get(server.id),
+      effectiveMetrics,
       assetMetaMap.get(String(server.id)),
       globalTrafficThreshold,
       now,
       sys
     );
+
+    const ddnsSummary = includeDdns
+      ? buildDdnsSummaryForServer(ddnsMap?.get(String(server.id)), enriched)
+      : undefined;
 
     if (statusFilter === 'online' && !enriched.is_online) continue;
     if (statusFilter === 'offline' && enriched.is_online) continue;
@@ -694,17 +1008,28 @@ export async function listServersForHarness(env, principal, filters = {}) {
         enriched.asset_meta?.instance_id,
         enriched.asset_meta?.ssh_alias,
         enriched.asset_meta?.ssh_host,
-        enriched.asset_meta?.purpose
+        enriched.asset_meta?.purpose,
+        ...(ddnsSummary?.domains || [])
       ].filter(Boolean).join(' ').toLowerCase();
       if (!haystack.includes(searchFilter)) continue;
     }
 
-    matched.push(compact ? toCompactServerItem(enriched) : enriched);
+    if (view === 'card') {
+      matched.push(toCardServerItem(enriched, ddnsSummary));
+    } else if (compact) {
+      const compactItem = toCompactServerItem(enriched);
+      if (ddnsSummary !== undefined) compactItem.ddns = ddnsSummary;
+      matched.push(compactItem);
+    } else {
+      if (ddnsSummary !== undefined) enriched.ddns = ddnsSummary;
+      matched.push(enriched);
+    }
   }
 
   return {
     total: matched.length,
     compact,
+    ...(view ? { view } : {}),
     servers: matched
   };
 }
@@ -716,9 +1041,8 @@ export async function getServerForHarness(env, principal, id) {
   }
   await initDatabase(env.DB);
 
-  const [server, latestMetricsMap, assetMeta, sys] = await Promise.all([
+  const [server, assetMeta, sys] = await Promise.all([
     getServerDetail(env.DB, id, true),
-    getLatestMetricsForAllServers(env.DB),
     getAssetMeta(env.DB, id),
     loadSiteSettings(env.DB)
   ]);
@@ -727,12 +1051,18 @@ export async function getServerForHarness(env, principal, id) {
     throw new ServiceError('server_not_found', `Server ${id} not found`, 404);
   }
 
+  const now = Date.now();
+  const metricsCache = getLatestMetricsCache();
+  const latestMetrics = (metricsCache.cache && (now - metricsCache.time) < metricsCache.ttl)
+    ? metricsCache.cache.get(server.id)
+    : await getLatestMetrics(env.DB, server.id, server);
+
   return enrichServerItem(
     server,
-    latestMetricsMap.get(server.id),
+    latestMetrics,
     assetMeta,
     normalizePct(sys?.traffic_alert_threshold),
-    Date.now(),
+    now,
     sys
   );
 }

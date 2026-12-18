@@ -46,6 +46,63 @@ function okResponse(data, status = 200, extraHeaders = {}) {
   return jsonResponse({ ok: true, data }, status, extraHeaders);
 }
 
+function parseTruthyQueryParam(value) {
+  return value === 'true' || value === '1' ? true : undefined;
+}
+
+async function computeWeakEtag(serializedText) {
+  const bytes = new TextEncoder().encode(serializedText);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  const hex = Array.from(new Uint8Array(digest).slice(0, 8))
+    .map(b => b.toString(16).padStart(2, '0'))
+    .join('');
+  return `W/"${hex}"`;
+}
+
+function stripWeakEtagPrefix(tag) {
+  const trimmed = String(tag || '').trim();
+  return trimmed.startsWith('W/') || trimmed.startsWith('w/')
+    ? trimmed.slice(2).trim()
+    : trimmed;
+}
+
+function isIfNoneMatchSatisfied(headerValue, currentEtag) {
+  if (!headerValue || !currentEtag) return false;
+  const trimmed = String(headerValue).trim();
+  if (!trimmed) return false;
+  if (trimmed === '*') return true;
+
+  const normalizedCurrent = stripWeakEtagPrefix(currentEtag);
+  const tokens = trimmed.match(/(?:[Ww]\/)?"(?:\\.|[^"\\])*"/g) || trimmed.split(',');
+  return tokens.some(token => stripWeakEtagPrefix(token) === normalizedCurrent);
+}
+
+async function okConditionalResponse(request, data, { etagData = data } = {}) {
+  const bodyText = JSON.stringify({ ok: true, data });
+  const etagText = etagData === data ? bodyText : JSON.stringify({ ok: true, data: etagData });
+  const etag = await computeWeakEtag(etagText);
+  const cacheHeaders = {
+    'ETag': etag,
+    'Cache-Control': 'private, no-cache',
+    'Vary': 'Authorization, X-API-Key'
+  };
+
+  if (isIfNoneMatchSatisfied(request.headers.get('If-None-Match'), etag)) {
+    return new Response(null, {
+      status: 304,
+      headers: cacheHeaders
+    });
+  }
+
+  return new Response(bodyText, {
+    status: 200,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      ...cacheHeaders
+    }
+  });
+}
+
 function errResponse(code, message, status = 400, extraHeaders = {}) {
   return jsonResponse({ ok: false, error: { code, message } }, status, extraHeaders);
 }
@@ -101,12 +158,14 @@ export async function handleApiV1Request(request, env, sys = null, ctx = null) {
         expiring_within_days: url.searchParams.get('expiring_within_days') ?? undefined,
         include_do_health: url.searchParams.get('include_do_health') ?? undefined
       });
-      return okResponse(data);
+      const { timestamp: _volatileTimestamp, ...stableOverview } = data;
+      return await okConditionalResponse(request, data, { etagData: stableOverview });
     }
 
     // GET / POST /api/v1/servers
     if (subPath === '/servers') {
       if (method === 'GET') {
+        const rawView = url.searchParams.get('view');
         const data = await listServersForHarness(env, principal, {
           status: url.searchParams.get('status') ?? undefined,
           group: url.searchParams.get('group') ?? undefined,
@@ -117,9 +176,12 @@ export async function handleApiV1Request(request, env, sys = null, ctx = null) {
           search: url.searchParams.get('search') ?? undefined,
           expiring_within_days: url.searchParams.get('expiring_within_days') ?? undefined,
           compact: url.searchParams.get('compact') ?? undefined,
+          view: rawView === 'card' ? 'card' : undefined,
+          include_ddns: parseTruthyQueryParam(url.searchParams.get('include_ddns')),
+          live: parseTruthyQueryParam(url.searchParams.get('live')),
           refresh: url.searchParams.get('refresh') ?? undefined
         });
-        return okResponse(data);
+        return await okConditionalResponse(request, data);
       }
       if (method === 'POST') {
         const body = await readOptionalJsonBody(request);

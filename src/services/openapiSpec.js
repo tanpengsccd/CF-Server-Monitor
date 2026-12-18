@@ -95,7 +95,10 @@ export function buildOpenApiSpec(origin = 'https://localhost:8787') {
             { name: 'expiring_within_days', in: 'query', schema: { type: 'integer', default: 30 } },
             { name: 'include_do_health', in: 'query', schema: { type: 'boolean', default: false } }
           ],
-          responses: { '200': { description: 'Fleet overview' } }
+          responses: {
+            '200': { description: 'Fleet overview (includes weak ETag and Cache-Control: private, no-cache)' },
+            '304': { description: 'Not Modified when If-None-Match matches the current weak ETag' }
+          }
         }
       },
       '/api/v1/servers': {
@@ -112,9 +115,15 @@ export function buildOpenApiSpec(origin = 'https://localhost:8787') {
             { name: 'search', in: 'query', schema: { type: 'string' } },
             { name: 'expiring_within_days', in: 'query', schema: { type: 'integer' } },
             { name: 'compact', in: 'query', schema: { type: 'boolean', default: false } },
-            { name: 'refresh', in: 'query', schema: { type: 'boolean', default: false } }
+            { name: 'view', in: 'query', schema: { type: 'string', enum: ['card'] }, description: 'Card projection with core metrics, billing, three-net latency, and slim asset_meta (excludes asset_meta.extra, probe tuning, and probe_health)' },
+            { name: 'include_ddns', in: 'query', schema: { type: 'boolean', default: false }, description: 'Inline per-server DDNS summary and include DDNS domains in search matching' },
+            { name: 'live', in: 'query', schema: { type: 'boolean', default: false }, description: 'Overlay latest Worker/DO replay sample dynamic metrics without waking agents or creating WebSockets' },
+            { name: 'refresh', in: 'query', schema: { type: 'boolean', default: false }, description: 'Bypass isolate server, latest metrics, CMDB, and DDNS caches' }
           ],
-          responses: { '200': { description: 'Server list' } }
+          responses: {
+            '200': { description: 'Server list (includes weak ETag and Cache-Control: private, no-cache)' },
+            '304': { description: 'Not Modified when If-None-Match matches the current weak ETag' }
+          }
         },
         post: {
           operationId: 'createServer',
