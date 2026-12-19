@@ -551,6 +551,10 @@ while [ "$_idx" -lt "$_argc" ]; do
     -instance|--instance)
       _expect_value="instance"
       ;;
+    --report-url=*)
+      TARGET_URL=${_arg#--report-url=}
+      _arg="-url=$TARGET_URL"
+      ;;
     -url=*)
       TARGET_URL=${_arg#-url=}
       ;;
@@ -577,6 +581,12 @@ while [ "$_idx" -lt "$_argc" ]; do
 
   set -- "$@" "$_arg"
 done
+
+# -url / --report-url accept the entire endpoint, including a case-sensitive path.
+if [ "$ACTION" = install ] && [ -z "$TARGET_URL" ] && [ -n "${CFSM_REPORT_URL:-}" ]; then
+  TARGET_URL=$CFSM_REPORT_URL
+  set -- "$@" "-url=$TARGET_URL"
+fi
 
 if [ -n "$ON_CONFLICT" ]; then
   case "$ON_CONFLICT" in

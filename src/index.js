@@ -1,3 +1,6 @@
+import { authenticateHarnessRequest } from './middleware/apiToken.js';
+import { matchAgentReportRoute } from './shared/agentReport.js';
+import { loadReportSettings } from './utils/settings.js';
 import { recordRouteSample } from './utils/routeSamples.js';
 import { initDatabase, weeklyCleanup, getMetricsHistory, clearHistory } from './database/schema.js';
 import { checkOfflineNodes, checkExpiringServers, checkResourceAlerts } from './services/notification.js';
@@ -206,6 +209,17 @@ async function dispatch(request, env, ctx, url) {
     const method = request.method;
     const path = url.pathname;
 
+    let policy;
+    try {
+      policy = await loadReportSettings(env);
+    } catch {
+      // Never fall through to panel content when the isolation policy is unavailable.
+      return new Response(null, { status: 503 });
+    }
+    const report = matchAgentReportRoute(url, policy);
+    if (report === false || (report && method !== 'GET' && method !== 'POST')) {
+      return new Response(null, { status: 404 });
+    }
     const corsAllowedOrigins = getCorsAllowedOrigins(env);
     
     if (!env.API_SECRET || env.API_SECRET.length === 0) {
@@ -213,6 +227,18 @@ async function dispatch(request, env, ctx, url) {
       return applyCors(response, request, corsAllowedOrigins);
     }
     
+    if (report) {
+      const response = method === 'GET'
+        ? await handleUpdateWebSocketUpgrade(request, env, policy)
+        : await handleUpdate(request, env, ctx);
+      return response.status === 101 ? response : applyCors(response, request, corsAllowedOrigins);
+    }
+
+    if ((method === 'GET' || method === 'HEAD') &&
+        /^\/(?:static\/|flags\/|os-icons\/|files\/|mikus\/|favicon\.(?:ico|png)$|manifest\.json$|(?:install(?:-alpine|-mac|-openwrt|-synology)?|uninstall|cf-server-monitor)\.(?:sh|ps1)$)/.test(path) && env.ASSETS) {
+      return env.ASSETS.fetch(request);
+    }
+
     if (method === 'OPTIONS') {
       if (isOAuthRoute(path) || path === '/mcp' || path === '/api/mcp') {
         return createMcpOAuthOptionsResponse(request);
@@ -347,9 +373,9 @@ async function dispatch(request, env, ctx, url) {
     }
 
     const routes = [
-      { method: 'POST', path: '/update', handler: () => handleUpdate(request, env, ctx) },
-      { method: 'GET', path: '/update', handler: () => handleUpdateWebSocketUpgrade(request, env) },
       { method: 'GET', path: '/__do/health', handler: async () => {
+        const principal = await authenticateHarnessRequest(request, env, null, ctx);
+        if (!principal.authenticated || !principal.canMutate) return simpleAuthResponse();
         if (!env.METRICS_BROADCASTER) {
           return createSuccessResponse({ ok: false, reason: 'DO not bound' });
         }

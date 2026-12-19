@@ -134,6 +134,7 @@ export function buildCustomInstallCommand({
   autoUpdate = false,
   serverId = '',
   secret = '',
+  reportUrl = host + '/update',
   ua = '',
   trans = {}
 } = {}) {
@@ -152,7 +153,7 @@ export function buildCustomInstallCommand({
     params.push(
       `-id='${serverId}'`,
       `-secret=${quotePowerShellArg(secret)}`,
-      `-url='${host}/update'`,
+      `-url=${quotePowerShellArg(reportUrl)}`,
       `-auto_update='${autoUpdateFlag}'`
     )
     if (ua) params.push(`-ua=${quotePowerShellArg(ua)}`)
@@ -167,7 +168,7 @@ export function buildCustomInstallCommand({
       'docker run -d --name cf-probe --restart=unless-stopped --network=host --pid=host --cap-drop=ALL --cap-add=NET_RAW \\',
       '  -v cf-probe-data:/data \\',
       '  -v /etc/os-release:/etc/os-release:ro \\',
-      `  -e SERVER_ID=${quotePosixShellArg(serverId)} -e SECRET=${quotePosixShellArg(secret)} -e WORKER_URL=${quotePosixShellArg(`${host}/update`)}${uaEnv} \\`,
+      `  -e SERVER_ID=${quotePosixShellArg(serverId)} -e SECRET=${quotePosixShellArg(secret)} -e WORKER_URL=${quotePosixShellArg(reportUrl)}${uaEnv} \\`,
       `  ${image}`
     ].join('\n')
   }
@@ -179,7 +180,7 @@ export function buildCustomInstallCommand({
   params.push(
     `-id=${serverId}`,
     `-secret=${quotePosixShellArg(secret)}`,
-    `-url=${host}/update`,
+    `-url=${/^[A-Za-z0-9.:_/-]+$/.test(reportUrl) ? reportUrl : quotePosixShellArg(reportUrl)}`,
     `-auto_update=${autoUpdateFlag}`
   )
   if (ua) params.push(`-ua=${quotePosixShellArg(ua)}`)
@@ -202,6 +203,7 @@ export function buildAutoDiscoveryInstallCommand({
   version = '',
   autoUpdate = false,
   secret = '',
+  reportUrl = host + '/update',
   ua = '',
   trans = {}
 } = {}) {
@@ -221,7 +223,7 @@ export function buildAutoDiscoveryInstallCommand({
     if (instanceFlag) params.push(instanceFlag)
     params.push(
       `-secret=${quotePowerShellArg(secret)}`,
-      `-url='${host}/update'`,
+      `-url=${quotePowerShellArg(reportUrl)}`,
       `-auto_update='${autoUpdateFlag}'`
     )
     if (serverName) params.push(`-name=${quotePowerShellArg(serverName)}`)
@@ -236,7 +238,7 @@ export function buildAutoDiscoveryInstallCommand({
   if (instanceFlag) params.push(instanceFlag)
   params.push(
     `-secret=${quotePosixShellArg(secret)}`,
-    `-url=${host}/update`,
+    `-url=${/^[A-Za-z0-9.:_/-]+$/.test(reportUrl) ? reportUrl : quotePosixShellArg(reportUrl)}`,
     `-auto_update=${autoUpdateFlag}`
   )
   if (serverName) params.push(`-name=${quotePosixShellArg(serverName)}`)

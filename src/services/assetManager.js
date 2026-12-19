@@ -1,3 +1,5 @@
+import { loadReportSettings, saveReportSettings } from '../utils/settings.js';
+import { normalizeReportSettings, buildReportUrl } from '../shared/agentReport.js';
 // Shared Asset & Operations Service Layer for /api/v1/* and /mcp
 //
 // Centralizes validation, partial-merge (PATCH) semantics, D1 batching,
@@ -1532,6 +1534,7 @@ export async function generateProbeCommandForHarness(env, principal, options = {
   if (mode === 'auto_discovery') {
     const command = buildAutoDiscoveryInstallCommand({
       host,
+      reportUrl: buildReportUrl(host, await loadReportSettings(env)),
       targetOs: targetOs === 'docker' ? 'linux' : targetOs,
       installMode,
       ghProxy,
@@ -1579,6 +1582,7 @@ export async function generateProbeCommandForHarness(env, principal, options = {
 
   const command = buildCustomInstallCommand({
     host,
+    reportUrl: buildReportUrl(host, await loadReportSettings(env)),
     targetOs,
     installMode,
     ghProxy,
@@ -1628,10 +1632,15 @@ export async function getSettingsForHarness(env, principal, { includeSecrets = f
 
   const settings = {
     ...rest,
+    ...await loadReportSettings(env),
     password_configured: Boolean(String(password || '').trim())
   };
 
   if (!wantSecrets) {
+    for (const key of ['agent_report_host', 'agent_report_path']) {
+      settings[key + '_configured'] = Boolean(settings[key]);
+      delete settings[key];
+    }
     for (const key of SECRET_SETTING_FIELDS) {
       if (settings[key] && String(settings[key]).trim().length > 0) {
         settings[key] = '***configured***';
@@ -1646,7 +1655,7 @@ export async function getSettingsForHarness(env, principal, { includeSecrets = f
   };
 }
 
-export async function patchSettingsForHarness(env, ctx, principal, patchInput = {}) {
+export async function patchSettingsForHarness(env, ctx, principal, patchInput = {}, request = null) {
   assertMutatePermission(principal);
   if (!patchInput || typeof patchInput !== 'object' || Array.isArray(patchInput)) {
     throw new ServiceError('invalid_payload', 'Settings patch must be a JSON object', 400);
@@ -1655,6 +1664,13 @@ export async function patchSettingsForHarness(env, ctx, principal, patchInput = 
   const patch = patchInput.settings && typeof patchInput.settings === 'object' && !Array.isArray(patchInput.settings)
     ? patchInput.settings
     : patchInput;
+
+  let report;
+  try {
+    report = normalizeReportSettings(patch, request ? new URL(request.url).hostname : '');
+  } catch (e) {
+    throw new ServiceError('invalid_report_settings', e.message, 400);
+  }
 
   // Enforce credential isolation for API tokens & env keys
   if (!principal.canManageCredentials) {
@@ -1863,7 +1879,7 @@ export async function patchSettingsForHarness(env, ctx, principal, patchInput = 
     }
   }
 
-  const updatedKeys = [...Object.keys(appearanceUpdates), ...Object.keys(siteUpdates)];
+  const updatedKeys = [...Object.keys(appearanceUpdates), ...Object.keys(siteUpdates), ...Object.keys(report)];
   if (updatedKeys.length === 0) {
     throw new ServiceError('empty_patch', 'No recognized settings fields provided', 400);
   }
@@ -1891,6 +1907,7 @@ export async function patchSettingsForHarness(env, ctx, principal, patchInput = 
     scheduleAgentReportModeChanged(env, ctx);
   }
 
+  await saveReportSettings(env, report);
   await auditMutation(env.DB, principal, {
     action: 'settings.patch',
     targetType: 'settings',

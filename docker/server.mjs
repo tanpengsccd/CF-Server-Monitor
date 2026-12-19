@@ -113,6 +113,7 @@ async function main() {
     compatibilityDate: '2024-12-01',
     compatibilityFlags: ['nodejs_compat'],
     resourcePersistencePath: dataDir,
+    kvNamespaces: ['REPORT_POLICY'],
     d1Databases: {
       DB: 'server-monitor-db'
     },
@@ -126,7 +127,8 @@ async function main() {
       directory: distDir,
       binding: 'ASSETS',
       routerConfig: {
-        has_user_worker: true
+        has_user_worker: true,
+        invoke_user_worker_ahead_of_assets: true
       }
     },
     bindings

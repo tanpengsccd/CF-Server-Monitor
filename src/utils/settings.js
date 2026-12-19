@@ -1,3 +1,4 @@
+import { REPORT_DEFAULTS, normalizeReportSettings } from '../shared/agentReport.js';
 import {
   DEFAULT_SITE_TITLE,
   JWT_SECRET_MIN_LENGTH,
@@ -1070,4 +1071,35 @@ export function debug(...args) {
   if (isDebugEnabled) {
     console.debug('[DEBUG]', ...args);
   }
+}
+
+// Routing precedes D1, DO, asset and CORS dispatch, even on a cold isolate.
+// Keep one authoritative KV record separate from portable D1 site settings.
+const reportPolicies = new WeakMap();
+const POLICY_KEY = 'report-policy-v1';
+const POLICY_TTL = 30_000;
+
+export async function loadReportSettings(env) {
+  const kv = env.REPORT_POLICY;
+  if (!kv) return REPORT_DEFAULTS;
+  const cached = reportPolicies.get(kv);
+  if (cached && cached.expires > Date.now()) return cached.value;
+  if (cached?.loading) return cached.loading;
+  const entry = {};
+  entry.loading = kv.get(POLICY_KEY, { type: 'json', cacheTtl: 30 }).then(raw => {
+    entry.value = { ...REPORT_DEFAULTS, ...normalizeReportSettings(raw ?? {}) };
+    entry.expires = Date.now() + POLICY_TTL;
+    return entry.value;
+  }).finally(() => { delete entry.loading; });
+  reportPolicies.set(kv, entry);
+  return entry.loading;
+}
+
+export async function saveReportSettings(env, changes) {
+  const previous = await loadReportSettings(env);
+  if (!Object.entries(changes).some(([key, value]) => previous[key] !== value)) return;
+  if (!env.REPORT_POLICY) throw new Error('Missing REPORT_POLICY binding');
+  const value = { ...previous, ...changes };
+  await env.REPORT_POLICY.put(POLICY_KEY, JSON.stringify(value));
+  reportPolicies.set(env.REPORT_POLICY, { value, expires: Date.now() + POLICY_TTL });
 }

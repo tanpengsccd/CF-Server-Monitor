@@ -1,3 +1,5 @@
+import { readBoundedJson } from '../utils/requestBody.js';
+import { constantTimeSecretMatch } from '../services/harnessStorage.js';
 import { createBroadcastQueue } from '../utils/broadcastQueue.js';
 import { saveMetricsHistory } from '../database/schema.js';
 import { getServerDetail, clearServerDetailCache, patchServerDetailCache } from '../utils/cache.js';
@@ -43,13 +45,6 @@ const AGENT_WSS_REASON_HEADER = 'X-Agent-Wss-Reason';
 
 function logUpdateBadRequest(reason, details = {}) {
   console.warn('[Update] 400 Bad Request:', reason, details);
-}
-
-function getDeclaredContentLength(request) {
-  const raw = request.headers.get('Content-Length');
-  if (!raw) return null;
-  const length = Number(raw);
-  return Number.isFinite(length) && length >= 0 ? length : null;
 }
 
 function createPayloadTooLargeResponse() {
@@ -137,21 +132,11 @@ export async function handleUpdate(request, env, ctx) {
 
 async function handleUpdateCore(request, env, ctx, discovery, authState = null) {
   try {
-    // 必须在 request.json() 之前：超大 body 的解析本身就可能耗尽 Worker CPU。
-    // 注意这是防呆而非硬上限：chunked 或缺少 Content-Length 的请求会跳过该检查。
-    const declaredLength = getDeclaredContentLength(request);
-    if (declaredLength !== null && declaredLength > UPDATE_MAX_REQUEST_BYTES) {
-      console.warn('[Update] 413 Payload too large:', {
-        content_length: declaredLength,
-        limit: UPDATE_MAX_REQUEST_BYTES
-      });
-      return createPayloadTooLargeResponse();
-    }
-
-    const data = await request.json();
+    const data = await readBoundedJson(request, UPDATE_MAX_REQUEST_BYTES);
+    if (!data || typeof data !== 'object') return createBadRequestResponse('Invalid payload');
     const { id: requestedId, secret } = data;
 
-    if (secret !== env.API_SECRET) {
+    if (typeof secret !== 'string' || !await constantTimeSecretMatch(secret, env.API_SECRET)) {
       return createUnauthorizedResponse('Invalid secret');
     }
     if (authState) authState.ok = true;
@@ -376,7 +361,8 @@ async function handleUpdateCore(request, env, ctx, discovery, authState = null) 
       });
     }
   } catch (e) {
-    return createErrorResponse(e);
+    if (e.code === 413) return createPayloadTooLargeResponse();
+    return createErrorResponse(e, e.code !== 400);
   }
 }
 
@@ -445,7 +431,16 @@ export async function handleWebSocketUpgrade(request, env) {
   return response;
 }
 
-export async function handleUpdateWebSocketUpgrade(request, env) {
+export async function handleUpdateWebSocketUpgrade(request, env, policy = {}) {
+  if (!isWebSocketUpgradeRequest(request)) return new Response(null, { status: 426 });
+  const secret = request.headers.get('X-CFSM-Secret');
+  const auth = request.headers.get('Authorization');
+  const bearer = auth?.match(/^Bearer[ \t]+(.+)$/i)?.[1];
+  if ((secret !== null && !await constantTimeSecretMatch(secret, env.API_SECRET)) ||
+      (auth !== null && !await constantTimeSecretMatch(bearer, env.API_SECRET)) ||
+      (!secret && !bearer && policy.agent_ws_require_handshake_auth === 'true')) {
+    return createUnauthorizedResponse();
+  }
   const settings = await loadSiteSettings(env.DB);
   const schedule = getWssReportScheduleState(settings);
   if (!schedule.active) return wssUnavailableResponse(schedule);

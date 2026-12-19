@@ -189,7 +189,10 @@ test('docker/server.mjs 端到端全栈路由、鉴权、预构建 Bundle 与 D1
     assert.equal(typeof configJson.is_public, 'boolean');
 
     // GET /__do/health（确认 Durable Object SQLite 绑定正常）
-    const doHealthRes = await fetch(`${baseUrl}/__do/health`);
+    assert.equal((await fetch(`${baseUrl}/__do/health`)).status, 401);
+    const doHealthRes = await fetch(`${baseUrl}/__do/health`, {
+      headers: { Authorization: `Bearer ${TEST_MCP_API_KEY}` }
+    });
     assert.equal(doHealthRes.status, 200);
     const doHealthJson = await doHealthRes.json();
     assert.equal(doHealthJson.ok, true);

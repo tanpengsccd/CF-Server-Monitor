@@ -1,0 +1,10 @@
+diff --git a/internal/cfprobe/report_transport.go b/internal/cfprobe/report_transport.go
+--- a/internal/cfprobe/report_transport.go
++++ b/internal/cfprobe/report_transport.go
+@@ -377,2 +377,5 @@
+-	return dialReportWebSocket(ctx, wsURL, headers, usePublicDNSResolver(cfg), wssHandshakeTimeout)
++	if strings.HasPrefix(wsURL, "wss://") && cfg.Secret != "" {
++		headers.Set("X-CFSM-Secret", cfg.Secret)
++	}
++	return dialReportWebSocket(ctx, wsURL, headers, usePublicDNSResolver(cfg), wssHandshakeTimeout)
+ }

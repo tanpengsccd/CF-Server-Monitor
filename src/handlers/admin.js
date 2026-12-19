@@ -1,3 +1,5 @@
+import { loadReportSettings, saveReportSettings } from '../utils/settings.js';
+import { normalizeReportSettings } from '../shared/agentReport.js';
 import { applyServerPatches, deleteServers, saveChangedOrder, ServiceError } from '../services/serverMutations.js';
 import { summarizeDurableObjectsUsage, DURABLE_OBJECTS_WEBSOCKET_MESSAGE_BILLING_RATIO } from '../utils/cfUsageClassifier.js';
 export { estimateDurableObjectsBillableRequests, summarizeDurableObjectsUsage } from '../utils/cfUsageClassifier.js';
@@ -517,7 +519,7 @@ async function handleGetSettingsAction({ env, sys, loadFullSettings }) {
   const fullSettings = loadFullSettings ? await loadFullSettings() : sys;
   return createSuccessResponse({
     success: true,
-    settings: sanitizeAdminSettings(fullSettings),
+    settings: sanitizeAdminSettings({ ...fullSettings, ...await loadReportSettings(env) }),
     api_secret: env.API_SECRET
   });
 }
@@ -1057,6 +1059,12 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
 
     if (data.action === 'save_settings') {
       const settings = data.settings || {};
+      let report;
+      try {
+        report = normalizeReportSettings(settings, new URL(request.url).hostname);
+      } catch (e) {
+        return createBadRequestResponse(e.message);
+      }
       if (!String(sys?.password || '').trim() && !String(settings.password || '')) {
         return createBadRequestResponse('passwordRequired');
       }
@@ -1241,6 +1249,7 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
         }
       }
       await saveSiteOptions(env.DB, siteOptions);
+      await saveReportSettings(env, report);
       // 保存设置后非致命补列：确保 servers 表的告警相关列存在，避免启用月流量阈值后
       // 告警状态因缺列无法持久化而重复发送通知。设置已保存成功，补列失败不回滚、不报错。
       try {

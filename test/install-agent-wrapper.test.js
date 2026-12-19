@@ -448,3 +448,14 @@ test('Worker routes /install-agent.sh and /install-agent.ps1 bypass global Turns
   assert.equal(missingRes.status, 404)
   assert.equal(missingRes.headers.get('Content-Type'), 'text/plain; charset=utf-8')
 })
+
+test('report URL overrides reach the external installer as a single supported -url argument', t => {
+  const harness = createTestHarness()
+  t.after(harness.cleanup)
+  const url = 'https://ingest.example.com/u/ExamplePath'
+  const extraEnv = { CFSM_REPORT_URL: url }
+  assert.deepEqual(harness.runWrapper(['install'], { extraEnv }).capturedArgs, ['install', '-url=' + url])
+  assert.deepEqual(harness.runWrapper(['install', '--report-url=' + url]).capturedArgs, ['install', '-url=' + url])
+  assert.deepEqual(harness.runWrapper(['install', '-url=explicit'], { extraEnv }).capturedArgs, ['install', '-url=explicit'])
+  assert.match(readFileSync(ps1WrapperPath, 'utf8'), /CFSM_REPORT_URL/)
+})

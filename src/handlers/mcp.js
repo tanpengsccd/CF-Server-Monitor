@@ -687,7 +687,7 @@ async function executeMcpTool(name, args = {}, { env, ctx, principal, request })
     case 'cfsm_get_settings':
       return await getSettingsForHarness(env, principal, { includeSecrets: args.include_secrets });
     case 'cfsm_update_settings':
-      return await patchSettingsForHarness(env, ctx, principal, args.settings || args);
+      return await patchSettingsForHarness(env, ctx, principal, args.settings || args, request);
     case 'cfsm_send_test_notification':
       return await sendTestNotificationForHarness(env, principal, args.overrides || {});
     case 'cfsm_get_cloudflare_usage':

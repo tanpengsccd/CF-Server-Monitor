@@ -352,11 +352,11 @@ async function dispatchAuthenticatedApiV1(request, env, ctx, url, method, subPat
         const data = await getSettingsForHarness(env, principal, {
           includeSecrets: url.searchParams.get('include_secrets')
         });
-        return okResponse(data);
+        return okResponse(data, 200, { 'Cache-Control': 'private, no-store' });
       }
       if (method === 'PATCH' || method === 'PUT') {
         const body = await readOptionalJsonBody(request);
-        const data = await patchSettingsForHarness(env, ctx, principal, body);
+        const data = await patchSettingsForHarness(env, ctx, principal, body, request);
         return okResponse(data);
       }
       return errResponse('method_not_allowed', 'Use GET or PATCH', 405);

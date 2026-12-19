@@ -328,6 +328,9 @@ while ($i -lt $rawArgs.Count) {
     continue
   }
 
+  if ($arg -like '--report-url=*') {
+    $arg = '-url=' + ($arg -split '=', 2)[1]
+  }
   if ($arg -like '-url=*' -or $arg -like '--url=*') {
     $TargetUrl = ($arg -split '=', 2)[1]
     $PassArgs.Add($arg)
@@ -371,6 +374,11 @@ while ($i -lt $rawArgs.Count) {
   $i++
 }
 
+if ($Action -eq 'install' -and !$TargetUrl -and $env:CFSM_REPORT_URL) {
+  $TargetUrl = $env:CFSM_REPORT_URL
+  $PassArgs.Add("-url=$TargetUrl")
+}
+
 if (-not [string]::IsNullOrEmpty($OnConflict) -and ($OnConflict -notin @('overwrite', 'coexist', 'abort'))) {
   Write-Error "[ERROR] 无效的 --on-conflict 参数值: $OnConflict（仅支持 overwrite|coexist|abort）"
   exit 1
@@ -398,7 +406,7 @@ $targetNorm = Normalize-PanelUrl $TargetUrl
 $matched = $null
 if (-not [string]::IsNullOrEmpty($targetNorm)) {
   foreach ($item in $existing) {
-    if (-not [string]::IsNullOrEmpty($item.NormUrl) -and $item.NormUrl -eq $targetNorm) {
+    if (-not [string]::IsNullOrEmpty($item.NormUrl) -and $item.NormUrl -ceq $targetNorm) {
       $matched = $item
       break
     }

@@ -508,6 +508,7 @@
 </template>
 
 <script setup>
+import { REPORT_DEFAULTS, buildReportUrl, normalizeReportSettings } from '../../../shared/agentReport.js'
 import { safeStorage } from '../../utils/safeStorage.js'
 import { defineAsyncComponent, ref, computed, onMounted, onScopeDispose, watch, nextTick, inject } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -861,6 +862,7 @@ const newServerName = ref('')
 const newServerGroup = ref('')
 
 const defaultSettings = () => ({
+  ...REPORT_DEFAULTS,
   site_title: '',
   custom_bg: '',
   custom_bg_mobile: '',
@@ -1189,6 +1191,8 @@ onScopeDispose(() => { siteGeneration++; listRequest++; settingsRequest++ })
 const listError = ref(false)
 const listLoading = ref(true)
 const settingsReady = ref(false)
+const savedReport = ref(REPORT_DEFAULTS)
+const reportUrl = computed(() => buildReportUrl(selectedApiBase.value, savedReport.value))
 const savedSetup = ref({})
 const resetAdminContext = () => {
   siteGeneration++
@@ -1197,6 +1201,7 @@ const resetAdminContext = () => {
   settingsReady.value = false
   settings.value = defaultSettings()
   latestAgentVersion.value = ''
+  savedReport.value = REPORT_DEFAULTS
   savedSetup.value = {}
   servers.value = []
   apiSecret.value = ''
@@ -1282,7 +1287,9 @@ const loadSettings = async () => {
     if (!result.error) {
       const data = result.data
       const settingsData = data.settings || {}
+      const report = { ...REPORT_DEFAULTS, ...normalizeReportSettings(settingsData) }
       settings.value = {
+        ...report,
         site_title: settingsData.site_title || '',
         custom_bg: settingsData.custom_bg || '',
         custom_bg_mobile: settingsData.custom_bg_mobile || '',
@@ -1355,6 +1362,7 @@ const loadSettings = async () => {
       applyMikusThemeOptions(settingsData.theme_options)
       changeAdminPassword.value = !settings.value.password_configured || !String(settings.value.username || '').trim()
       const saved = settings.value
+      savedReport.value = report
       savedSetup.value = {
         ...Object.fromEntries(Object.entries(saved).filter(([key]) => /^(custom_(ct|cu|cm|bd)|node_[1-4])_name$/.test(key))),
         password_configured: saved.password_configured,
@@ -1417,6 +1425,15 @@ const saveSettings = async () => {
 
   if (!settings.value.username || settings.value.username.trim().length === 0) {
     validationError.value = trans.value.usernameRequired
+    return
+  }
+
+  let report
+  try {
+    report = normalizeReportSettings(settings.value, new URL(selectedApiBase.value, window.location.href).hostname)
+    normalizeReportSettings(report, window.location.hostname)
+  } catch (error) {
+    validationError.value = error.message
     return
   }
 
@@ -1531,6 +1548,7 @@ const saveSettings = async () => {
       show_expire: settings.value.show_expire ? 'true' : 'false',
       show_tf: settings.value.show_tf ? 'true' : 'false',
       show_three_net_details: settings.value.show_three_net_details ? 'true' : 'false',
+      ...report,
       wss_report_enabled: settings.value.wss_report_enabled ? 'true' : 'false',
       wss_report_hours: normalizeWssReportHoursSetting(settings.value.wss_report_hours),
       frontend_ws_timeout_minutes: String(frontendWsTimeoutMinutes),
@@ -1741,7 +1759,7 @@ const addServer = async () => {
 
 const getInstallCommand = (serverId) => {
   const HOST = selectedApiBase.value
-  return `curl -sL ${HOST}/install.sh | bash -s install -id=${serverId} -secret='${apiSecret.value}' -url=${HOST}/update`
+  return `curl -sL ${HOST}/install.sh | bash -s install -id=${serverId} -secret='${apiSecret.value}' -url=${reportUrl.value}`
 }
 
 const resolveServerPingNode = (server, field) => {
@@ -1832,6 +1850,7 @@ const getCustomInstallCommand = () => buildCustomInstallCommand({
   autoUpdate: autoUpdate.value,
   serverId: copyServerId.value,
   secret: apiSecret.value,
+  reportUrl: reportUrl.value,
   ua: installUserAgent(),
   trans: trans.value
 })
@@ -1846,6 +1865,7 @@ const getAutoDiscoveryInstallCommand = () => buildAutoDiscoveryInstallCommand({
   version: autoDiscoveryVersion.value,
   autoUpdate: autoDiscoveryAutoUpdate.value,
   secret: apiSecret.value,
+  reportUrl: reportUrl.value,
   ua: installUserAgent(),
   trans: trans.value
 })

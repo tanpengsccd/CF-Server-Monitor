@@ -207,6 +207,28 @@
           </div>
         </div>
 
+        <fieldset class="report-policy">
+          <legend>探针上报入口</legend>
+          <label class="form-label">独立上报域名
+            <input class="form-input" v-model="settings.agent_report_host" autocomplete="off" placeholder="ingest.example.com（留空使用面板域名）">
+          </label>
+          <label class="form-label">上报路径
+            <input class="form-input" v-model="settings.agent_report_path" autocomplete="off" placeholder="/update（留空保留默认路径）">
+          </label>
+          <button class="btn btn-secondary" type="button" @click="settings.agent_report_path = generateReportPath()">随机生成高熵路径</button>
+          <label><input type="checkbox" v-model="settings.agent_report_host_block_web" true-value="true" false-value="false"> 独立域名仅开放上报入口</label>
+          <label><input type="checkbox" v-model="settings.agent_report_host_only" true-value="true" false-value="false"> 仅允许从独立域名上报</label>
+          <label><input type="checkbox" v-model="settings.agent_allow_legacy_update" true-value="true" false-value="false"> 允许旧路径 /update</label>
+          <label><input type="checkbox" v-model="settings.agent_ws_require_handshake_auth" true-value="true" false-value="false"> 强制 WS 握手鉴权</label>
+          <small>当前上游 Go 探针支持完整 URL，尚未发送 X-CFSM-Secret。确认所有 WS 探针升级前请保持握手鉴权关闭。</small>
+          <ol>
+            <li>保存独立域名和随机路径，保留旧路径与公开域名上报。等待 KV 配置传播后再绑定域名。</li>
+            <li>配置 Cloudflare 代理 DNS 和 Workers Route，复用 *.example.com 通配符证书，避免 Custom Domain 单独签发证书时在 CT 日志公开主机名。验证根路径返回 404。</li>
+            <li>复制新的安装命令，先迁移一台，再按原实例名逐台更新，核对最后上报时间与协议。</li>
+            <li>全部正常后再限制域名、关闭旧路径。回滚时先恢复兼容开关，等待传播后切回旧地址。</li>
+          </ol>
+        </fieldset>
+
         <div class="fleet-tools">WSS 设置预览 · {{ effectiveMode }} · 单机“仅 HTTP”优先，关闭总开关保留主机偏好。已保存的模式与近 24 小时实测协议可在主机列表查看。</div>
         <div v-if="settings.wss_report_enabled" class="wss-schedule">
           <div class="wss-schedule-header">
@@ -985,6 +1007,7 @@
 </template>
 
 <script setup>
+import { generateReportPath } from '../../../../shared/agentReport.js'
 import { nextSwitch } from '../../../utils/onboarding.js'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import HelpTooltip from '../../../components/HelpTooltip.vue'
@@ -1776,3 +1799,10 @@ onBeforeUnmount(() => {
 
 defineExpose({ validateCspField, cspErrors, validatePingNodes, pingNodeErrors, validateSmtpFields, smtpErrors })
 </script>
+
+<style scoped>
+.report-policy { display: grid; gap: .75rem; min-width: 0; margin: 1rem 0; padding: 1rem; border: 1px solid currentColor; border-radius: .5rem; }
+.report-policy button { justify-self: start; }
+.report-policy input.form-input { display: block; width: 100%; margin-top: .3rem; }
+.report-policy ol { padding-left: 1.25rem; font-size: .9rem; line-height: 1.65; }
+</style>
