@@ -78,6 +78,7 @@
             @input="$emit('update:install-instance', $event.target.value)"
           >
           <p v-if="instanceHasInvalidChars" class="text-red text-sm">{{ trans.instanceNameInvalid }}</p>
+          <p v-else class="text-muted text-sm mt-1">{{ trans.installInstanceMultiPanelHint }}</p>
         </div>
 
         <div class="form-group flex-1">

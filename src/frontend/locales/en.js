@@ -408,6 +408,7 @@ export default {
   installInstance: 'Instance name',
   installInstanceTip: 'Leave empty to use the default instance. Set a name to install multiple independent instances on the same machine; service names and config paths get an instance suffix. Only letters, digits, underscores and hyphens are allowed.',
   installInstancePlaceholder: 'Default instance',
+  installInstanceMultiPanelHint: 'Leave empty when pasting on a host with an existing agent to choose between overwriting the default panel or running multiple panels side by side; or preset an instance name (e.g. demo) for non-interactive coexistence',
   uninstallAllInstances: 'Uninstall all instances',
   uninstallAllInstancesTip: 'When checked, uninstalls every instance on this machine (equivalent to --all) and ignores the instance name.',
   instanceNameInvalid: 'Instance names allow only letters, digits, underscores and hyphens, up to 32 characters; other characters are ignored',

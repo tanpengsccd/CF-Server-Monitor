@@ -408,6 +408,7 @@ export default {
   installInstance: "Nom de l’instance",
   installInstanceTip: 'Laissez vide pour utiliser l’instance par défaut. Définissez un nom pour installer plusieurs instances indépendantes sur la même machine ; les noms de service et les chemins de configuration porteront un suffixe. Seules les lettres, les chiffres, les tirets bas et les tirets sont autorisés.',
   installInstancePlaceholder: 'Instance par défaut',
+  installInstanceMultiPanelHint: 'Laissez vide lors du collage sur un hôte disposant déjà d’un agent pour choisir entre remplacer le panneau par défaut ou faire coexister plusieurs panneaux ; ou prédéfinissez un nom d’instance (ex. demo) pour coexister sans interaction',
   uninstallAllInstances: 'Désinstaller toutes les instances',
   uninstallAllInstancesTip: 'Si cette case est cochée, toutes les instances de cette machine sont désinstallées (équivalent à --all) et le nom de l’instance est ignoré.',
   instanceNameInvalid: 'Les noms d’instance n’autorisent que les lettres, les chiffres, les tirets bas et les tirets, jusqu’à 32 caractères ; les autres caractères sont ignorés',

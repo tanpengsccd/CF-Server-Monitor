@@ -408,6 +408,7 @@ export default {
   installInstance: '实例名',
   installInstanceTip: '留空使用默认实例；填写后可在同一台机器安装多个独立实例，服务名与配置路径会带实例后缀。仅支持字母、数字、下划线和短横线。',
   installInstancePlaceholder: '默认实例',
+  installInstanceMultiPanelHint: '留空粘贴到已装探针的主机时，脚本会自动提示选择覆盖默认面板或并行共存多个面板；也可直接预设实例名（如 demo）免交互共存',
   uninstallAllInstances: '卸载全部实例',
   uninstallAllInstancesTip: '勾选后卸载本机所有实例（等价于 --all），此时忽略实例名。',
   instanceNameInvalid: '实例名仅支持字母、数字、下划线和短横线，最多 32 个字符，其他字符会被忽略',

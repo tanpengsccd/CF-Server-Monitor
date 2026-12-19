@@ -15,7 +15,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-16A34A?style=flat-square" alt="MIT License"></a>
 </p>
 
-<p><a href="#核心能力">核心能力</a> · <a href="#30-秒极速上手">快速开始</a> · <a href="docs/DEPLOY.md">部署指南</a> · <a href="docs/AI-MCP.md">AI &amp; MCP 接入</a> · <a href="API.md">API 手册</a></p>
+<p><a href="#核心能力">核心能力</a> · <a href="docs/ARCHITECTURE.md">架构原理</a> · <a href="#30-秒极速上手">快速开始</a> · <a href="docs/DEPLOY.md">部署指南</a> · <a href="docs/AI-MCP.md">AI &amp; MCP 接入</a> · <a href="API.md">API 手册</a></p>
 
 </div>
 
@@ -42,6 +42,19 @@
   <img src="docs/screenshots/admin-api-mcp-split.png" alt="CFSMX 管理台左暗黑节点管理与右浅色 API/MCP 控制台斜线对比预览" width="100%">
   <p><sub>增强管理后台（左：暗黑节点批量运维与标签管理 / 右：浅色 API &amp; MCP 控制台、OAuth 2.1 端点与令牌审计）</sub></p>
 </div>
+
+## 工作原理（15 秒看懂）
+
+```mermaid
+flowchart LR
+  User["浏览器 / AI MCP / uTools"] -- "HTTPS / 按需 WSS" --> CF["你的 Cloudflare Worker + D1 + DO"]
+  VPS["被监控小鸡 (~12MB Go 探针)"] -- "单向外发 HTTPS POST（免开入站口）" --> CF
+```
+
+- **部署在哪里**：控制端全托管在**你的 Cloudflare Workers + D1 + Durable Objects**，无需额外中控机；小鸡只跑 ~12 MB Go 探针。
+- **流量经过谁**：访客与探针只连**你自己的 Cloudflare 边缘 Worker**，零作者/第三方中转；仅安装更新时从 GitHub Release 拉包并做 SHA-256 校验。
+- **怎么发数据**：探针**纯单向外发**，无需开放入站端口；平时 30–60s 节能上报，有人看页时按需切 WSS 秒推，关页自动降频。
+- **安全与共存**：无 WebSSH 远控、支持 `cfsm` 非 root 运行、私有 CMDB 旁表对访客零泄露、API 令牌禁改密；内置多面板引导脚本支持单机共存多个面板。[完整架构与多面板共存说明 →](docs/ARCHITECTURE.md)
 
 ## 30 秒极速上手
 
@@ -86,6 +99,7 @@ GitHub Actions、静态前台、完整变量与安全加固见 [docs/DEPLOY.md](
 
 | 资源 | 说明 |
 | :--- | :--- |
+| [架构原理与多面板共存](docs/ARCHITECTURE.md) | 零基础看懂 Workers/D1/DO 与探针单向上报、四层安全隔离及单机多面板共存指南 |
 | [部署与环境指南](docs/DEPLOY.md) | Workers / CLI / GitHub Actions / 静态前台部署、环境变量、安全加固与 Free Plan 护航 |
 | [AI & MCP 接入指南](docs/AI-MCP.md) | Claude Web / Gemini Web OAuth 2.1 零密钥直连、IDE 配置、多站点 `stdio` 桥接与 OpenAPI 3.1 |
 | [完整 API 手册](API.md) | 28 个 REST API v1 端点、22 个 MCP 工具、WebSocket、探针上报与完整数据结构 |

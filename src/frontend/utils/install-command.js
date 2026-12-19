@@ -14,6 +14,19 @@ export const buildGhRawUrl = (proxy, path) => {
   return `${cleanProxy}/${base}${path}`
 }
 
+export const buildAgentInstallerUrl = ({ host = '', targetOs = 'linux', ghProxy = '' } = {}) => {
+  const cleanHost = String(host || '').trim().replace(/\/+$/, '')
+  const isWindows = targetOs === 'windows'
+  if (cleanHost) {
+    return `${cleanHost}/${isWindows ? 'install-agent.ps1' : 'install-agent.sh'}`
+  }
+  const proxy = String(ghProxy || '').trim()
+  return buildGhRawUrl(
+    proxy,
+    isWindows ? '/huilang-me/cfsm-agent/main/install.ps1' : '/huilang-me/cfsm-agent/main/install.sh'
+  )
+}
+
 export const quotePosixShellArg = (value) => `'${String(value).replaceAll("'", `'\"'\"'`)}'`
 
 export const quotePowerShellArg = (value) => `'${String(value).replaceAll("'", "''")}'`
@@ -143,8 +156,8 @@ export function buildCustomInstallCommand({
       `-auto_update='${autoUpdateFlag}'`
     )
     if (ua) params.push(`-ua=${quotePowerShellArg(ua)}`)
-    const ghUrl = buildGhRawUrl(proxy, '/huilang-me/cfsm-agent/main/install.ps1')
-    return `$script = "$env:TEMP\\install-cf-probe.ps1"; Invoke-WebRequest -Uri ${quotePowerShellArg(ghUrl)} -OutFile $script -UseBasicParsing; PowerShell -ExecutionPolicy Bypass -File $script ${params.join(' ')}`
+    const installerUrl = buildAgentInstallerUrl({ host, targetOs: 'windows', ghProxy: proxy })
+    return `$script = "$env:TEMP\\install-cf-probe.ps1"; Invoke-WebRequest -Uri ${quotePowerShellArg(installerUrl)} -OutFile $script -UseBasicParsing; PowerShell -ExecutionPolicy Bypass -File $script ${params.join(' ')}`
   }
   if (targetOs === 'docker') {
     const safeTag = /^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(safeVersion) ? safeVersion : 'latest'
@@ -170,8 +183,8 @@ export function buildCustomInstallCommand({
     `-auto_update=${autoUpdateFlag}`
   )
   if (ua) params.push(`-ua=${quotePosixShellArg(ua)}`)
-  const ghUrl = buildGhRawUrl(proxy, '/huilang-me/cfsm-agent/main/install.sh')
-  const installCommand = `curl -fsSL ${quotePosixShellArg(ghUrl)} | sh -s -- ${params.join(' ')}`
+  const installerUrl = buildAgentInstallerUrl({ host, targetOs, ghProxy: proxy })
+  const installCommand = `curl -fsSL ${quotePosixShellArg(installerUrl)} | sh -s -- ${params.join(' ')}`
   if (!isDedicatedUserInstall) return installCommand
 
   return buildInstallAsCfsmCommand(installCommand, trans.nonRootInstallRunStep, trans)
@@ -213,8 +226,8 @@ export function buildAutoDiscoveryInstallCommand({
     )
     if (serverName) params.push(`-name=${quotePowerShellArg(serverName)}`)
     if (ua) params.push(`-ua=${quotePowerShellArg(ua)}`)
-    const ghUrl = buildGhRawUrl(proxy, '/huilang-me/cfsm-agent/main/install.ps1')
-    return `$script = "$env:TEMP\\install-cf-probe.ps1"; Invoke-WebRequest -Uri ${quotePowerShellArg(ghUrl)} -OutFile $script -UseBasicParsing; PowerShell -ExecutionPolicy Bypass -File $script ${params.join(' ')}`
+    const installerUrl = buildAgentInstallerUrl({ host, targetOs: 'windows', ghProxy: proxy })
+    return `$script = "$env:TEMP\\install-cf-probe.ps1"; Invoke-WebRequest -Uri ${quotePowerShellArg(installerUrl)} -OutFile $script -UseBasicParsing; PowerShell -ExecutionPolicy Bypass -File $script ${params.join(' ')}`
   }
 
   const params = ['install']
@@ -228,8 +241,8 @@ export function buildAutoDiscoveryInstallCommand({
   )
   if (serverName) params.push(`-name=${quotePosixShellArg(serverName)}`)
   if (ua) params.push(`-ua=${quotePosixShellArg(ua)}`)
-  const ghUrl = buildGhRawUrl(proxy, '/huilang-me/cfsm-agent/main/install.sh')
-  const installCommand = `curl -fsSL ${quotePosixShellArg(ghUrl)} | sh -s -- ${params.join(' ')}`
+  const installerUrl = buildAgentInstallerUrl({ host, targetOs, ghProxy: proxy })
+  const installCommand = `curl -fsSL ${quotePosixShellArg(installerUrl)} | sh -s -- ${params.join(' ')}`
   if (targetOs !== 'linux' || installMode !== 'cfsm-user') return installCommand
 
   return buildInstallAsCfsmCommand(installCommand, trans.nonRootInstallRunStep, trans)

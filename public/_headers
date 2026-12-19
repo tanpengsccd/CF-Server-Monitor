@@ -15,3 +15,13 @@
 
 /mikus/*
   Cache-Control: public, max-age=31536000, immutable
+
+/install-agent.sh
+  Content-Type: text/plain; charset=utf-8
+  Cache-Control: public, max-age=300
+  X-Content-Type-Options: nosniff
+
+/install-agent.ps1
+  Content-Type: text/plain; charset=utf-8
+  Cache-Control: public, max-age=300
+  X-Content-Type-Options: nosniff

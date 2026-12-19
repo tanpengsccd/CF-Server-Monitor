@@ -408,6 +408,7 @@ export default {
   installInstance: 'インスタンス名',
   installInstanceTip: '空欄の場合は既定インスタンスを使用します。名前を指定すると同じマシンに複数の独立したインスタンスをインストールでき、サービス名と設定パスにサフィックスが付きます。使用できるのは英字、数字、アンダースコア、ハイフンのみです。',
   installInstancePlaceholder: '既定インスタンス',
+  installInstanceMultiPanelHint: '既存エージェントがあるホストに空欄のまま貼り付けると、既定パネルの上書きまたは複数パネルの並列共存を選択できます。インスタンス名（例: demo）を事前指定すると対話なしで共存できます',
   uninstallAllInstances: 'すべてのインスタンスをアンインストール',
   uninstallAllInstancesTip: 'チェックするとこのマシンのすべてのインスタンスをアンインストールし（--all と同等）、インスタンス名は無視されます。',
   instanceNameInvalid: 'インスタンス名に使用できるのは英字、数字、アンダースコア、ハイフンのみで、最大 32 文字です。他の文字は無視されます',

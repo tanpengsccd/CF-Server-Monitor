@@ -145,14 +145,39 @@ test('uninstall command: cfsm-user mode wraps the final command for the dedicate
   )
 })
 
-test('custom install command: linux keeps the required params in order', () => {
+test('custom install command: linux uses panel install-agent.sh and keeps the required params in order', () => {
   assert.equal(
     buildCustomInstallCommand({ host: HOST, serverId: SERVER_ID, secret: SECRET }),
-    `curl -fsSL '${RAW_BASE}/install.sh' | sh -s -- install -id=${SERVER_ID} -secret='${SECRET}' -url=${HOST}/update -auto_update=0`
+    `curl -fsSL '${HOST}/install-agent.sh' | sh -s -- install -id=${SERVER_ID} -secret='${SECRET}' -url=${HOST}/update -auto_update=0`
   )
 })
 
-test('custom install command: instance, proxy, version, UA and auto update are all emitted', () => {
+test('custom install command: empty host gracefully falls back to upstream cfsm-agent script', () => {
+  assert.equal(
+    buildCustomInstallCommand({
+      host: '',
+      serverId: SERVER_ID,
+      secret: SECRET,
+      ghProxy: 'https://ghfast.top/'
+    }),
+    `curl -fsSL 'https://ghfast.top/${RAW_BASE}/install.sh' | sh -s -- install ` +
+      `--install-ghproxy='https://ghfast.top/' -id=${SERVER_ID} -secret='${SECRET}' -url=/update -auto_update=0`
+  )
+  assert.equal(
+    buildCustomInstallCommand({
+      host: '',
+      serverId: SERVER_ID,
+      secret: SECRET,
+      targetOs: 'windows'
+    }),
+    '$script = "$env:TEMP\\install-cf-probe.ps1"; Invoke-WebRequest -Uri ' +
+      `'${RAW_BASE}/install.ps1' -OutFile $script -UseBasicParsing; ` +
+      `PowerShell -ExecutionPolicy Bypass -File $script install -id='${SERVER_ID}' ` +
+      `-secret='${SECRET}' -url='/update' -auto_update='0'`
+  )
+})
+
+test('custom install command: instance, proxy, version, UA and auto update are all emitted with panel wrapper', () => {
   assert.equal(
     buildCustomInstallCommand({
       host: HOST,
@@ -165,13 +190,26 @@ test('custom install command: instance, proxy, version, UA and auto update are a
       autoUpdate: true,
       ua: 'myUA'
     }),
-    `curl -fsSL 'https://ghfast.top/${RAW_BASE}/install.sh' | sh -s -- install ` +
+    `curl -fsSL '${HOST}/install-agent.sh' | sh -s -- install ` +
       `--install-ghproxy='https://ghfast.top/' --install-version='1.1.4' -instance=alpha ` +
       `-id=${SERVER_ID} -secret='${SECRET}' -url=${HOST}/update -auto_update=1 -ua='myUA'`
   )
 })
 
-test('custom install command: windows uses the instance flag and PowerShell quoting', () => {
+test('custom install command: cfsm-user dedicated mode uses panel install-agent.sh inside runuser', () => {
+  const cmd = buildCustomInstallCommand({
+    host: HOST,
+    serverId: SERVER_ID,
+    secret: SECRET,
+    targetOs: 'linux',
+    installMode: 'cfsm-user',
+    trans
+  })
+  assert.ok(cmd.includes(`curl -fsSL '${HOST}/install-agent.sh' | sh -s -- install`))
+  assert.ok(cmd.includes('runuser -u cfsm'))
+})
+
+test('custom install command: windows uses panel install-agent.ps1, instance flag and PowerShell quoting', () => {
   assert.equal(
     buildCustomInstallCommand({
       host: HOST,
@@ -181,7 +219,7 @@ test('custom install command: windows uses the instance flag and PowerShell quot
       instance: 'beta'
     }),
     '$script = "$env:TEMP\\install-cf-probe.ps1"; Invoke-WebRequest -Uri ' +
-      `'${RAW_BASE}/install.ps1' -OutFile $script -UseBasicParsing; ` +
+      `'${HOST}/install-agent.ps1' -OutFile $script -UseBasicParsing; ` +
       `PowerShell -ExecutionPolicy Bypass -File $script install -instance=beta -id='${SERVER_ID}' ` +
       `-secret='${SECRET}' -url='${HOST}/update' -auto_update='0'`
   )
@@ -195,7 +233,7 @@ test('custom install command: ping_source is emitted and trimmed when specified'
       secret: SECRET,
       pingSource: '  192.0.2.10  '
     }),
-    `curl -fsSL '${RAW_BASE}/install.sh' | sh -s -- install -ping_source='192.0.2.10' ` +
+    `curl -fsSL '${HOST}/install-agent.sh' | sh -s -- install -ping_source='192.0.2.10' ` +
       `-id=${SERVER_ID} -secret='${SECRET}' -url=${HOST}/update -auto_update=0`
   )
 })
@@ -210,7 +248,7 @@ test('custom install command: windows quotes IPv6 ping_source for PowerShell', (
       pingSource: '2001:db8::1'
     }),
     '$script = "$env:TEMP\\install-cf-probe.ps1"; Invoke-WebRequest -Uri ' +
-      `'${RAW_BASE}/install.ps1' -OutFile $script -UseBasicParsing; ` +
+      `'${HOST}/install-agent.ps1' -OutFile $script -UseBasicParsing; ` +
       `PowerShell -ExecutionPolicy Bypass -File $script install -ping_source='2001:db8::1' ` +
       `-id='${SERVER_ID}' -secret='${SECRET}' -url='${HOST}/update' -auto_update='0'`
   )
@@ -244,7 +282,7 @@ test('custom install command: docker ignores the instance name', () => {
   )
 })
 
-test('auto discovery command: linux installs by secret only, with instance and name', () => {
+test('auto discovery command: linux installs via panel install-agent.sh by secret only, with instance and name', () => {
   assert.equal(
     buildAutoDiscoveryInstallCommand({
       host: HOST,
@@ -253,12 +291,12 @@ test('auto discovery command: linux installs by secret only, with instance and n
       name: 'My Server',
       autoUpdate: true
     }),
-    `curl -fsSL '${RAW_BASE}/install.sh' | sh -s -- install -instance=beta ` +
+    `curl -fsSL '${HOST}/install-agent.sh' | sh -s -- install -instance=beta ` +
       `-secret='${SECRET}' -url=${HOST}/update -auto_update=1 -name='My Server'`
   )
 })
 
-test('auto discovery command: windows includes the instance flag', () => {
+test('auto discovery command: windows uses panel install-agent.ps1 and includes the instance flag', () => {
   assert.equal(
     buildAutoDiscoveryInstallCommand({
       host: HOST,
@@ -267,10 +305,29 @@ test('auto discovery command: windows includes the instance flag', () => {
       instance: 'beta'
     }),
     '$script = "$env:TEMP\\install-cf-probe.ps1"; Invoke-WebRequest -Uri ' +
-      `'${RAW_BASE}/install.ps1' -OutFile $script -UseBasicParsing; ` +
+      `'${HOST}/install-agent.ps1' -OutFile $script -UseBasicParsing; ` +
       `PowerShell -ExecutionPolicy Bypass -File $script install -instance=beta -secret='${SECRET}' ` +
       `-url='${HOST}/update' -auto_update='0'`
   )
+})
+
+test('auto discovery command: empty host falls back to upstream script and cfsm-user uses panel wrapper', () => {
+  assert.equal(
+    buildAutoDiscoveryInstallCommand({
+      host: '',
+      secret: SECRET,
+      ghProxy: 'https://ghfast.top/'
+    }),
+    `curl -fsSL 'https://ghfast.top/${RAW_BASE}/install.sh' | sh -s -- install ` +
+      `--install-ghproxy='https://ghfast.top/' -secret='${SECRET}' -url=/update -auto_update=0`
+  )
+  const cfsmCmd = buildAutoDiscoveryInstallCommand({
+    host: HOST,
+    secret: SECRET,
+    installMode: 'cfsm-user',
+    trans
+  })
+  assert.ok(cfsmCmd.includes(`curl -fsSL '${HOST}/install-agent.sh' | sh -s -- install`))
 })
 
 test('index.vue delegates command generation to the pure module', () => {
@@ -314,6 +371,16 @@ test('copy command modal hides the instance field when Docker is selected', () =
     /<div v-if="targetOs !== 'docker'" class="form-row">/,
     'the row containing the instance field should be hidden for docker'
   )
+})
+
+test('install modals render the multi-panel coexistence hint near the instance field', () => {
+  for (const modal of [
+    'src/frontend/views/admin/components/CopyCommandModal.vue',
+    'src/frontend/views/admin/components/AutoDiscoveryCommandModal.vue'
+  ]) {
+    const source = readSource(modal)
+    assert.match(source, /trans\.installInstanceMultiPanelHint/, `${modal} should show the multi-panel coexistence hint`)
+  }
 })
 
 test('uninstall-all hides the instance warning while the input is disabled', () => {

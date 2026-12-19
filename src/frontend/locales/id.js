@@ -408,6 +408,7 @@ export default {
   installInstance: 'Nama instansi',
   installInstanceTip: 'Biarkan kosong untuk memakai instansi bawaan. Isi nama untuk memasang beberapa instansi mandiri di satu mesin; nama layanan dan jalur konfigurasi akan mendapat akhiran. Hanya huruf, angka, garis bawah, dan tanda hubung yang diperbolehkan.',
   installInstancePlaceholder: 'Instansi bawaan',
+  installInstanceMultiPanelHint: 'Biarkan kosong saat menempelkan ke host yang sudah memiliki agen untuk memilih menimpa panel bawaan atau menjalankan beberapa panel secara paralel; atau tentukan nama instansi (mis. demo) untuk koeksistensi tanpa interaksi',
   uninstallAllInstances: 'Hapus semua instansi',
   uninstallAllInstancesTip: 'Jika dicentang, semua instansi di mesin ini akan dihapus (setara dengan --all) dan nama instansi diabaikan.',
   instanceNameInvalid: 'Nama instansi hanya boleh berisi huruf, angka, garis bawah, dan tanda hubung, maksimal 32 karakter; karakter lain diabaikan',

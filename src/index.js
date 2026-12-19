@@ -39,6 +39,8 @@ import { MetricsBroadcaster as _MetricsBroadcaster }
 
 export class MetricsBroadcaster extends _MetricsBroadcaster {}
 
+const AGENT_WRAPPER_SCRIPT_PATHS = new Set(['/install-agent.sh', '/install-agent.ps1']);
+
 function cleanThemeAssetResponse(response) {
   const headers = new Headers(response.headers);
   headers.delete('X-CFSM-Theme-Asset');
@@ -246,11 +248,36 @@ async function dispatch(request, env, ctx, url) {
       }
     }
 
+    if ((method === 'GET' || method === 'HEAD') && AGENT_WRAPPER_SCRIPT_PATHS.has(path)) {
+      const assetRes = env.ASSETS
+        ? await env.ASSETS.fetch(new Request(`http://static${path}`, { method }))
+        : null;
+      if (assetRes && assetRes.ok) {
+        const headers = new Headers(assetRes.headers);
+        headers.set('Content-Type', 'text/plain; charset=utf-8');
+        headers.set('Cache-Control', 'public, max-age=300');
+        headers.set('X-Content-Type-Options', 'nosniff');
+        return applyCors(new Response(method === 'HEAD' ? null : assetRes.body, {
+          status: 200,
+          headers
+        }), request, corsAllowedOrigins);
+      }
+      return applyCors(new Response('Not Found', {
+        status: 404,
+        headers: {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'X-Content-Type-Options': 'nosniff'
+        }
+      }), request, corsAllowedOrigins);
+    }
+
     const bypassTurnstilePaths = [
       '/admin/api',
       '/api/ws',
       '/mcp',
       '/api/mcp',
+      '/install-agent.sh',
+      '/install-agent.ps1',
     ];
 
     const isApiRequest = path.startsWith('/api/') || path.startsWith('/admin/api') || path === '/mcp';

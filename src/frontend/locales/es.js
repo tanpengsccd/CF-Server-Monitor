@@ -408,6 +408,7 @@ export default {
   installInstance: 'Nombre de instancia',
   installInstanceTip: 'Déjalo vacío para usar la instancia predeterminada. Indica un nombre para instalar varias instancias independientes en la misma máquina; los nombres de servicio y las rutas de configuración incluirán el sufijo. Solo se permiten letras, dígitos, guiones bajos y guiones.',
   installInstancePlaceholder: 'Instancia predeterminada',
+  installInstanceMultiPanelHint: 'Déjalo vacío al pegarlo en un host con agente existente para elegir entre sobrescribir el panel predeterminado o coexistir con varios paneles; o predefine un nombre de instancia (p. ej., demo) para coexistir sin interacción',
   uninstallAllInstances: 'Desinstalar todas las instancias',
   uninstallAllInstancesTip: 'Si se marca, desinstala todas las instancias de esta máquina (equivalente a --all) e ignora el nombre de instancia.',
   instanceNameInvalid: 'Los nombres de instancia solo permiten letras, dígitos, guiones bajos y guiones, hasta 32 caracteres; se ignoran los demás caracteres',

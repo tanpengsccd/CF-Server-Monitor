@@ -599,6 +599,7 @@ test('Sensitive command generation and backup export endpoints write audit logs 
   });
   assert.equal(installCmd.status, 200);
   assert.ok(installCmd.json.data.command.includes(PROBE_SECRET));
+  assert.ok(installCmd.json.data.command.includes('/install-agent.sh'));
 
   // 2. POST /api/v1/agent-command/auto-discovery
   const autoCmd = await apiV1(env, `Bearer ${fullToken.token}`, 'POST', '/api/v1/agent-command/auto-discovery', {
@@ -606,6 +607,7 @@ test('Sensitive command generation and backup export endpoints write audit logs 
   });
   assert.equal(autoCmd.status, 200);
   assert.ok(autoCmd.json.data.command.includes(PROBE_SECRET));
+  assert.ok(autoCmd.json.data.command.includes('/install-agent.sh'));
 
   // 3. GET /api/v1/backup/export
   const exported = await apiV1(env, `Bearer ${fullToken.token}`, 'GET', '/api/v1/backup/export');
