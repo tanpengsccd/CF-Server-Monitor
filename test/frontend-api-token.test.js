@@ -1,6 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { effectScope, nextTick, reactive, ref } from 'vue'
+import fs from 'node:fs'
+import { compileScript, parse } from 'vue/compiler-sfc'
+import { computed, effectScope, nextTick, onScopeDispose, reactive, ref, watch } from 'vue'
 import { resolveAdminEntryUrl } from '../src/frontend/router/adminEntryUrl.js'
 import { parseTokenPrefill, useApiTokenDeepLink } from '../src/frontend/views/admin/composables/useApiTokenDeepLink.js'
 import { getApiTokenUrls } from '../src/frontend/utils/apiTokenUrls.js'
@@ -83,4 +85,101 @@ test('panel URLs exclude admin path and query, clipboard writes exact values', a
   }
   assert.equal(await copyTextToClipboard(root), false)
   assert.equal(removed, true)
+})
+
+test('ApiTokenManager displays amber warning banner for scope=full, focuses password on prefill, and enforces Tier 2 password gate', async t => {
+  const sfcSource = fs.readFileSync(
+    new URL('../src/frontend/views/admin/components/ApiTokenManager.vue', import.meta.url),
+    'utf8'
+  )
+  const { descriptor } = parse(sfcSource)
+  const templateContent = descriptor.template?.content || ''
+
+  // Template renders amber full-scope warning banner when scope === 'full' and keeps password gate
+  assert.match(templateContent, /v-if="scope === 'full'"[^>]*class="api-token-scope-warning"/)
+  assert.match(templateContent, /trans\.apiTokenFullScopeWarningTitle/)
+  assert.match(templateContent, /trans\.apiTokenFullScopeWarningBody/)
+  assert.match(templateContent, /ref="passwordInput"[^>]*id="api-token-password"/)
+  assert.match(templateContent, /:disabled="busy \|\| !name \|\| !password"/)
+
+  const compiled = compileScript(descriptor, { id: 'api-token-manager-test' }).content
+  const createComponent = new Function('dependencies', `
+    const { computed, nextTick, onScopeDispose, ref, watch, http, getApiBases, getApiTokenUrls, copyTextToClipboard } = dependencies
+    ${compiled.replace(/^import .* from ['"].*['"]\s*$/gm, '').replace('export default', 'return')}
+  `)
+
+  const previousWindow = globalThis.window
+  globalThis.window = { location: { origin: 'https://panel.example.com' } }
+  t.after(() => {
+    if (previousWindow === undefined) delete globalThis.window
+    else globalThis.window = previousWindow
+  })
+
+  const httpCalls = []
+  const component = createComponent({
+    computed, nextTick, onScopeDispose, ref, watch,
+    http: {
+      async postByIndex(path, data, index) {
+        httpCalls.push({ path, data, index })
+        if (data.action === 'api_token_list') return { data: { tokens: [], env_key_configured: false } }
+        if (data.action === 'audit_log_list') return { data: { logs: [] } }
+        return { data: { token: 'demo_created_token_placeholder' } }
+      }
+    },
+    getApiBases: () => ['https://panel.example.com'],
+    getApiTokenUrls,
+    copyTextToClipboard: async () => true
+  })
+
+  let prefilledCount = 0
+  const props = reactive({
+    prefill: null,
+    trans: new Proxy({}, { get: (_, key) => String(key) }),
+    apiIndex: 0,
+    activeTab: 'apiMcp'
+  })
+
+  const scope = effectScope()
+  t.after(() => scope.stop())
+  const state = scope.run(() => component.setup(props, {
+    emit(event) { if (event === 'prefilled') prefilledCount++ },
+    expose() {}
+  }))
+
+  let focused = ''
+  let scrolled = ''
+  state.nameInput.value = {
+    focus() { focused = 'name' },
+    scrollIntoView() { scrolled = 'name' }
+  }
+  state.passwordInput.value = {
+    focus() { focused = 'password' },
+    scrollIntoView() { scrolled = 'password' }
+  }
+
+  // Deep link with scope=full and prefilled name focuses password input directly and leaves password empty
+  props.prefill = { name: 'uTools CFSM Write', scope: 'full' }
+  await nextTick()
+  await nextTick()
+  assert.equal(state.name.value, 'uTools CFSM Write')
+  assert.equal(state.scope.value, 'full')
+  assert.equal(state.password.value, '')
+  assert.equal(focused, 'password')
+  assert.equal(scrolled, 'password')
+  assert.equal(prefilledCount, 1)
+
+  // Tier 2 password gate: create() refuses to send request while password is empty
+  const callsBeforeCreate = httpCalls.length
+  await state.create()
+  assert.equal(httpCalls.length, callsBeforeCreate, 'must not issue api_token_create without admin password')
+
+  // Once admin manually enters password, create() submits with scope=full and clears password afterward
+  state.password.value = 'AdminSecret!2026'
+  await state.create()
+  const createCall = httpCalls.find(c => c.data.action === 'api_token_create')
+  assert.ok(createCall)
+  assert.equal(createCall.data.name, 'uTools CFSM Write')
+  assert.equal(createCall.data.scope, 'full')
+  assert.equal(createCall.data.password, 'AdminSecret!2026')
+  assert.equal(state.password.value, '')
 })

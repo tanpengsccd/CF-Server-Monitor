@@ -6,7 +6,7 @@ export function buildOpenApiSpec(origin = 'https://localhost:8787') {
     info: {
       title: 'CF-Server-Monitor Harness Asset Management API',
       version: CURRENT_VERSION,
-      description: 'RESTful API v1 for AI Agent Harnesses and automation scripts to manage server assets, private CMDB metadata, probe deployment commands, alerts, settings, and backups.'
+      description: 'RESTful API v1 for AI Agent Harnesses and automation scripts to manage server assets, private CMDB metadata, probe deployment commands, alerts, settings, and backups. All authenticated responses include the X-CFSM-Token-Scope response header ("read" or "full").'
     },
     servers: [{ url: origin }],
     security: [{ BearerAuth: [] }, { ApiKeyAuth: [] }],
@@ -22,6 +22,12 @@ export function buildOpenApiSpec(origin = 'https://localhost:8787') {
           in: 'header',
           name: 'X-API-Key',
           description: 'API Token (cfsm_...) or MCP_API_KEY'
+        }
+      },
+      headers: {
+        TokenScopeHeader: {
+          description: 'Effective scope of the authenticated principal ("read" or "full"). Included on every authenticated /api/v1/* response, including 304 Not Modified.',
+          schema: { type: 'string', enum: ['read', 'full'] }
         }
       },
       schemas: {
@@ -87,6 +93,20 @@ export function buildOpenApiSpec(origin = 'https://localhost:8787') {
       }
     },
     paths: {
+      '/api/v1/me': {
+        get: {
+          operationId: 'getCurrentPrincipal',
+          summary: 'Inspect current authenticated principal metadata, scope, expiration, and capabilities (zero D1/DO overhead)',
+          responses: {
+            '200': {
+              description: 'Authenticated principal identity and capabilities (Cache-Control: private, no-store)',
+              headers: {
+                'X-CFSM-Token-Scope': { $ref: '#/components/headers/TokenScopeHeader' }
+              }
+            }
+          }
+        }
+      },
       '/api/v1/overview': {
         get: {
           operationId: 'getOverview',
@@ -96,8 +116,18 @@ export function buildOpenApiSpec(origin = 'https://localhost:8787') {
             { name: 'include_do_health', in: 'query', schema: { type: 'boolean', default: false } }
           ],
           responses: {
-            '200': { description: 'Fleet overview (includes weak ETag and Cache-Control: private, no-cache)' },
-            '304': { description: 'Not Modified when If-None-Match matches the current weak ETag' }
+            '200': {
+              description: 'Fleet overview (includes weak ETag, Cache-Control: private, no-cache, and X-CFSM-Token-Scope)',
+              headers: {
+                'X-CFSM-Token-Scope': { $ref: '#/components/headers/TokenScopeHeader' }
+              }
+            },
+            '304': {
+              description: 'Not Modified when If-None-Match matches the current weak ETag (includes X-CFSM-Token-Scope)',
+              headers: {
+                'X-CFSM-Token-Scope': { $ref: '#/components/headers/TokenScopeHeader' }
+              }
+            }
           }
         }
       },
@@ -121,8 +151,18 @@ export function buildOpenApiSpec(origin = 'https://localhost:8787') {
             { name: 'refresh', in: 'query', schema: { type: 'boolean', default: false }, description: 'Bypass isolate server, latest metrics, CMDB, and DDNS caches' }
           ],
           responses: {
-            '200': { description: 'Server list (includes weak ETag and Cache-Control: private, no-cache)' },
-            '304': { description: 'Not Modified when If-None-Match matches the current weak ETag' }
+            '200': {
+              description: 'Server list (includes weak ETag, Cache-Control: private, no-cache, and X-CFSM-Token-Scope)',
+              headers: {
+                'X-CFSM-Token-Scope': { $ref: '#/components/headers/TokenScopeHeader' }
+              }
+            },
+            '304': {
+              description: 'Not Modified when If-None-Match matches the current weak ETag (includes X-CFSM-Token-Scope)',
+              headers: {
+                'X-CFSM-Token-Scope': { $ref: '#/components/headers/TokenScopeHeader' }
+              }
+            }
           }
         },
         post: {
@@ -219,9 +259,19 @@ export function buildOpenApiSpec(origin = 'https://localhost:8787') {
       '/api/v1/servers/{id}': {
         get: {
           operationId: 'getServer',
-          summary: 'Get single server configuration, live metrics, real IPs, and asset_meta',
-          parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' } }],
-          responses: { '200': { description: 'Server detail' } }
+          summary: 'Get single server configuration, live metrics, real IPs, asset_meta, and optional DDNS configuration',
+          parameters: [
+            { name: 'id', in: 'path', required: true, schema: { type: 'string' } },
+            { name: 'include_ddns', in: 'query', schema: { type: 'boolean', default: false }, description: 'Attach per-server DDNS configuration and drift status (or null if unconfigured) via single-row lookup or warm cache' }
+          ],
+          responses: {
+            '200': {
+              description: 'Server detail',
+              headers: {
+                'X-CFSM-Token-Scope': { $ref: '#/components/headers/TokenScopeHeader' }
+              }
+            }
+          }
         },
         patch: {
           operationId: 'patchServer',

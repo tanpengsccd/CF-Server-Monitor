@@ -950,6 +950,32 @@ export async function loadCachedDdnsMap(db, now = Date.now()) {
   }
 }
 
+export async function findServerDdnsConfig(db, serverId, now = Date.now()) {
+  const id = stripControlChars(serverId, 64);
+  if (!id) return null;
+  const state = getDbState(db);
+  if (state.ddnsMap && (now - state.ddnsLoadedAt) < HARNESS_CACHE_TTL_MS) {
+    const found = state.ddnsMap.get(id);
+    return found ? { ...found } : null;
+  }
+  try {
+    const row = await db.prepare(
+      `SELECT server_id, enabled, domain, record_types, proxied, ttl, zone_id,
+              last_synced_ipv4, last_synced_ipv6, last_synced_at,
+              last_trigger, last_status, last_error, updated_at
+       FROM server_ddns_configs
+       WHERE server_id = ?
+       LIMIT 1`
+    ).bind(id).first();
+    return row ? rowToDdnsConfig(row) : null;
+  } catch (e) {
+    if (isMissingTableError(e)) {
+      return null;
+    }
+    throw e;
+  }
+}
+
 export async function getServerDdnsConfig(db, serverId) {
   const id = stripControlChars(serverId, 64);
   if (!id) return createEmptyDdnsConfig();

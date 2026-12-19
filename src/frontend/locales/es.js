@@ -647,6 +647,8 @@ export default {
   apiTokenScope: 'Alcance de permisos',
   apiTokenScopeFull: 'Acceso completo (full)',
   apiTokenScopeRead: 'Solo lectura (read)',
+  apiTokenFullScopeWarningTitle: 'Advertencia de token con privilegios altos (full)',
+  apiTokenFullScopeWarningBody: 'Este token otorga acceso operativo completo para crear, editar y eliminar servidores, reglas DDNS y ajustes (no puede cambiar credenciales de administrador ni emitir o revocar tokens). Guárdalo de forma segura y define una caducidad si corresponde.',
   apiTokenExpiry: 'Caducidad',
   apiTokenExpiryNever: 'Sin caducidad',
   apiTokenExpiry30d: '30 días',

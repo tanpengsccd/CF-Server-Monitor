@@ -66,6 +66,7 @@ import {
   saveAppearanceOptions,
   saveSiteOptions,
   saveThemeOptions,
+  validateAdminTheme,
   validateAppPassword,
   validateUserAgent
 } from '../utils/settings.js';
@@ -92,6 +93,7 @@ import {
   createEmptyAssetMeta,
   ensureHarnessTables,
   exportAllAssetMeta,
+  findServerDdnsConfig,
   getAssetMeta,
   getAssetMetaMap,
   invalidateAssetMetaCache,
@@ -551,6 +553,21 @@ function buildDdnsSummaryForServer(ddnsCfg, item) {
     last_synced_ipv6: lastSyncedIpv6,
     last_status: ddnsCfg?.last_status || '',
     ip_drifted: ipv4Drifted || ipv6Drifted
+  };
+}
+
+function buildDdnsDetailForServer(ddnsCfg, item) {
+  if (!ddnsCfg) return null;
+  const summary = buildDdnsSummaryForServer(ddnsCfg, item);
+  return {
+    ...summary,
+    domain: ddnsCfg.domain || summary.domains.join(','),
+    ttl: ddnsCfg.ttl ?? 1,
+    zone_id: ddnsCfg.zone_id || '',
+    last_synced_at: Number(ddnsCfg.last_synced_at) || 0,
+    last_trigger: ddnsCfg.last_trigger || '',
+    last_error: ddnsCfg.last_error || '',
+    updated_at: Number(ddnsCfg.updated_at) || 0
   };
 }
 
@@ -1034,17 +1051,19 @@ export async function listServersForHarness(env, principal, filters = {}) {
   };
 }
 
-export async function getServerForHarness(env, principal, id) {
+export async function getServerForHarness(env, principal, id, options = {}) {
   assertReadPermission(principal);
   if (!isValidUUID(id)) {
     throw new ServiceError('invalid_server_id', 'Invalid server UUID', 400);
   }
   await initDatabase(env.DB);
 
-  const [server, assetMeta, sys] = await Promise.all([
+  const includeDdns = isTruthyFlag(options?.include_ddns);
+  const [server, assetMeta, sys, ddnsConfig] = await Promise.all([
     getServerDetail(env.DB, id, true),
     getAssetMeta(env.DB, id),
-    loadSiteSettings(env.DB)
+    loadSiteSettings(env.DB),
+    includeDdns ? findServerDdnsConfig(env.DB, id) : Promise.resolve(undefined)
   ]);
 
   if (!server) {
@@ -1057,7 +1076,7 @@ export async function getServerForHarness(env, principal, id) {
     ? metricsCache.cache.get(server.id)
     : await getLatestMetrics(env.DB, server.id, server);
 
-  return enrichServerItem(
+  const enriched = enrichServerItem(
     server,
     latestMetrics,
     assetMeta,
@@ -1065,6 +1084,12 @@ export async function getServerForHarness(env, principal, id) {
     now,
     sys
   );
+
+  if (includeDdns) {
+    enriched.ddns = buildDdnsDetailForServer(ddnsConfig, enriched);
+  }
+
+  return enriched;
 }
 
 function prepareServerUpdateStatement(db, nextRow) {
@@ -1191,7 +1216,8 @@ export async function createServerForHarness(env, ctx, principal, payload = {}, 
     const cmdRes = await generateProbeCommandForHarness(env, principal, {
       ...(payload.install_options || {}),
       mode: 'install',
-      server_id: id
+      server_id: id,
+      _skipAudit: true
     }, request);
     result.install_command = cmdRes;
   }
@@ -1481,6 +1507,7 @@ export async function generateProbeCommandForHarness(env, principal, options = {
   const instance = String(options.instance || '').trim();
 
   if (mode === 'uninstall') {
+    const serverId = String(options.server_id || options.serverId || '').trim();
     const command = buildUninstallCommand({
       host,
       targetOs: targetOs === 'docker' ? 'linux' : targetOs,
@@ -1491,6 +1518,14 @@ export async function generateProbeCommandForHarness(env, principal, options = {
       all: Boolean(options.all),
       trans: INSTALL_TRANS_FALLBACK
     });
+    if (!options._skipAudit) {
+      await auditMutation(env.DB, principal, {
+        action: 'agent_command.generate',
+        targetType: serverId ? 'server' : 'agent_command',
+        targetId: serverId || 'uninstall',
+        summary: `Generated probe uninstall command (os=${targetOs}, install_mode=${installMode})`
+      });
+    }
     return { mode, target_os: targetOs, host, command };
   }
 
@@ -1508,6 +1543,14 @@ export async function generateProbeCommandForHarness(env, principal, options = {
       ua,
       trans: INSTALL_TRANS_FALLBACK
     });
+    if (!options._skipAudit) {
+      await auditMutation(env.DB, principal, {
+        action: 'agent_command.auto_discovery',
+        targetType: 'agent_command',
+        targetId: 'auto_discovery',
+        summary: `Generated auto-discovery probe command (os=${targetOs}, install_mode=${installMode})`
+      });
+    }
     return {
       mode,
       target_os: targetOs,
@@ -1547,6 +1590,15 @@ export async function generateProbeCommandForHarness(env, principal, options = {
     ua,
     trans: INSTALL_TRANS_FALLBACK
   });
+
+  if (!options._skipAudit) {
+    await auditMutation(env.DB, principal, {
+      action: 'agent_command.generate',
+      targetType: 'server',
+      targetId: serverId,
+      summary: `Generated probe install command for "${server.name || serverId}" (os=${targetOs}, install_mode=${installMode})`
+    });
+  }
 
   return {
     mode,
@@ -1700,6 +1752,32 @@ export async function patchSettingsForHarness(env, ctx, principal, patchInput = 
     normalizedAppPassword = appPwdRes.value;
   }
 
+  let normalizedAdminTheme;
+  if (patch.admin_theme !== undefined) {
+    normalizedAdminTheme = validateAdminTheme(patch.admin_theme);
+    if (normalizedAdminTheme === null) {
+      throw new ServiceError('invalid_admin_theme', 'admin_theme must be "builtin", "follow", or a valid GitHub tree theme URL', 400);
+    }
+  }
+
+  let normalizedCfDnsToken;
+  if (patch.cf_dns_token !== undefined) {
+    const cleanedToken = String(patch.cf_dns_token ?? '').trim();
+    if (cleanedToken && (/[\u0000-\u0020\u007f]/.test(cleanedToken) || cleanedToken.length > 256)) {
+      throw new ServiceError('invalid_cf_dns_token', 'cf_dns_token must not contain whitespace/control characters and must be <= 256 chars', 400);
+    }
+    normalizedCfDnsToken = cleanedToken;
+  }
+
+  let normalizedCfDnsZoneId;
+  if (patch.cf_dns_zone_id !== undefined) {
+    const cleanedZoneId = String(patch.cf_dns_zone_id ?? '').trim();
+    if (cleanedZoneId && !/^[A-Za-z0-9_-]{1,64}$/.test(cleanedZoneId)) {
+      throw new ServiceError('invalid_cf_dns_zone_id', 'cf_dns_zone_id must be empty or 1..64 alphanumeric/underscore/hyphen characters', 400);
+    }
+    normalizedCfDnsZoneId = cleanedZoneId;
+  }
+
   // Appearance partial merge
   const appearanceUpdates = {};
   const nestedThemeOpts = patch.appearance_options?.theme_options ?? patch.theme_options;
@@ -1722,6 +1800,8 @@ export async function patchSettingsForHarness(env, ctx, principal, patchInput = 
         appearanceUpdates[field] = normalizePreferredTheme(patch[field]);
       } else if (field === 'default_language') {
         appearanceUpdates[field] = normalizeDefaultLanguage(patch[field]);
+      } else if (field === 'admin_theme') {
+        appearanceUpdates[field] = normalizedAdminTheme;
       } else {
         appearanceUpdates[field] = patch[field];
       }
@@ -1748,8 +1828,12 @@ export async function patchSettingsForHarness(env, ctx, principal, patchInput = 
       siteUpdates.frontend_ws_timeout_minutes = normalizeFrontendWsTimeoutMinutes(patch[field]);
     } else if (field === 'resource_alert_rules') {
       siteUpdates.resource_alert_rules = normalizedResourceAlertRules;
-    } else if (['wss_report_enabled', 'auto_discovery', 'show_three_net_details', 'notification_webhook_enabled', 'is_public', 'show_price', 'show_expire', 'show_tf', 'turnstile_enabled', 'turnstile_login_enabled'].includes(field)) {
+    } else if (['wss_report_enabled', 'auto_discovery', 'show_three_net_details', 'notification_webhook_enabled', 'is_public', 'show_price', 'show_expire', 'show_tf', 'turnstile_enabled', 'turnstile_login_enabled', 'cf_dns_enabled', 'cf_dns_reuse_cf_token', 'cf_dns_notify'].includes(field)) {
       siteUpdates[field] = normalizeBooleanSetting(patch[field]);
+    } else if (field === 'cf_dns_token') {
+      siteUpdates.cf_dns_token = normalizedCfDnsToken;
+    } else if (field === 'cf_dns_zone_id') {
+      siteUpdates.cf_dns_zone_id = normalizedCfDnsZoneId;
     } else if (field === 'wss_report_hours') {
       siteUpdates.wss_report_hours = normalizeWssReportHours(patch[field]);
     } else if (field === 'notification_timezone') {
@@ -1918,6 +2002,13 @@ export async function exportBackupForHarness(env, principal) {
   for (const field of IMPORTABLE_APPEARANCE_FIELDS) {
     if (appearanceSettings[field] !== undefined) appearance[field] = appearanceSettings[field];
   }
+
+  await auditMutation(env.DB, principal, {
+    action: 'backup.export',
+    targetType: 'backup',
+    targetId: 'global',
+    summary: `Exported backup (${servers.length} servers, ${Object.keys(assetMeta).length} asset_meta)`
+  });
 
   return {
     exported_at: Date.now(),
@@ -2244,10 +2335,32 @@ export async function syncDdnsForHarness(env, principal, { server_id = '', force
 
 export async function testDdnsForHarness(env, principal, overrides = {}) {
   assertMutatePermission(principal);
+  const data = overrides && typeof overrides === 'object' ? overrides : {};
   const siteSettings = await loadSiteSettings(env.DB);
-  const result = await testCloudflareDdnsConnection(siteSettings, {
-    tokenOverride: overrides.cf_dns_token || overrides.token || '',
-    zoneIdOverride: overrides.cf_dns_zone_id || overrides.zone_id || ''
+
+  const hasExplicitReuse = Object.prototype.hasOwnProperty.call(data, 'cf_dns_reuse_cf_token');
+  const hasExplicitDedicated = Object.prototype.hasOwnProperty.call(data, 'cf_dns_token');
+  const hasExplicitCfToken = Object.prototype.hasOwnProperty.call(data, 'cloudflare_token');
+
+  const effectiveSettings = { ...siteSettings };
+  if (hasExplicitReuse) {
+    effectiveSettings.cf_dns_reuse_cf_token = normalizeBooleanSetting(data.cf_dns_reuse_cf_token, 'false');
+  }
+  if (hasExplicitDedicated) {
+    effectiveSettings.cf_dns_token = String(data.cf_dns_token ?? '').trim();
+  }
+  if (hasExplicitCfToken) {
+    effectiveSettings.cloudflare_token = String(data.cloudflare_token ?? '').trim();
+  }
+
+  let tokenOverride = String(data.token ?? '').trim();
+  if (!tokenOverride && hasExplicitCfToken && !hasExplicitReuse && !hasExplicitDedicated) {
+    tokenOverride = effectiveSettings.cloudflare_token;
+  }
+
+  const result = await testCloudflareDdnsConnection(effectiveSettings, {
+    tokenOverride,
+    zoneIdOverride: data.cf_dns_zone_id ?? data.zone_id ?? ''
   });
   if (!result.ok) {
     throw new ServiceError(result.error || 'ddns_test_failed', result.message || 'Cloudflare DNS test failed', 400);

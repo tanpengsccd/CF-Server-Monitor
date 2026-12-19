@@ -647,6 +647,8 @@ export default {
   apiTokenScope: 'Cakupan Izin',
   apiTokenScopeFull: 'Akses Penuh (full)',
   apiTokenScopeRead: 'Hanya Baca (read)',
+  apiTokenFullScopeWarningTitle: 'Peringatan Token Hak Akses Penuh (full)',
+  apiTokenFullScopeWarningBody: 'Token ini memberikan akses penuh untuk membuat, mengubah, dan menghapus server, aturan DDNS, serta pengaturan (tidak dapat mengubah kredensial admin atau membuat/mencabut token). Simpan dengan aman dan atur masa berlaku bila perlu.',
   apiTokenExpiry: 'Kedaluwarsa',
   apiTokenExpiryNever: 'Tidak Pernah Kedaluwarsa',
   apiTokenExpiry30d: '30 Hari',

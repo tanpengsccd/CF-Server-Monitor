@@ -647,6 +647,8 @@ export default {
   apiTokenScope: 'Permission Scope',
   apiTokenScopeFull: 'Full Access (full)',
   apiTokenScopeRead: 'Read-Only (read)',
+  apiTokenFullScopeWarningTitle: 'High-Privilege Token Warning (full)',
+  apiTokenFullScopeWarningBody: 'This token grants full operational access to create, edit, and delete servers, DDNS rules, and settings (it cannot change admin credentials or issue/revoke tokens). Store it securely and set an expiration if appropriate.',
   apiTokenExpiry: 'Expiration',
   apiTokenExpiryNever: 'Never Expires',
   apiTokenExpiry30d: '30 Days',

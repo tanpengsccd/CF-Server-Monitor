@@ -151,9 +151,14 @@
         </div>
       </div>
 
+      <div v-if="scope === 'full'" role="alert" class="api-token-scope-warning">
+        <div class="api-token-scope-warning-title">⚠️ {{ trans.apiTokenFullScopeWarningTitle }}</div>
+        <div class="api-token-scope-warning-body">{{ trans.apiTokenFullScopeWarningBody }}</div>
+      </div>
+
       <div class="form-group">
         <label class="form-label" for="api-token-password">{{ trans.apiTokenPassword }}</label>
-        <input id="api-token-password" v-model="password" class="form-input" type="password" autocomplete="current-password" :disabled="busy" :placeholder="trans.apiTokenPassword">
+        <input ref="passwordInput" id="api-token-password" v-model="password" class="form-input" type="password" autocomplete="current-password" :disabled="busy" :placeholder="trans.apiTokenPassword">
       </div>
 
       <button type="button" class="btn btn-primary" :disabled="busy || !name || !password" @click="create">
@@ -218,6 +223,7 @@ const isActive = computed(() => props.activeTab === 'apiMcp')
 const tokens = ref([])
 const envKeyConfigured = ref(false)
 const nameInput = ref(null)
+const passwordInput = ref(null)
 const name = ref('')
 const scope = ref('full')
 const expiresInDays = ref('')
@@ -351,8 +357,9 @@ watch(() => props.prefill, async draft => {
   scope.value = draft.scope
   password.value = ''
   await nextTick()
-  nameInput.value?.focus()
-  nameInput.value?.scrollIntoView({ block: 'center' })
+  const focusTarget = draft.name ? (passwordInput.value || nameInput.value) : nameInput.value
+  focusTarget?.focus()
+  focusTarget?.scrollIntoView({ block: 'center' })
   emit('prefilled')
 }, { immediate: true })
 
@@ -516,6 +523,9 @@ const confirmRevoke = async (item) => {
 .api-token-created-tip { font-size: 0.84em; margin-bottom: 6px; font-weight: 600; }
 .api-token-created-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .api-token-created-row + .api-token-created-row { margin-top: 8px; }
+.api-token-scope-warning { margin: 0 0 14px; padding: 10px 12px; border-radius: 6px; border: 1px solid rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.12); color: var(--accent-yellow, #f59e0b); }
+.api-token-scope-warning-title { font-size: 0.86em; font-weight: 600; margin-bottom: 4px; }
+.api-token-scope-warning-body { font-size: 0.82em; line-height: 1.5; color: var(--text-primary, inherit); opacity: 0.9; }
 .api-token-code { word-break: break-all; font-size: 0.88em; user-select: all; }
 .api-token-list { list-style: none; padding: 0; margin: 0; }
 .api-token-item { border-bottom: 1px solid var(--border-color, #444); padding: 10px 0; }

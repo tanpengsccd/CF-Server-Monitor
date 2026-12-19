@@ -647,6 +647,8 @@ export default {
   apiTokenScope: 'Portée des droits',
   apiTokenScopeFull: 'Accès complet (full)',
   apiTokenScopeRead: 'Lecture seule (read)',
+  apiTokenFullScopeWarningTitle: 'Avertissement de jeton à privilèges élevés (full)',
+  apiTokenFullScopeWarningBody: 'Ce jeton accorde un accès complet pour créer, modifier et supprimer des serveurs, des règles DDNS et des paramètres (il ne peut pas modifier les identifiants administrateur ni émettre ou révoquer des jetons). Conservez-le en lieu sûr et définissez une expiration si nécessaire.',
   apiTokenExpiry: 'Expiration',
   apiTokenExpiryNever: 'Jamais',
   apiTokenExpiry30d: '30 jours',

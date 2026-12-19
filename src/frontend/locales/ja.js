@@ -647,6 +647,8 @@ export default {
   apiTokenScope: '権限スコープ',
   apiTokenScopeFull: 'フル管理権限 (full)',
   apiTokenScopeRead: '読み取り専用 (read)',
+  apiTokenFullScopeWarningTitle: '高権限トークンの警告 (full)',
+  apiTokenFullScopeWarningBody: 'このトークンにはサーバーや DDNS、設定の作成・編集・削除を含む完全な管理権限があります（管理者の資格情報変更やトークンの発行・失効はできません）。厳重に保管し、必要に応じて有効期限を設定してください。',
   apiTokenExpiry: '有効期限',
   apiTokenExpiryNever: '無期限',
   apiTokenExpiry30d: '30 日',

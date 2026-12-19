@@ -31,6 +31,32 @@ import {
 } from '../services/assetManager.js';
 
 const MAX_API_JSON_BYTES = 2 * 1024 * 1024;
+const TOKEN_SCOPE_HEADER = 'X-CFSM-Token-Scope';
+
+function formatExpiresAtIso(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const num = Number(value);
+  if (Number.isFinite(num) && num > 0) {
+    const ms = num < 1e12 ? num * 1000 : num;
+    const date = new Date(ms);
+    return Number.isNaN(date.getTime()) ? null : date.toISOString();
+  }
+  const date = new Date(String(value));
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+function withPrincipalHeaders(response, principal) {
+  if (!response || !principal?.authenticated || !principal.scope) {
+    return response;
+  }
+  const headers = new Headers(response.headers);
+  headers.set(TOKEN_SCOPE_HEADER, String(principal.scope));
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers
+  });
+}
 
 function jsonResponse(payload, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(payload), {
@@ -144,11 +170,45 @@ export async function handleApiV1Request(request, env, sys = null, ctx = null) {
     });
   }
 
+  let principal = null;
   try {
-    const principal = await authenticateHarnessRequest(request, env, sys, ctx);
+    principal = await authenticateHarnessRequest(request, env, sys, ctx);
     if (!principal.authenticated) {
       return errResponse(principal.code || 'unauthorized', principal.message || 'Unauthorized', 401, {
         'WWW-Authenticate': 'Bearer realm="CF-Server-Monitor"'
+      });
+    }
+
+    const response = await dispatchAuthenticatedApiV1(request, env, ctx, url, method, subPath, principal);
+    return withPrincipalHeaders(response, principal);
+  } catch (e) {
+    if (e instanceof ServiceError) {
+      return withPrincipalHeaders(errResponse(e.code, e.message, e.status), principal);
+    }
+    console.error('[API v1 Error]:', e);
+    return withPrincipalHeaders(errResponse('internal_error', e?.message || 'Internal server error', 500), principal);
+  }
+}
+
+async function dispatchAuthenticatedApiV1(request, env, ctx, url, method, subPath, principal) {
+    // GET /api/v1/me (zero D1/DO overhead; reflects cached authenticated principal)
+    if (subPath === '/me') {
+      if (method !== 'GET') return errResponse('method_not_allowed', 'Use GET', 405);
+      if (!principal.canRead) return errResponse('unauthorized', 'Authentication required', 401);
+      return okResponse({
+        kind: principal.kind || null,
+        id: principal.id ?? null,
+        name: principal.name ?? null,
+        token_prefix: principal.tokenPrefix ?? null,
+        scope: principal.scope,
+        expires_at: formatExpiresAtIso(principal.expiresAt),
+        capabilities: {
+          can_read: Boolean(principal.canRead),
+          can_mutate: Boolean(principal.canMutate),
+          can_manage_credentials: Boolean(principal.canManageCredentials)
+        }
+      }, 200, {
+        'Cache-Control': 'private, no-store'
       });
     }
 
@@ -256,7 +316,9 @@ export async function handleApiV1Request(request, env, sys = null, ctx = null) {
     if (serverItemMatch) {
       const id = decodeURIComponent(serverItemMatch[1]);
       if (method === 'GET') {
-        const data = await getServerForHarness(env, principal, id);
+        const data = await getServerForHarness(env, principal, id, {
+          include_ddns: parseTruthyQueryParam(url.searchParams.get('include_ddns'))
+        });
         return okResponse(data);
       }
       if (method === 'PATCH' || method === 'PUT') {
@@ -395,11 +457,4 @@ export async function handleApiV1Request(request, env, sys = null, ctx = null) {
     }
 
     return errResponse('not_found', `Unknown API v1 endpoint: ${method} /api/v1${subPath}`, 404);
-  } catch (e) {
-    if (e instanceof ServiceError) {
-      return errResponse(e.code, e.message, e.status);
-    }
-    console.error('[API v1 Error]:', e);
-    return errResponse('internal_error', e?.message || 'Internal server error', 500);
-  }
 }

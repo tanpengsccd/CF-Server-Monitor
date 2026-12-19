@@ -647,6 +647,8 @@ export default {
   apiTokenScope: '權限範圍',
   apiTokenScopeFull: '完整管理權限 (full)',
   apiTokenScopeRead: '唯讀權限 (read)',
+  apiTokenFullScopeWarningTitle: '高權限權杖警示（full）',
+  apiTokenFullScopeWarningBody: '此權杖擁有新增、修改、刪除節點與 DDNS 等完整管理權限（但無法修改管理員帳號密碼或簽發/吊銷權杖）。請妥善保管並依需求設定有效期。',
   apiTokenExpiry: '有效期限',
   apiTokenExpiryNever: '永不過期',
   apiTokenExpiry30d: '30 天',

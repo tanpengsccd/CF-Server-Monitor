@@ -647,6 +647,8 @@ export default {
   apiTokenScope: '权限范围',
   apiTokenScopeFull: '完整管理权限 (full)',
   apiTokenScopeRead: '只读权限 (read)',
+  apiTokenFullScopeWarningTitle: '高权限令牌警示（full）',
+  apiTokenFullScopeWarningBody: '该令牌拥有新增、修改、删除节点与 DDNS 等完整管理权限（但无法修改管理员账号密码或签发/吊销令牌）。请妥善保管并按需设置有效期。',
   apiTokenExpiry: '有效期',
   apiTokenExpiryNever: '永不过期',
   apiTokenExpiry30d: '30 天',
