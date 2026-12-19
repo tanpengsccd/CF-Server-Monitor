@@ -222,7 +222,7 @@
       <div class="theme-grid">
         <div v-if="!themeSearch" class="theme-card" :class="{ active: isMikusThemeActive }">
           <div class="theme-cover-wrap theme-cover-wrap-mikus">
-            <img src="/mikus/loli.gif" alt="Mikus" class="theme-cover theme-cover-mikus" />
+            <img :src="getMikusAssetUrl('loli.gif')" alt="Mikus" class="theme-cover theme-cover-mikus" />
             <span v-if="isMikusThemeActive" class="theme-active-badge">● {{ trans.themeStoreInUse }}</span>
           </div>
           <div class="theme-info">
@@ -408,7 +408,7 @@
 </template>
 
 <script setup>
-import { themeCacheLabel } from '../../../utils/themeOptions.js'
+import { themeCacheLabel, getMikusAssetUrl } from '../../../utils/themeOptions.js'
 import { computed, ref, watch, reactive } from 'vue'
 import http from '../../../utils/http'
 import { currentLang } from '../../../utils/i18n'
@@ -488,7 +488,7 @@ const getCommitId = (value) => {
 // 不再展示冗长的完整 URL。
 const currentThemeInfo = computed(() => {
   if (isMikusThemeActive.value) {
-    return { name: 'Mikus', cover: '/mikus/loli.gif', builtin: true, commit: '', githubUrl: '' }
+    return { name: 'Mikus', cover: getMikusAssetUrl('loli.gif'), builtin: true, commit: '', githubUrl: '' }
   }
 
   const themeUrl = String(props.currentThemeUrl || '').trim()

@@ -307,3 +307,66 @@ test('in-flight http request aborts immediately when caller signal aborts', asyn
     await vite.close()
   }
 })
+
+test('shield frame, 4008 and opaque handshake failure suppress reconnect until a fresh snapshot allows it', async t => {
+  const vite = await createServer({ configFile: false, appType: 'custom', logLevel: 'silent', server: { middlewareMode: true } })
+  const { createLiveSocket } = await vite.ssrLoadModule('/src/frontend/utils/api.js')
+  const { monitorSite } = await import('../src/frontend/utils/shieldMonitor.js')
+  const { window, localStorage, WebSocket } = globalThis
+  globalThis.window = { location: new URL('https://panel.example.com') }
+  globalThis.localStorage = { getItem: () => '' }
+  globalThis.WebSocket = FakeWebSocket
+  const timers = new Set()
+  const tick = async () => {
+    assert.equal(timers.size, 1)
+    const [entry] = timers
+    timers.delete(entry)
+    await entry.callback()
+    return entry.delay
+  }
+  try {
+    t.mock.method(globalThis, 'setTimeout', (callback, delay) => {
+      const entry = { callback, delay }
+      timers.add(entry)
+      return entry
+    })
+    t.mock.method(globalThis, 'clearTimeout', entry => timers.delete(entry))
+    const shield = { active: true, snapshotTtlSec: 20 }
+    for (const trigger of ['initial', 'frame', '4008', '503', 'opaque']) {
+      FakeWebSocket.instances = []
+      let data = { shield }
+      let paused = 0
+      const monitor = monitorSite({
+        initial: trigger === 'initial' ? shield : null,
+        connect: handlers => [createLiveSocket('all', handlers, 0, ['one'])],
+        load: async () => data,
+        onPause: () => { paused++ }
+      })
+      const socket = FakeWebSocket.instances.at(-1)
+      if (trigger === 'frame') {
+        socket.emit('open')
+        socket.emit('message', { data: JSON.stringify({ ...shield, type: 'shield_mode' }) })
+        socket.close(4008)
+      } else if (socket) {
+        socket.close(trigger === 'opaque' ? 1006 : Number(trigger))
+        await new Promise(resolve => setImmediate(resolve))
+      }
+      assert.equal(paused, 1)
+      const count = FakeWebSocket.instances.length
+      monitor.reconnect()
+      assert.equal(await tick(), ['4008', '503'].includes(trigger) ? 45000 : 20000)
+      data = null
+      await tick()
+      assert.equal(FakeWebSocket.instances.length, count)
+      data = { servers: [] }
+      await tick()
+      assert.equal(FakeWebSocket.instances.length, count + 1)
+      monitor.close()
+      assert.equal(timers.size, 0)
+    }
+  } finally {
+    t.mock.restoreAll()
+    Object.assign(globalThis, { window, localStorage, WebSocket })
+    await vite.close()
+  }
+})

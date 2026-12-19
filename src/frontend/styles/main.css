@@ -4660,7 +4660,7 @@ body.mikus-theme #loading {
     left: var(--x);
     width: var(--size);
     height: var(--size);
-    background: url('/mikus/sakura.png') center / contain no-repeat;
+    background: url('../../../public/mikus/sakura.png') center / contain no-repeat;
     opacity: 0;
     animation: mikus-background-sakura-fall var(--duration) linear infinite;
     animation-delay: var(--delay);

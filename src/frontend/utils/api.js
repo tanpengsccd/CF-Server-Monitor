@@ -253,6 +253,11 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
         msg = typeof event.data === 'string' ? JSON.parse(event.data) : null
       } catch (_) { return }
       if (!msg) return
+      if (msg.type === 'shield_mode' && msg.active) {
+        stop('shield', 'shield_mode')
+        handlers.onShield?.(msg)
+        return
+      }
       if (msg.type === 'pong') {
         awaitingPong = false
         return
@@ -268,8 +273,22 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
       if (typeof onMessage === 'function') onMessage(msg)
     })
 
-    socket.addEventListener('close', (event) => {
+    socket.addEventListener('close', async (event) => {
       if (!active()) return
+      if (event.code === 4008 || event.code === 503) {
+        stop('shield', 'shield_mode')
+        handlers.onShield?.({ active: true, snapshotTtlSec: 45 })
+        return
+      }
+      if (openedAt === null && handlers.probeShield) {
+        const shield = await handlers.probeShield()
+        if (!active()) return
+        if (shield?.active) {
+          stop('shield', 'shield_mode')
+          handlers.onShield?.(shield)
+          return
+        }
+      }
       if (event.code === 4002) {
         stop('snapshot', 'connection lifetime exceeded')
         onTimeout?.({ durationMs: maxConnectionDurationMs })
@@ -353,6 +372,7 @@ export const fetchServersAll = async (options) => {
 const createEmptyMergedData = () => ({
   failedSites: [],
   loadedSites: [],
+  shields: new Map(),
   servers: [],
   latestReportUpdates: [],
   stats: { total: 0, online: 0, offline: 0, globalNetRx: 0, globalNetTx: 0, globalSpeedIn: 0, globalSpeedOut: 0 },
@@ -379,6 +399,7 @@ const mergeSiteResult = (mergedData, result, multiSite, localTitle) => {
     return
   }
   mergedData.loadedSites.push(baseUrl)
+  if (data.shield?.active) mergedData.shields.set(baseUrl, data.shield)
 
   const rawServers = Array.isArray(data.servers)
     ? data.servers
@@ -456,7 +477,8 @@ export const fetchAllHistory = async (id, hours, apiIndex = 0, options) => {
     error.message = result.message || result.error
     throw error
   }
-  return Array.isArray(result.data) ? result.data : []
+  if (result.data?.shieldDegraded) options?.onDegraded?.()
+  return Array.isArray(result.data) ? result.data : (Array.isArray(result.data?.data) ? result.data.data : [])
 }
 
 export const adminApi = async (data, apiIndex = 0, options) => {

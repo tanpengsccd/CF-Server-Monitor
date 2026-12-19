@@ -381,6 +381,8 @@
 import { safeStorage } from '../utils/safeStorage.js'
 import { ref, computed, inject, provide, nextTick, onMounted, onUnmounted, watch } from 'vue'
 import { onBeforeRouteLeave, useRouter } from 'vue-router'
+import { monitorSite } from '../utils/shieldMonitor.js'
+import { http } from '../utils/http.js'
 import ConnectionBar from '../components/ConnectionBar.vue'
 import ServerSummary from '../components/ServerSummary.vue'
 import FleetFilters from '../components/FleetFilters.vue'
@@ -1052,6 +1054,7 @@ const refreshData = async () => {
     if (current.signal.aborted) return false
     playbackBuffers.clear()
     replayLatestReportUpdates(data)
+    initialShields = data.shields
     return true
   } catch (error) {
     if (current.signal.aborted) return false
@@ -1065,6 +1068,7 @@ const refreshData = async () => {
   }
 }
 
+let initialShields = new Map()
 let liveSockets = []
 let liveConnectionClosedByUser = false
 let themeObserver = null
@@ -1083,28 +1087,51 @@ const startLiveSocket = () => {
   stopLiveSockets()
   const bases = getApiBases()
   statuses.value = bases.map(() => ({ state: 'snapshot' }))
-  liveSockets = bases.flatMap((source, i) => {
-    const groups = subscriptionGroups(servers.value.filter(row => row.source === source).map(row => String(row.id)))
-    const groupStates = groups.map(() => ({ state: 'snapshot' }))
-    return groups.map((ids, group) => createLiveSocket('all', {
-      replay: false,
-      timeoutMinutes: appConfig?.site_configs?.[i]?.frontend_ws_timeout_minutes ?? sysConfig.value.frontend_ws_timeout_minutes,
-      onMessage: msg => queueLiveMessage(msg, { source }),
-      onTimeout: () => { showLiveTimeoutModal.value = true },
-      onStatus: status => {
-        const previous = groupStates[group]
-        groupStates[group] = status
-        statuses.value[i] = groupStates.find(item => !item.connected) || status
-        if (disposed || !!previous?.connected === status.connected) return
-        const at = status.connected ? null : Date.now()
-        for (const id of ids) {
-          const row = index.get(serverKey({ source, id }))
-          if (row) row.snapshotAt = at
+  liveSockets = bases.map((source, i) => monitorSite({
+    initial: initialShields.get(source),
+    onPause(shield) {
+      statuses.value[i] = { state: 'shield', shield }
+      for (const row of servers.value) {
+        if (row.source === source) {
+          playbackBuffers.delete(serverKey(row))
+          row.snapshotAt ??= Date.now()
         }
-        recomputeStats(Date.now())
       }
-    }, i, ids))
-  })
+    },
+    async load() {
+      const { data } = await http.getByIndex('/api/servers', i, { signal: lifecycle.signal, timeoutMs: 15000 })
+      if (disposed || !Array.isArray(data?.servers)) return null
+      const fresh = mergeServersIntoList(data.servers.map(row => ({ ...row, source })))
+      servers.value = bases.flatMap(base => base === source ? fresh : servers.value.filter(row => row.source === base))
+      index.clear()
+      for (const row of servers.value) index.set(serverKey(row), row)
+      recomputeStats(Date.now())
+      return data
+    },
+    connect(handlers) {
+      const groups = subscriptionGroups(servers.value.filter(row => row.source === source).map(row => String(row.id)))
+      const groupStates = groups.map(() => ({ state: 'snapshot' }))
+      return groups.map((ids, group) => createLiveSocket('all', {
+        ...handlers,
+        replay: false,
+        timeoutMinutes: appConfig?.site_configs?.[i]?.frontend_ws_timeout_minutes ?? sysConfig.value.frontend_ws_timeout_minutes,
+        onMessage: msg => queueLiveMessage(msg, { source }),
+        onTimeout: () => { showLiveTimeoutModal.value = true },
+        onStatus: status => {
+          const previous = groupStates[group]
+          groupStates[group] = status
+          statuses.value[i] = groupStates.find(item => !item.connected) || status
+          if (disposed || !!previous?.connected === status.connected) return
+          const at = status.connected ? null : Date.now()
+          for (const id of ids) {
+            const row = index.get(serverKey({ source, id }))
+            if (row) row.snapshotAt = at
+          }
+          recomputeStats(Date.now())
+        }
+      }, i, ids))
+    }
+  }))
 }
 
 const retry = async () => {
@@ -1160,7 +1187,7 @@ watch(mapContainer, element => {
 const initMap = () => {
   if (!window.L) {
     const script = leafletScript = document.createElement('script')
-    script.src = getPublicAssetUrl('files/leaflet.js')
+    script.src = getPublicAssetUrl('static/files/leaflet.js')
     script.onload = () => {
       loadLeafletCSS()
     }
@@ -1173,7 +1200,7 @@ const initMap = () => {
 const loadLeafletCSS = () => {
   const link = leafletStyle = document.createElement('link')
   link.rel = 'stylesheet'
-  link.href = getPublicAssetUrl('files/leaflet.css')
+  link.href = getPublicAssetUrl('static/files/leaflet.css')
   document.head.appendChild(link)
   link.onload = () => {
     createMap()
@@ -1195,7 +1222,7 @@ const createMap = () => {
 
   if (world) return drawMarkers()
   const { signal } = mapRequest = new AbortController()
-  fetch(getPublicAssetUrl('files/world.zh.json'), { signal })
+  fetch(getPublicAssetUrl('static/files/world.zh.json'), { signal })
     .then(res => res.json())
     .then(worldGeoJson => {
       if (disposed || signal.aborted) return

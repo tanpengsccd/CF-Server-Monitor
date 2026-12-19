@@ -727,6 +727,8 @@
 
       </div>
 
+      <SecuritySection :settings="settings" :site="selectedApiIndex" :visible="activeTab === 'settings'" :dirty="dirty || saving" />
+
       <div class="settings-section" data-setting-id="usage" data-aliases="用量 账号 Cloudflare analytics Turnstile" tabindex="-1">
         <div class="section-title"><span>▸</span> {{ trans.cloudflareSettings }}</div>
         <p class="text-sm">用量统计需要账号分析读取权限，涵盖整个账号，按 UTC 零点结算。DDNS 另需区域读取与 DNS 编辑权限，可使用独立 Token。</p>
@@ -1017,6 +1019,7 @@ import { nextSwitch } from '../../../utils/onboarding.js'
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import HelpTooltip from '../../../components/HelpTooltip.vue'
 import PasskeyManager from './PasskeyManager.vue'
+import SecuritySection from './SecuritySection.vue'
 import CloudflareDdnsSection from './CloudflareDdnsSection.vue'
 import { http } from '../../../utils/http.js'
 import { FRONTEND_WS_TIMEOUT_MINUTES_MAX, HISTORY } from '../../../utils/constants.js'

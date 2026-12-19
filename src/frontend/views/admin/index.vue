@@ -508,6 +508,7 @@
 </template>
 
 <script setup>
+import { SECURITY_DEFAULTS, normalizeSecuritySettings } from '../../../shared/securitySettings.js'
 import { REPORT_DEFAULTS, buildReportUrl, normalizeReportSettings } from '../../../shared/agentReport.js'
 import { safeStorage } from '../../utils/safeStorage.js'
 import { defineAsyncComponent, ref, computed, onMounted, onScopeDispose, watch, nextTick, inject } from 'vue'
@@ -863,6 +864,7 @@ const newServerGroup = ref('')
 
 const defaultSettings = () => ({
   ...REPORT_DEFAULTS,
+  ...SECURITY_DEFAULTS,
   site_title: '',
   custom_bg: '',
   custom_bg_mobile: '',
@@ -1291,6 +1293,8 @@ const loadSettings = async () => {
       const report = { ...REPORT_DEFAULTS, ...normalizeReportSettings(settingsData) }
       settings.value = {
         ...report,
+        ...SECURITY_DEFAULTS,
+        ...normalizeSecuritySettings(settingsData),
         site_title: settingsData.site_title || '',
         custom_bg: settingsData.custom_bg || '',
         custom_bg_mobile: settingsData.custom_bg_mobile || '',
@@ -1429,8 +1433,9 @@ const saveSettings = async () => {
     return
   }
 
-  let report
+  let report, security
   try {
+    security = normalizeSecuritySettings(settings.value)
     report = normalizeReportSettings(settings.value, new URL(selectedApiBase.value, window.location.href).hostname)
     normalizeReportSettings(report, window.location.hostname)
   } catch (error) {
@@ -1550,6 +1555,7 @@ const saveSettings = async () => {
       show_tf: settings.value.show_tf ? 'true' : 'false',
       show_three_net_details: settings.value.show_three_net_details ? 'true' : 'false',
       ...report,
+      ...security,
       wss_report_enabled: settings.value.wss_report_enabled ? 'true' : 'false',
       wss_report_hours: normalizeWssReportHoursSetting(settings.value.wss_report_hours),
       frontend_ws_timeout_minutes: String(frontendWsTimeoutMinutes),
@@ -1773,7 +1779,7 @@ const resolveServerPingNode = (server, field) => {
 }
 
 const getUninstallCommand = () => buildUninstallCommand({
-  host: selectedApiBase.value,
+  host: selectedApiBase.value + '/static',
   targetOs: deleteTargetOs.value,
   version: deleteVersion.value,
   ghProxy: deleteGhProxy.value,

@@ -4,7 +4,7 @@ export const normalizeThemeOptions = (options) => {
     : {}
 }
 
-const MIKUS_ASSET_BASE = '/mikus'
+const MIKUS_ASSET_BASE = '/static/mikus'
 const MIKUS_SAKURA_ID = 'mikus-global-sakura-background'
 const MIKUS_SAKURA_COUNT = 15
 

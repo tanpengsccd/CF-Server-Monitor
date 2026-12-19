@@ -36,6 +36,28 @@ function loadEnvFile() {
   return env
 }
 
+// Keep built-in dashboard resources under the Edge /static/ allowlist while
+// retaining their original public URLs for existing installations.
+function edgeAssets() {
+  const assets = ['files', 'mikus', 'favicon.png', 'uninstall.sh', 'uninstall.ps1']
+  return {
+    name: 'edge-assets',
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        if (assets.includes(req.url.split(/[/?]/)[2]) && req.url.startsWith('/static/')) {
+          req.url = req.url.slice('/static'.length)
+        }
+        next()
+      })
+    },
+    writeBundle({ dir }) {
+      for (const name of assets) {
+        fs.cpSync(path.join(__dirname, 'public', name), path.join(dir, 'static', name), { recursive: true })
+      }
+    }
+  }
+}
+
 function envPlugin() {
   const env = loadEnvFile()
   const apiBaseRaw = env.API_BASE || ''
@@ -66,7 +88,7 @@ function envPlugin() {
 }
 
 export default defineConfig({
-  plugins: [vue(), mkcert(), envPlugin()],
+  plugins: [vue(), mkcert(), envPlugin(), edgeAssets()],
   base: process.env.VITE_BASE || '/',
   resolve: {
     alias: {

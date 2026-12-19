@@ -415,6 +415,7 @@ import { getPublicAssetUrl } from '../utils/config.js'
 import { Chart, LineController, LineElement, PointElement, CategoryScale, LinearScale, Tooltip, Legend, Filler } from 'chart.js'
 import { latestRequest, detailStream, uniqueHistory } from '../utils/detailStream.js'
 import { sampleTime } from '../utils/fleet.js'
+import { monitorSite } from '../utils/shieldMonitor.js'
 import ConnectionBar from '../components/ConnectionBar.vue'
 import { t, useTranslation } from '../utils/i18n'
 import { historySeries, syncChartLabels, createChartPoint, getChartTimestamp } from '../utils/historySeries.js'
@@ -1237,13 +1238,16 @@ const loadAllHistory = async (hours, chartsAvailable = Promise.resolve()) => {
   historyStatus.value = '正在读取历史数据…'
   historyFailed.value = false
   try {
+    let degraded = false
     const [rows] = await Promise.all([
-      fetchAllHistory(serverId, hours, apiIndex.value, { signal, timeoutMs: 60000 }),
+      fetchAllHistory(serverId, hours, apiIndex.value, {
+        signal, timeoutMs: 60000, onDegraded: () => { degraded = true }
+      }),
       chartsAvailable
     ])
     if (signal.aborted || disposed || currentHours.value !== hours) return
     const allData = uniqueHistory(rows)
-    historyStatus.value = allData.length ? `${allData.length} 个采样点` : '暂无历史数据'
+    historyStatus.value = allData.length ? `${allData.length} 个采样点` : (degraded ? '静态保护期间暂缓历史查询' : '暂无历史数据')
 
     lastReportChartUpdateTime = 0
     lossHistoryFields.value = Object.fromEntries(PING_FIELD_DEFS.map(item => [
@@ -1601,19 +1605,34 @@ onMounted(async () => {
   const history = loadAllHistory(currentHours.value, chartsAvailable)
   await loadThemeOptionsFromConfig()
   if (disposed) return
-  liveSocket = createLiveSocket(String(serverId), {
-    replay: false,
-    timeoutMinutes: frontendWsTimeoutMinutes.value,
-    onMessage: handleLiveMessage,
-    onTimeout: () => {
-      showLiveTimeoutModal.value = true
+  const initial = await status
+  if (disposed) return
+  liveSocket = monitorSite({
+    initial: initial?.shield,
+    load: () => fetchCurrentStatus(),
+    onPause(shield) {
+      stream.reset()
+      connection.value = { state: 'shield', shield }
+      server.value.snapshotAt ??= Date.now()
     },
-    onStatus: value => {
-      connection.value = value
-      if (value.connected) server.value.snapshotAt = null
-      else server.value.snapshotAt ??= Date.now()
-    }
-  }, apiIndex.value, [String(serverId)])
+    onResume() {
+      loadAllHistory(currentHours.value)
+    },
+    connect: handlers => [createLiveSocket(String(serverId), {
+      ...handlers,
+      replay: false,
+      timeoutMinutes: frontendWsTimeoutMinutes.value,
+      onMessage: handleLiveMessage,
+      onTimeout: () => {
+        showLiveTimeoutModal.value = true
+      },
+      onStatus: value => {
+        connection.value = value
+        if (value.connected) server.value.snapshotAt = null
+        else server.value.snapshotAt ??= Date.now()
+      }
+    }, apiIndex.value, [String(serverId)])]
+  })
 
   const [data] = await Promise.all([status, chartsAvailable, history])
   if (disposed) return
