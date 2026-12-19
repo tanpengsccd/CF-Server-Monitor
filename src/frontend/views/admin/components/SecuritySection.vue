@@ -125,6 +125,7 @@ const previewed = ref(false)
 const copied = ref('')
 const copyError = ref(false)
 let timer
+let checkSeq = 0
 
 async function call(action, args = {}) {
   try {
@@ -145,8 +146,9 @@ async function edge(action) {
   copied.value = ''
   copyError.value = false
   const target = props.settings
+  const site = props.site
   const response = await call(action, { script: script.value })
-  if (target === props.settings && !props.dirty) {
+  if (target === props.settings && site === props.site && !props.dirty) {
     result.value = response
     notice.value = actions[action]
     previewed.value = action === 'cf_waf_preview' && response.success
@@ -166,16 +168,27 @@ async function copy(rule) {
 
 async function check(command) {
   if (checking.value || !props.visible || document.hidden) return
+  const seq = ++checkSeq
+  const target = props.settings
+  const site = props.site
   checking.value = true
-  status.value = command
+  const response = command
     ? await call('surge_shield_override', { command, minutes: minutes.value })
     : await call('surge_shield_status')
-  checking.value = false
+  if (seq === checkSeq && target === props.settings && site === props.site) {
+    status.value = response
+    checking.value = false
+  }
 }
 
-watch(() => [props.visible, props.settings], () => {
+watch(() => [props.visible, props.settings, props.site], () => {
+  checkSeq++
+  checking.value = false
   result.value = null
+  status.value = null
   previewed.value = false
+  copied.value = ''
+  copyError.value = false
   clearInterval(timer)
   if (props.visible) {
     check()

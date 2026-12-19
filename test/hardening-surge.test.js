@@ -6,7 +6,9 @@ import worker from '../src/index.js';
 import { clearAllCaches, setMetricsHistoryCache } from '../src/utils/cache.js';
 import { HISTORY_ALL_QUERY_COLUMNS } from '../src/utils/historyFields.js';
 import { createApiToken } from '../src/services/harnessStorage.js';
-import { IsolateShield, shieldConfig, isolateShield } from '../src/services/surgeShield.js';
+import { IsolateShield, shieldConfig, isolateShield, syncShieldSettings } from '../src/services/surgeShield.js';
+import { clearSiteSettingsCache, loadSiteSettings } from '../src/utils/settings.js';
+import { SECURITY_DEFAULTS } from '../src/shared/securitySettings.js';
 import { generateToken } from '../src/middleware/auth.js';
 
 const origin = 'https://panel.example.com';
@@ -233,4 +235,51 @@ test('piggybacked global cooldown freezes one public metrics batch per TTL and r
   t.mock.timers.tick(20000);
   assert.equal((await (await call('/api/servers')).json()).shield, undefined);
   assert.equal(calls, 2);
+});
+
+test('cross-isolate release clears DO-originated shield, unchanged saves keep burst state, corrupt D1 falls back', async t => {
+  clearSiteSettingsCache();
+  t.after(clearSiteSettingsCache);
+  const local = new IsolateShield();
+  const future = Date.now() + 60_000;
+  local.observe({ shieldActiveUntil: future, triggerReason: 'ws_concurrent', triggeredAt: Date.now(), manual: false });
+  assert.equal(local.state.triggerReason, 'ws_concurrent');
+  local.observe({ shieldActiveUntil: 0, triggerReason: '', triggeredAt: 0, manual: false });
+  assert.equal(local.state.shieldActiveUntil, undefined);
+
+  local.visit({ ...shieldConfig(), req10s: 1, cooldownSec: 60 }, () => {}, Date.now());
+  local.visit({ ...shieldConfig(), req10s: 1, cooldownSec: 60 }, () => {}, Date.now());
+  assert.equal(local.state.triggerReason, 'request_burst');
+  // An unrelated racing 0 from DO must not wipe a freshly triggered isolate request_burst.
+  local.observe({ shieldActiveUntil: 0, triggerReason: '', triggeredAt: 0, manual: false });
+  assert.equal(local.state.triggerReason, 'request_burst');
+
+  let configureCalls = 0;
+  const env = {
+    DB: {},
+    METRICS_BROADCASTER: {
+      idFromName() {},
+      get: () => ({ fetch: async () => { configureCalls++; return Response.json({ active: false, shieldActiveUntil: 0 }); } })
+    }
+  };
+  const iso = isolateShield(env);
+  iso.visit({ ...shieldConfig(), req10s: 1, cooldownSec: 60 }, () => {}, Date.now());
+  iso.visit({ ...shieldConfig(), req10s: 1, cooldownSec: 60 }, () => {}, Date.now());
+  assert.equal(iso.state.triggerReason, 'request_burst');
+  await syncShieldSettings(env, { ...SECURITY_DEFAULTS }, { surge_shield_mode: 'auto', site_title: 'Renamed' }, { ...SECURITY_DEFAULTS });
+  assert.equal(configureCalls, 0);
+  assert.equal(iso.state.triggerReason, 'request_burst');
+  await syncShieldSettings(env, { ...SECURITY_DEFAULTS, surge_shield_mode: 'off' }, { surge_shield_mode: 'off' }, { ...SECURITY_DEFAULTS });
+  assert.equal(configureCalls, 1);
+  assert.equal(iso.state.shieldActiveUntil, undefined);
+
+  const corruptDb = {
+    prepare: () => ({
+      first: async () => ({ value: JSON.stringify({ jwt_secret: '3'.repeat(64), surge_shield_req_10s: 'not-a-number', surge_shield_mode: 'bogus' }) }),
+      all: async () => ({ results: [] })
+    })
+  };
+  const loaded = await loadSiteSettings(corruptDb, { forceRefresh: true });
+  assert.equal(loaded.surge_shield_req_10s, SECURITY_DEFAULTS.surge_shield_req_10s);
+  assert.equal(loaded.surge_shield_mode, SECURITY_DEFAULTS.surge_shield_mode);
 });

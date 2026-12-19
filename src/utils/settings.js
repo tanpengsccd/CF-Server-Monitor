@@ -782,6 +782,17 @@ function normalizeStoredReportFields(target) {
   target.agent_ws_require_handshake_auth = normalizeBooleanSetting(target.agent_ws_require_handshake_auth, REPORT_DEFAULTS.agent_ws_require_handshake_auth);
 }
 
+function normalizeStoredSecurityFields(target) {
+  for (const key of SECURITY_FIELDS) {
+    try {
+      const normalized = normalizeSecuritySettings({ [key]: target[key] ?? SECURITY_DEFAULTS[key] });
+      target[key] = normalized[key] ?? SECURITY_DEFAULTS[key];
+    } catch (_) {
+      target[key] = SECURITY_DEFAULTS[key];
+    }
+  }
+}
+
 function isMissingSettingsTableError(error) {
   const message = error && error.message ? error.message : String(error || '');
   return /no such table:?\s*(?:main\.)?settings\b/i.test(message);
@@ -895,6 +906,7 @@ async function fetchSiteSettingsFromDb(db, { skipJwtPersist = false } = {}) {
     result.cf_dns_token = String(result.cf_dns_token ?? '').trim();
     result.cf_dns_zone_id = String(result.cf_dns_zone_id ?? '').trim();
     normalizeStoredReportFields(result);
+    normalizeStoredSecurityFields(result);
     return { ok: true, value: result, cacheable: hasPersistedJwt || !skipJwtPersist };
   } catch (error) {
     const missingTable = isMissingSettingsTableError(error);

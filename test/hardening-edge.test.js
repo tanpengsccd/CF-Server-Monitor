@@ -110,6 +110,68 @@ test('route provision respects DNS, script ownership, zone boundaries and shows 
   assert.equal(created.writes[1].pattern, 'ingest.example.com/*');
   assert.equal((await provision({ dns: [created.writes[0]], routes: [created.writes[1]] })).writes.length, 0);
   assert.equal((await provision({ routes: [{ ...created.writes[1], script: 'other' }] })).error, 'route_conflict');
+  assert.equal((await provision({ routes: [{ pattern: 'ingest.example.com', script: 'cf-server-monitor' }] })).error, 'route_conflict');
+  assert.equal((await provision({ routes: [{ pattern: 'ingest.example.com*', script: 'cf-server-monitor' }] })).error, 'route_conflict');
+});
+
+test('PUT strips Cloudflare read-only rule metadata while preserving all writable fields, order, and empty entrypoints', async () => {
+  const richOther = {
+    id: 'rule-keep-1',
+    ref: 'custom_keep',
+    version: '7',
+    last_updated: '2026-01-01T00:00:00Z',
+    categories: ['legacy'],
+    action: 'skip',
+    description: 'Keep other domain intact',
+    expression: '(http.host eq "other.example.com")',
+    enabled: false,
+    logging: { enabled: true },
+    action_parameters: { phases: ['http_ratelimit'], products: ['waf'] }
+  };
+  const secondOther = {
+    id: 'rule-keep-2',
+    ref: 'custom_keep_2',
+    version: '2',
+    last_updated: '2026-01-02T00:00:00Z',
+    action: 'managed_challenge',
+    description: 'Second preserved rule',
+    expression: '(http.host eq "other2.example.com")',
+    enabled: true
+  };
+  const applied = await run('cf_waf_apply', {
+    custom: [richOther, old, secondOther],
+    change: path => path.includes('ratelimit') && ok({ id: 'rs_rl', phase: 'http_ratelimit', kind: 'zone', version: '2' })
+  });
+  assert.equal(applied.success, true);
+  assert.equal(applied.writes.length, 2);
+  const putCustom = applied.writes[0].rules;
+  assert.equal(putCustom.length, 5);
+  assert.deepEqual(putCustom[0], {
+    id: 'rule-keep-1',
+    ref: 'custom_keep',
+    action: 'skip',
+    description: 'Keep other domain intact',
+    expression: '(http.host eq "other.example.com")',
+    enabled: false,
+    logging: { enabled: true },
+    action_parameters: { phases: ['http_ratelimit'], products: ['waf'] }
+  });
+  assert.deepEqual(putCustom[1], {
+    id: 'rule-keep-2',
+    ref: 'custom_keep_2',
+    action: 'managed_challenge',
+    description: 'Second preserved rule',
+    expression: '(http.host eq "other2.example.com")',
+    enabled: true
+  });
+  assert.equal('version' in putCustom[0], false);
+  assert.equal('last_updated' in putCustom[0], false);
+  assert.equal('categories' in putCustom[0], false);
+  const wrongPhase = await run('cf_waf_apply', {
+    change: path => path.includes('ratelimit') && ok({ id: 'rs_wrong', phase: 'http_request_firewall_custom' })
+  });
+  assert.equal(wrongPhase.error, 'invalid_response');
+  assert.equal(wrongPhase.writes.length, 0);
 });
 
 test('Cloudflare quota errors carry slot counts and malformed entrypoints never allow PUT', async () => {

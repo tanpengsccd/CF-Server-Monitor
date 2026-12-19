@@ -54,7 +54,10 @@ export class IsolateShield {
   nextNotice = 0;
 
   observe(remote) {
-    if (this.state.manual && remote?.shieldActiveUntil === 0 && !remote.manual) this.reset();
+    if ((this.state.manual || (this.state.shieldActiveUntil && this.state.triggerReason !== 'request_burst')) &&
+        remote?.shieldActiveUntil === 0 && !remote.manual) {
+      this.reset();
+    }
     if (remote?.shieldActiveUntil > Date.now() &&
         (remote.manual || (!this.state.manual && remote.shieldActiveUntil >= (this.state.shieldActiveUntil || 0)))) {
       this.state = { shieldActiveUntil: remote.shieldActiveUntil, triggerReason: remote.triggerReason,
@@ -117,10 +120,14 @@ export function guestVisit(env, sys, ctx) {
   });
 }
 
-export async function syncShieldSettings(env, saved, patch) {
+export async function syncShieldSettings(env, saved, patch, previous = null) {
   if (!fields.some(key => Object.hasOwn(patch, key))) return;
+  const changed = !previous || fields.some(key => (previous[key] ?? SECURITY_DEFAULTS[key]) !== (saved[key] ?? SECURITY_DEFAULTS[key]));
+  if (!changed) return;
   const local = isolateShield(env);
-  if (Object.hasOwn(patch, 'surge_shield_mode') && !local.state.manual) local.reset();
+  const modeChanged = Object.hasOwn(patch, 'surge_shield_mode') &&
+    (!previous || (previous.surge_shield_mode ?? SECURITY_DEFAULTS.surge_shield_mode) !== (saved.surge_shield_mode ?? SECURITY_DEFAULTS.surge_shield_mode));
+  if (modeChanged && !local.state.manual) local.reset();
   if (!env.METRICS_BROADCASTER) return;
   const status = await send(env, 'configure', shieldConfig(saved));
   local.observe(status);

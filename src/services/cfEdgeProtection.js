@@ -2,6 +2,9 @@ import { edgeHosts, generateEdgeRules, assertStrictlyHostScoped } from './cfEdge
 import { hostname } from '../shared/securitySettings.js';
 
 const managed = rule => String(rule.ref || '').startsWith('cfsmx_');
+// Strip only Cloudflare Rulesets GET read-only metadata before whole-list PUT;
+// preserve id, ref, enabled, description, action_parameters, logging, ratelimit, etc.
+const writableRule = ({ version, last_updated, categories, ...rest }) => rest;
 const phases = { custom: 'http_request_firewall_custom', rate: 'http_ratelimit' };
 const inZone = (name, zone) => name === zone || name.endsWith('.' + zone);
 const failure = (error, message) => Object.assign(new Error(message), { error });
@@ -74,7 +77,10 @@ async function provision(api, root, host, script, result) {
   result.permission = 'Workers Routes Edit';
   const routes = await api(routesPath);
   if (!Array.isArray(routes) || routes.some(item => typeof item?.pattern !== 'string')) throw failure('invalid_response', '无法核对现有路由');
-  const exact = routes.filter(r => r.pattern?.toLowerCase().replace(/^https?:\/\//, '').startsWith(host + '/'));
+  const exact = routes.filter(r => {
+    const norm = r.pattern?.toLowerCase().replace(/^https?:\/\//, '');
+    return norm === host || norm.startsWith(host + '/') || norm.startsWith(host + '*');
+  });
   if (exact.some(r => r.pattern !== pattern || r.script !== script)) {
     throw failure('route_conflict', '该域已有其他路由，请手工核对');
   }
@@ -92,12 +98,16 @@ async function provision(api, root, host, script, result) {
   delete result.permission;
 }
 
-async function readRules(api, path) {
+async function readRules(api, path, phase) {
   const value = await api(path);
-  if (!Array.isArray(value?.rules) || value.rules.some(rule => !rule || typeof rule !== 'object' || Array.isArray(rule))) {
+  // Existing entrypoints emptied by PUT { rules: [] } may omit `rules` in Cloudflare GET responses.
+  const rules = value?.rules === undefined && typeof value?.id === 'string' && value?.phase === phase
+    ? []
+    : value?.rules;
+  if (!Array.isArray(rules) || rules.some(rule => !rule || typeof rule !== 'object' || Array.isArray(rule))) {
     throw failure('invalid_response', '无法确认现有规则，已停止同步');
   }
-  return value.rules;
+  return rules;
 }
 
 function describe(before, after) {
@@ -123,7 +133,7 @@ async function synchronize(api, root, action, result, allowed) {
   const plan = [];
   for (const [key, phase] of Object.entries(phases)) {
     const path = root + '/rulesets/phases/' + phase + '/entrypoint';
-    const before = await readRules(api, path);
+    const before = await readRules(api, path, phase);
     result.preflight[key] = true;
     const preserved = before.filter(rule => !managed(rule));
     const after = remove ? [] : result.rules[key];
@@ -134,18 +144,18 @@ async function synchronize(api, root, action, result, allowed) {
       result.warnings.push('已有其他限流规则，跳过整个限流阶段');
       continue;
     }
-    if (after.length || before.some(managed)) plan.push({ key, path, before, after, preserved });
+    if (after.length || before.some(managed)) plan.push({ key, phase, path, before, after, preserved });
   }
   if (!remove && result.custom.count + result.rules.custom.length > 5) throw slotConflict(result, 'custom');
   if (action === 'cf_waf_preview') return;
 
-  for (const { key, path, before, after, preserved } of plan) {
+  for (const { key, phase, path, before, after, preserved } of plan) {
     const write = async () => {
       // Recheck immediately before each whole-list PUT, including fallback.
-      if (!same(before, await readRules(api, path))) throw failure('changed', '规则已变化，请重新预览');
+      if (!same(before, await readRules(api, path, phase))) throw failure('changed', '规则已变化，请重新预览');
       for (const rule of after) assertStrictlyHostScoped(rule, allowed);
       try {
-        await api(path, 'PUT', { rules: [...preserved, ...after] });
+        await api(path, 'PUT', { rules: [...preserved.map(writableRule), ...after] });
       } catch (e) {
         if (e.error === 'slots') throw slotConflict(result, key);
         throw e;

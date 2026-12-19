@@ -1905,7 +1905,7 @@ export async function patchSettingsForHarness(env, ctx, principal, patchInput = 
 
   if (Object.keys(siteUpdates).length > 0) {
     const savedSite = await saveSiteOptions(env.DB, siteUpdates);
-    await syncShieldSettings(env, savedSite, siteUpdates);
+    await syncShieldSettings(env, savedSite, siteUpdates, sys);
     try {
       await addServerColumns(env.DB);
     } catch (_) {}
@@ -2239,7 +2239,7 @@ export async function importBackupForHarness(env, ctx, principal, payload = {}) 
     importedAppearanceCount = Object.keys(appearanceUpdates).length;
     if (importedSiteCount > 0) {
       const savedSite = await saveSiteOptions(env.DB, siteUpdates);
-      await syncShieldSettings(env, savedSite, siteUpdates);
+      await syncShieldSettings(env, savedSite, siteUpdates, sys);
     }
     if (importedAppearanceCount > 0) await saveAppearanceOptions(env.DB, appearanceUpdates);
     if (importedSiteCount > 0 && ('wss_report_enabled' in siteUpdates || 'wss_report_hours' in siteUpdates)) {

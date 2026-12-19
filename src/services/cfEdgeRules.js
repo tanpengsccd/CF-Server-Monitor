@@ -35,9 +35,10 @@ export function assertStrictlyHostScoped(rule, allowedHosts) {
 
 export function edgeHosts(settings, panel) {
   const panels = settings.cf_waf_panel_hosts
-    ? settings.cf_waf_panel_hosts.split(',').map(hostname) : [hostname(panel)];
+    ? [...new Set(settings.cf_waf_panel_hosts.split(',').map(hostname))] : [hostname(panel)];
   const ingest = settings.agent_report_host && hostname(settings.agent_report_host);
-  if (ingest && (panels.includes(ingest) || ingest === panel)) throw new Error('上报域不能与面板域相同');
+  const currentPanel = String(panel || '').trim().toLowerCase().replace(/\.$/, '');
+  if (ingest && (panels.includes(ingest) || ingest === currentPanel)) throw new Error('上报域不能与面板域相同');
   return { panels, ingest, allowed: ingest ? [...panels, ingest] : panels };
 }
 
