@@ -1,8 +1,8 @@
 <div align="center">
 
-# CF-Server-Monitor
+# CFSMX
 
-**运行在 Cloudflare Free Plan 上的全功能云原生 VPS 监控与运维底座**
+**基于 [CF-Server-Monitor (CFSM)](https://github.com/huilang-me/CF-Server-Monitor) 扩展修改的全功能云原生 VPS 监控与运维底座**
 
 <p>
   <a href="README.md">简体中文</a> ·
@@ -32,7 +32,7 @@
 ---
 
 <div align="center">
-  <img src="docs/screenshots/hero-split-monitor.png" alt="CF-Server-Monitor 监控首页左暗黑右浅色斜线对比预览" width="100%">
+  <img src="docs/screenshots/hero-split-monitor.png" alt="CFSMX 监控首页左暗黑右浅色斜线对比预览" width="100%">
   <p><sub>原生双主题监控首页实景（左：暗黑模式 / 右：浅色模式）· 多地区筛选、实时 WSS 推送、资源进度条与三网 20 点延迟丢包矩阵</sub></p>
 </div>
 
@@ -40,9 +40,16 @@
 
 首先诚挚致谢上游原仓 [huilang-me/CF-Server-Monitor](https://github.com/huilang-me/CF-Server-Monitor) 及其独立 Go 探针 [huilang-me/cfsm-agent](https://github.com/huilang-me/cfsm-agent)。原项目架构清晰、部署轻盈，单向上报模型兼顾了安全与 Cloudflare 免费额度体验。
 
-**演进初衷**：原仓主希望保持极致轻量、极简的「纯监控探针」定位；而本仓库面向希望在自托管中实现 **「一站式全面管理」** 的用户。在完全兼容 Cloudflare Free Plan 与单 Worker 轻量部署的前提下，本分支向全功能云原生运维底座演进——补齐标准 **REST API v1**、增强 **服务端运维管理（DDNS / CMDB / 批量操作）与 Gen-2 主题体验**、内置原生 **MCP Server + OAuth 2.1**（支持在 **Claude Web / Gemini Web** 等远端 AI 网页端与桌面 IDE 直连操控），并配套 **uTools 桌面插件套件**，形成「Web 面板 + AI 智能体 + 桌面速查」的完整闭环。
+**演进初衷**：原仓主希望保持极致轻量、极简的「纯监控探针」定位；而 **CFSMX** 面向希望在自托管中实现 **「一站式全面管理」** 的用户。在完全兼容 Cloudflare Free Plan 与单 Worker 轻量部署的前提下，CFSMX 向全功能云原生运维底座演进——补齐标准 **REST API v1**、增强 **服务端运维管理（DDNS / CMDB / 批量操作）与 Gen-2 主题体验**、内置原生 **MCP Server + OAuth 2.1**（支持在 **Claude Web / Gemini Web** 等远端 AI 网页端与桌面 IDE 直连操控），并配套 **uTools 桌面插件套件**，形成「Web 面板 + AI 智能体 + 桌面速查」的完整闭环。
 
-| 能力维度 | 本增强版核心特性 |
+> [!WARNING]
+> **第三方主题 / 皮肤兼容性说明**
+>
+> 由于 **CFSMX** 相对原版 CFSM 扩展了大量管理端能力、REST API 与交互界面，**无法逐一验证上游及社区第三方 CFSM 皮肤，因此可能不兼容原版 CFSM 第三方皮肤**。
+> - **当前已验证可用**：内置默认主题，以及配套的 [**emerald-light**](https://github.com/tanpengsccd/cf-server-monitor-theme-emerald-light) 主题。
+> - **使用其他第三方皮肤**：如希望使用其他原版 CFSM 第三方皮肤，**请自行 Fork 原皮肤仓库并按 CFSMX 的管理端/接口变更自行修正适配**。
+
+| 能力维度 | CFSMX 核心特性 |
 | :--- | :--- |
 | **REST API v1 & OpenAPI** | 原生提供 `/api/v1/*` 共 **28 个端点**（27 个业务操作 + `/api/v1/openapi.json` OpenAPI 3.1 规范），支持 `full` / `read` 权限令牌、`X-CFSM-Token-Scope` 响应头、弱 ETag 条件缓存与全量审计日志 |
 | **AI 原生 MCP + OAuth 2.1** | 无状态 Streamable HTTP `/mcp`（内置 **22 个 MCP 工具**），完整实现 OAuth 2.1 规范（RFC 9728 / 8414 / 7591 / PKCE `S256` / Refresh & Revoke），支持 **Claude Web / Gemini Web / Cursor / Claude Code** 直连，亦提供多站点本地 `stdio` 桥接 |
@@ -51,7 +58,7 @@
 | **Cloudflare 免费额度防护** | 按需 WSS 开启时段调度（无前台订阅自动降频，避免空耗 Durable Objects 时长）、Isolate 120s 鉴权缓存、60 分钟 Token 写库节流、历史数据按月表轮换与 D1 用量看板 |
 
 <div align="center">
-  <img src="docs/screenshots/admin-api-mcp-split.png" alt="CF-Server-Monitor 管理台左暗黑节点管理与右浅色 API/MCP 控制台斜线对比预览" width="100%">
+  <img src="docs/screenshots/admin-api-mcp-split.png" alt="CFSMX 管理台左暗黑节点管理与右浅色 API/MCP 控制台斜线对比预览" width="100%">
   <p><sub>增强管理后台实景（左：暗黑模式节点批量运维、IP 与标签管理 / 右：浅色模式 API &amp; MCP 控制台、OAuth 2.1 端点与令牌审计）</sub></p>
 </div>
 
@@ -167,7 +174,7 @@ npm run deploy
 
 | 仓库 | 定位与职责 |
 | :--- | :--- |
-| [**CF-Server-Monitor**](https://github.com/tanpengsccd/CF-Server-Monitor) | 本仓库 · 全功能增强版云原生 VPS 监控与运维底座（Web 面板 + REST API v1 + MCP / OAuth 2.1 + DDNS & CMDB） |
+| [**CFSMX**（`CF-Server-Monitor`）](https://github.com/tanpengsccd/CF-Server-Monitor) | 本仓库 · 基于上游 CFSM 扩展的全功能云原生 VPS 监控与运维底座（Web 面板 + REST API v1 + MCP / OAuth 2.1 + DDNS & CMDB） |
 | [**cfsm-utools-plugin**](https://github.com/tanpengsccd/cfsm-utools-plugin) | uTools 桌面速查与管理插件套件（`sm` / `vps` 秒搜、一键 SSH、安全编辑与 10 秒防误删） |
 | [**cf-server-monitor-theme-emerald-light**](https://github.com/tanpengsccd/cf-server-monitor-theme-emerald-light) | Gen-2 翡翠浅色 / 双态高颜值主题，开箱适配增强版面板与主题商店 |
 

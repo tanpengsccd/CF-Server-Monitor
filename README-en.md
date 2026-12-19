@@ -1,8 +1,8 @@
 <div align="center">
 
-# CF-Server-Monitor
+# CFSMX
 
-A lightweight multi-server monitoring dashboard built on Cloudflare Workers, D1, and Durable Objects.
+**Full-featured cloud-native VPS monitoring and operations platform extended from [CF-Server-Monitor (CFSM)](https://github.com/huilang-me/CF-Server-Monitor)**
 
 <p>
   <a href="README.md">简体中文</a>
@@ -18,6 +18,13 @@ A lightweight multi-server monitoring dashboard built on Cloudflare Workers, D1,
 [Live Demo](https://demo.huilang.me/) · [API Reference](API.md) · [Go Agent Guide](https://github.com/huilang-me/cfsm-agent) · [Theme Development](theme-develop.md) · [Theme AI Prompt](theme-ai-prompt.md)
 
 </div>
+
+> [!WARNING]
+> **Third-Party Theme / Skin Compatibility Notice**
+>
+> Because **CFSMX** extends upstream [CF-Server-Monitor (CFSM)](https://github.com/huilang-me/CF-Server-Monitor) with substantial admin capabilities, REST APIs, and UI changes, **upstream and community third-party CFSM themes have not been individually verified and may be incompatible**.
+> - **Verified themes**: Built-in default theme and the companion [emerald-light](https://github.com/tanpengsccd/cf-server-monitor-theme-emerald-light) theme.
+> - **Other third-party themes**: If you want to use another upstream CFSM third-party theme, **please fork that theme repository and adapt it to CFSMX's admin UI and API changes yourself**.
 
 ## Overview
 
