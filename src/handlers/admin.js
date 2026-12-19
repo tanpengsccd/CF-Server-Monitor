@@ -1,3 +1,5 @@
+import { SECURITY_ACTIONS, handleSecurityAction } from './security.js';
+import { normalizeSecuritySettings } from '../shared/securitySettings.js';
 import { readBoundedJson } from '../utils/requestBody.js';
 import { reserveLogin } from '../utils/loginLimit.js';
 import { REPORT_DEFAULTS, normalizeReportSettings } from '../shared/agentReport.js';
@@ -1050,6 +1052,8 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
   try {
     const data = await readBoundedJson(request);
 
+    if (SECURITY_ACTIONS.has(data.action)) return handleSecurityAction(request, env, sys, data, ctx);
+
     const publicActionHandler = PUBLIC_ADMIN_ACTION_HANDLERS[data.action];
     if (publicActionHandler) {
       return publicActionHandler({ request, env, sys, data, loadFullSettings, ctx });
@@ -1069,6 +1073,7 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
       let report;
       try {
         report = normalizeReportSettings(settings, new URL(request.url).hostname);
+        Object.assign(settings, normalizeSecuritySettings(settings));
       } catch (e) {
         return createBadRequestResponse(e.message);
       }

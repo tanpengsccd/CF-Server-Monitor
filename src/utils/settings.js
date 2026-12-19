@@ -1,3 +1,4 @@
+import { normalizeSecuritySettings, SECURITY_DEFAULTS, SECURITY_FIELDS } from '../shared/securitySettings.js';
 import { REPORT_DEFAULTS, normalizeReportSettings } from '../shared/agentReport.js';
 import {
   DEFAULT_SITE_TITLE,
@@ -19,7 +20,7 @@ export const ADMIN_THEME_FOLLOW = 'follow';
 
 export const REPORT_FIELDS = Object.freeze(Object.keys(REPORT_DEFAULTS));
 
-export const SITE_FIELDS = ['auto_discovery', 'is_public', 'show_price', 'show_expire', 'show_tf', 'show_three_net_details', 'wss_report_enabled', 'wss_report_hours', 'frontend_ws_timeout_minutes', 'long_history_points', 'tg_notify', 'tg_bot_token', 'tg_chat_id', 'notification_timezone', 'notification_language', 'expire_notification_time', 'notification_webhook_enabled', 'notification_webhook_url', 'notification_webhook_method', 'notification_webhook_format', 'notification_webhook_headers', 'notification_webhook_body', 'notification_template', 'turnstile_enabled', 'turnstile_login_enabled', 'turnstile_site_key', 'turnstile_secret_key', 'jwt_secret', 'username', 'password', 'cloudflare_account_id', 'cloudflare_token', 'cf_dns_enabled', 'cf_dns_token', 'cf_dns_reuse_cf_token', 'cf_dns_zone_id', 'cf_dns_notify', 'custom_ct', 'custom_cu', 'custom_cm', 'custom_bd', 'node_1', 'node_2', 'node_3', 'node_4', 'custom_ct_name', 'custom_cu_name', 'custom_cm_name', 'custom_bd_name', 'node_1_name', 'node_2_name', 'node_3_name', 'node_4_name', 'expire_reminder', 'resource_alert_rules', 'traffic_alert_threshold', 'theme_url', 'servers_optimized', 'ua', 'app_password', ...REPORT_FIELDS];
+export const SITE_FIELDS = ['auto_discovery', 'is_public', 'show_price', 'show_expire', 'show_tf', 'show_three_net_details', 'wss_report_enabled', 'wss_report_hours', 'frontend_ws_timeout_minutes', 'long_history_points', 'tg_notify', 'tg_bot_token', 'tg_chat_id', 'notification_timezone', 'notification_language', 'expire_notification_time', 'notification_webhook_enabled', 'notification_webhook_url', 'notification_webhook_method', 'notification_webhook_format', 'notification_webhook_headers', 'notification_webhook_body', 'notification_template', 'turnstile_enabled', 'turnstile_login_enabled', 'turnstile_site_key', 'turnstile_secret_key', 'jwt_secret', 'username', 'password', 'cloudflare_account_id', 'cloudflare_token', 'cf_dns_enabled', 'cf_dns_token', 'cf_dns_reuse_cf_token', 'cf_dns_zone_id', 'cf_dns_notify', 'custom_ct', 'custom_cu', 'custom_cm', 'custom_bd', 'node_1', 'node_2', 'node_3', 'node_4', 'custom_ct_name', 'custom_cu_name', 'custom_cm_name', 'custom_bd_name', 'node_1_name', 'node_2_name', 'node_3_name', 'node_4_name', 'expire_reminder', 'resource_alert_rules', 'traffic_alert_threshold', 'theme_url', 'servers_optimized', 'ua', 'app_password', ...REPORT_FIELDS, ...SECURITY_FIELDS];
 
 // 导出/导入服务器时一并迁移站点与外观设置。以下字段与当前部署的环境强绑定，
 // 直接覆盖会让目标站点无法登录、探针失联或告警错位，因此既不导出也不导入：
@@ -42,6 +43,7 @@ export const SETTINGS_EXCLUDED_FIELDS = [
   'ua',
   'app_password',
   'cf_dns_token',
+  'cf_waf_token',
   'resource_alert_rules',
   'csp_static',
   'csp_api',
@@ -194,7 +196,8 @@ const defaults = {
   servers_optimized: 'false',
   ua: DEFAULT_USER_AGENT,
   app_password: '',
-  ...REPORT_DEFAULTS
+  ...REPORT_DEFAULTS,
+  ...SECURITY_DEFAULTS
 };
 
 export function normalizeLongHistoryPoints(value) {
@@ -762,7 +765,7 @@ export function isWssReportEnabled(settings = {}, now = Date.now()) {
 // 这些字段是在旧版「逐 key 存 settings」方案废弃之后才加入的，库里不可能存在对应的旧行，
 // 因此缺失时直接回退默认值即可。把它们排除在 hasMissingFields 之外，避免老部署每次
 // 刷新设置缓存都多做一次 SELECT * FROM settings 的兼容查询。
-const LEGACY_FALLBACK_EXEMPT_FIELDS = new Set(['ua', 'app_password', ...REPORT_FIELDS]);
+const LEGACY_FALLBACK_EXEMPT_FIELDS = new Set(['ua', 'app_password', ...REPORT_FIELDS, ...SECURITY_FIELDS]);
 
 function normalizeStoredReportFields(target) {
   for (const key of ['agent_report_host', 'agent_report_path']) {
@@ -939,6 +942,7 @@ export async function loadSiteSettings(db, options = {}) {
     return outcome.value;
   }
 
+  if (options?.requireFresh) throw outcome.error;
   if (cachedSiteSettings) {
     // 保留上次配置，避免 D1 抖动把通知与隔离策略重置为默认值。
     // 沿用 120s 刷新间隔，防止缓存过期后每次请求都重试 D1；强制刷新仍可提前恢复。
@@ -1095,6 +1099,7 @@ export async function saveSiteOptions(db, updates) {
     if (value !== undefined) definedUpdates[key] = value;
   }
 
+  Object.assign(definedUpdates, normalizeSecuritySettings(definedUpdates));
   const merged = { ...legacySiteOptions, ...existingSiteOptions, ...definedUpdates };
   const siteOptions = {};
   for (const field of SITE_FIELDS) {

@@ -1,3 +1,4 @@
+import { normalizeSecuritySettings } from '../shared/securitySettings.js';
 import { normalizeReportSettings, buildReportUrl } from '../shared/agentReport.js';
 // Shared Asset & Operations Service Layer for /api/v1/* and /mcp
 //
@@ -133,7 +134,7 @@ const LIVE_OVERLAY_DYNAMIC_FIELDS = Object.freeze([
   'loss_node_1', 'loss_node_2', 'loss_node_3', 'loss_node_4'
 ]);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const SECRET_SETTING_FIELDS = ['tg_bot_token', 'cloudflare_token', 'cf_dns_token', 'turnstile_secret_key', 'app_password'];
+const SECRET_SETTING_FIELDS = ['tg_bot_token', 'cloudflare_token', 'cf_dns_token', 'cf_waf_token', 'turnstile_secret_key', 'app_password'];
 const CREDENTIAL_FIELDS = ['username', 'password', 'jwt_secret'];
 const ALLOWED_HISTORY_HOURS = [0.167, 0.5, 1, 6, 12, 24, 48, 96, 168];
 
@@ -1671,6 +1672,13 @@ export async function patchSettingsForHarness(env, ctx, principal, patchInput = 
     throw new ServiceError('invalid_report_settings', e.message, 400);
   }
 
+  let security;
+  try {
+    security = normalizeSecuritySettings(patch);
+  } catch (e) {
+    throw new ServiceError('invalid_security_settings', e.message, 400);
+  }
+
   // Enforce credential isolation for API tokens & env keys
   if (!principal.canManageCredentials) {
     for (const forbidden of CREDENTIAL_FIELDS) {
@@ -1879,7 +1887,7 @@ export async function patchSettingsForHarness(env, ctx, principal, patchInput = 
     }
   }
 
-  Object.assign(siteUpdates, report);
+  Object.assign(siteUpdates, report, security);
 
   const updatedKeys = [...Object.keys(appearanceUpdates), ...Object.keys(siteUpdates)];
   if (updatedKeys.length === 0) {
