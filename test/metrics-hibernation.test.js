@@ -389,3 +389,29 @@ test('frontend lifetime and connection quotas survive hibernation', async t => {
   t.mock.timers.tick(60_000);
   assert.deepEqual(viewers[119].closed, [4002]);
 });
+
+test('Surge Shield removes guest demand, preserves authenticated subscriptions and survives hibernation', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const [one, two] = [agent('one'), agent('two')];
+  const guest = socket({ role: 'frontend', authenticated: false, scope: 'all', serverIds: ['one', 'two'] });
+  const admin = socket({ role: 'frontend', authenticated: true, scope: 'two' });
+  const sockets = [one, two, guest, admin];
+  const { wake } = runtime(sockets);
+  const obj = wake();
+  const override = await post(obj, 'shield', { command: 'force', minutes: 1 });
+  assert.equal(override.adminWs, 1);
+  assert.equal(override.guestWs, 0);
+  assert.deepEqual(guest.closed, [4008]);
+  assert.equal(guest.sent[0].type, 'shield_mode');
+  assert.equal(admin.closed.length, 0);
+  assert.equal(one.sent.at(-1).nextWssReportAfterMs, 60000);
+  assert.equal(two.sent.length, 0);
+  sockets.splice(2, 1);
+  const cold = wake();
+  assert.equal((await post(cold, 'shield', { command: 'status' })).manual, true);
+  assert.equal((await post(cold, 'latest-report-updates', { serverIds: ['one'] })).shieldActiveUntil, override.shieldActiveUntil);
+  await cold.webSocketClose(admin);
+  assert.equal(two.sent.at(-1).nextWssReportAfterMs, 60000);
+  t.mock.timers.tick(60000);
+  assert.equal((await post(cold, 'shield', { command: 'status' })).active, false);
+});

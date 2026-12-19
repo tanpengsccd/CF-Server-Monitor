@@ -13,6 +13,13 @@ import { SERVER_DETAIL_CACHE_MAX_ENTRIES, METRICS_HISTORY_CACHE_MAX_ENTRIES } fr
 
 const SERVERS_LIST_TTL = 120 * 1000;
 let serversListCache = null;
+let serverRevision = 0;
+export const getServerRevision = () => serverRevision;
+export function isCachedPublicServer(id) {
+  if (!serversListCache || Date.now() - serversListCache.time >= SERVERS_LIST_TTL) return false;
+  const row = serversListCache.byId.get(id);
+  return !!row && Number(row.is_hidden) !== 1;
+}
 let pendingList = null;
 
 const LATEST_ALL_TTL = 30 * 1000;
@@ -69,6 +76,7 @@ export async function getAllServers(db, includeHidden = true) {
       const flight = db.prepare('SELECT * FROM servers ORDER BY sort_order ASC').all()
         .then(({ results }) => {
           if (pendingList === flight) {
+            if (serversListCache) serverRevision++;
             serversListCache = { data: results, byId: new Map(results.map(row => [row.id, row])), time: now };
           }
           return results;
@@ -85,6 +93,7 @@ export async function getAllServers(db, includeHidden = true) {
 }
 
 export function clearServersListCache() {
+  serverRevision++;
   serversListCache = null;
   pendingList = null;
   serverDetailCache.clear();

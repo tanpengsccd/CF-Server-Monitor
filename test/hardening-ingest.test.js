@@ -1,3 +1,4 @@
+import { normalizeSecuritySettings } from '../src/shared/securitySettings.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Miniflare } from 'miniflare';
@@ -11,6 +12,12 @@ import { clearSiteSettingsCache, loadSiteSettings } from '../src/utils/settings.
 const panel = 'https://panel.example.com';
 const ingest = 'https://ingest.example.com';
 const policy = { agent_report_host: 'ingest.example.com', agent_report_path: '/u/ExamplePath' };
+const security = {
+  cf_waf_token: crypto.randomUUID(), cf_waf_reuse_cf_token: 'false', cf_waf_zone_id: 'test',
+  cf_waf_panel_hosts: 'panel.example.com', cf_waf_rate_limit_enabled: 'false', cf_waf_rate_limit_10s: '75',
+  surge_shield_mode: 'always_static', surge_shield_req_10s: '90', surge_shield_ws_concurrent: '40',
+  surge_shield_ws_connect_10s: '20', surge_shield_cooldown_sec: '120', surge_shield_snapshot_ttl_sec: '30'
+};
 const endpoint = ingest + policy.agent_report_path;
 
 test('route normalization, reserved paths, self-lock protection and random path format', () => {
@@ -171,12 +178,13 @@ test('REST and MCP share D1 routing policy without any KV binding while public e
   }), env, { waitUntil() {} });
   const settings = '/api/v1/settings';
   assert.equal((await call(settings, 'PATCH', { agent_report_host: panel })).status, 400);
-  const saved = await call(settings, 'PATCH', policy);
+  assert.equal((await call(settings, 'PATCH', { surge_shield_req_10s: 19 })).status, 400);
+  const saved = await call(settings, 'PATCH', { ...policy, ...security });
   assert.equal(saved.status, 200, await saved.clone().text());
   const assertPrivate = async response => {
     assert.equal(response.status, 200);
     const text = await response.text();
-    for (const secret of Object.values(policy)) assert.equal(text.includes(secret), false);
+    for (const secret of [...Object.values(policy), security.cf_waf_token]) assert.equal(text.includes(secret), false);
   };
   await assertPrivate(saved);
   env.ASSETS = { fetch: async () => new Response('<html><head></head><body></body></html>') };
@@ -199,6 +207,7 @@ test('REST and MCP share D1 routing policy without any KV binding while public e
   // Unrelated PATCH via REST API must also preserve saved report policy fields.
   assert.equal((await call(settings, 'PATCH', { site_title: 'API Patch', is_public: 'false' })).status, 200);
   const afterApiPatch = (await (await call(settings + '?include_secrets=true')).json()).data.settings;
+  assert.deepEqual(normalizeSecuritySettings(afterApiPatch), security);
   assert.deepEqual(normalizeReportSettings(afterApiPatch), { ...REPORT_DEFAULTS, ...policy });
   assert.equal((await worker.fetch(new Request(ingest + '/'), env, {})).status, 404);
   const upgrades = [];
@@ -238,7 +247,7 @@ test('external theme partial save_settings without report fields preserves saved
   };
   const savePolicyRes = await adminCall({
     action: 'save_settings',
-    settings: { ...fullPolicy, site_title: 'Before External Save' }
+    settings: { ...fullPolicy, ...security, site_title: 'Before External Save' }
   });
   assert.equal(savePolicyRes.status, 200, await savePolicyRes.clone().text());
 
@@ -257,6 +266,7 @@ test('external theme partial save_settings without report fields preserves saved
   const persisted = await loadSiteSettings(env.DB);
   assert.equal(persisted.is_public, 'false');
   assert.equal(persisted.custom_ct, 'ct.example.com');
+  assert.deepEqual(normalizeSecuritySettings(persisted), security);
   assert.deepEqual(normalizeReportSettings(persisted), fullPolicy);
 
   // Explicit empty value still clears a report field when intentionally sent.

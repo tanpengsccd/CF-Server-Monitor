@@ -1,3 +1,4 @@
+import { guestVisit, SHIELD_PATHS } from './services/surgeShield.js';
 import { encryptTurnstileData, isTurnstileVerified, ticketHeaders } from './utils/turnstileTicket.js';
 import { authenticateHarnessRequest } from './middleware/apiToken.js';
 import { matchAgentReportRoute } from './shared/agentReport.js';
@@ -21,8 +22,8 @@ import { handleServerAPI, handleServersAPI } from './handlers/dashboard.js';
 import { handleTheme } from './handlers/theme.js';
 import { isValidThemeOptions, loadSettings, loadSiteSettings, loadAppearanceOptions, normalizeAdminTheme, normalizeFrontendWsTimeoutMinutes, normalizeLongHistoryPoints, saveThemeOptions, setDebug, debug } from './utils/settings.js';
 import { omitNullLossProbeFields } from './handlers/dashboard.js';
-import { checkAuth, hasAppPasswordAccess, simpleAuthResponse } from './middleware/auth.js';
-import { getDashboardServer, getMetricsHistoryCache, setMetricsHistoryCache, getCacheDuration } from './utils/cache.js';
+import { checkAuth, checkWebSocketAuth, hasAppPasswordAccess, simpleAuthResponse } from './middleware/auth.js';
+import { getDashboardServer, isCachedPublicServer, getMetricsHistoryCache, setMetricsHistoryCache, getCacheDuration } from './utils/cache.js';
 import { AppError, createSuccessResponse, createUnauthorizedResponse, createBadRequestResponse, createNotFoundResponse, createErrorResponse } from './utils/errors.js';
 import { verifyTurnstileToken } from './utils/common.js';
 import { getCorsAllowedOrigins, createOptionsResponse, applyCors } from './utils/cors.js';
@@ -55,7 +56,7 @@ function cleanThemeAssetResponse(response) {
   });
 }
 
-async function fetchHistoryData(env, request, id, hours, columns, sys = null) {
+async function fetchHistoryData(env, request, id, hours, columns, sys = null, access = {}) {
   if (!id) return createBadRequestResponse('Missing ID');
 
   const ALLOWED_HOURS = [0.167, 0.5, 1, 6, 12, 24, 48, 96, 168];
@@ -66,9 +67,9 @@ async function fetchHistoryData(env, request, id, hours, columns, sys = null) {
   if (!sys) {
     sys = await loadSiteSettings(env.DB);
   }
-  const isLoggedIn = await checkAuth(request, env, sys);
+  const isLoggedIn = access.admin ?? await checkAuth(request, env, sys);
   // App 口令与登录态等价，只放宽只读范围：私有站点、隐藏服务器与超过 24 小时的历史。
-  const canViewPrivate = isLoggedIn || hasAppPasswordAccess(request, sys);
+  const canViewPrivate = access.authenticated || isLoggedIn || hasAppPasswordAccess(request, sys);
   
   if (sys.is_public !== 'true' && !canViewPrivate) {
     return simpleAuthResponse();
@@ -77,10 +78,7 @@ async function fetchHistoryData(env, request, id, hours, columns, sys = null) {
   if (hours > 24 && !canViewPrivate) {
     return createUnauthorizedResponse();
   }
-  
-  const server = await getDashboardServer(env.DB, id, canViewPrivate);
-  if (!server) return createNotFoundResponse();
-  
+
   // 最多查询7天数据
   const clampedHours = Math.min(hours, 168);
   const cacheDuration = getCacheDuration(clampedHours);
@@ -89,6 +87,14 @@ async function fetchHistoryData(env, request, id, hours, columns, sys = null) {
     : null;
 
   const cached = getMetricsHistoryCache(id, clampedHours, columns, longHistoryPoints);
+  if (!canViewPrivate && access.shield) {
+    // A cached admin history is usable only if current visibility is known without I/O.
+    const hit = isCachedPublicServer(id) && Array.isArray(cached?.data);
+    return createSuccessResponse({ data: hit ? cached.data.map(omitNullLossProbeFields) : [],
+      shieldDegraded: !hit, shield: access.shield }, { 'Cache-Control': 'private, no-store', 'X-Cache': hit ? 'HIT' : 'MISS' });
+  }
+  const server = await getDashboardServer(env.DB, id, canViewPrivate);
+  if (!server) return createNotFoundResponse();
   if (cached && Date.now() - cached.timestamp < cacheDuration) {
     const cachedData = Array.isArray(cached.data)
       ? cached.data.map(omitNullLossProbeFields)
@@ -230,6 +236,7 @@ async function dispatch(request, env, ctx, url) {
       }), request, corsAllowedOrigins);
     }
 
+    const access = {};
     let setTurnstileVerified = false;
     let sys = null;
 
@@ -302,6 +309,7 @@ async function dispatch(request, env, ctx, url) {
           } : {}),
           is_public: sys.is_public === 'true',
           authorization: isLoggedIn,
+          ...(access.shield ? { shield: access.shield } : {}),
           turnstile_enabled: turnstileEnabled,
           turnstile_login_enabled: turnstileEnabled || turnstileLoginEnabled,
           turnstile_site_key: sys.turnstile_site_key || '',
@@ -376,13 +384,13 @@ async function dispatch(request, env, ctx, url) {
       }},
       { method: 'GET', path: '/api/server', handler: async () => {
         await ensureFullSettings();
-        return handleServerAPI(request, env, sys);
+        return handleServerAPI(request, env, sys, access);
       }},
       { method: 'GET', path: '/api/servers', handler: async () => {
         await ensureFullSettings();
-        return handleServersAPI(request, env, sys);
+        return handleServersAPI(request, env, sys, access);
       }},
-      { method: 'GET', path: '/api/ws', handler: async () => handleWebSocketUpgrade(request, env) },
+      { method: 'GET', path: '/api/ws', handler: async () => handleWebSocketUpgrade(request, env, access) },
 
       { method: 'GET', path: '/api/history/all', handler: async () => {
         await ensureSiteSettings();
@@ -390,7 +398,7 @@ async function dispatch(request, env, ctx, url) {
         const hours = parseFloat(url.searchParams.get('hours') || '24');
         const allColumns = HISTORY_ALL_QUERY_COLUMNS.join(', ');
         // 后续版本可以删掉region 字段，用于升级数据库提示
-        return fetchHistoryData(env, request, id, hours, allColumns, sys);
+        return fetchHistoryData(env, request, id, hours, allColumns, sys, access);
       }},
       { method: 'POST', path: '/admin/api', handler: async () => {
         await ensureSiteSettings();
@@ -429,6 +437,17 @@ async function dispatch(request, env, ctx, url) {
       await initDatabase(env.DB);
     }
 
+    if (method === 'GET' && SHIELD_PATHS.has(path)) {
+      await ensureSiteSettings();
+      access.admin = path === '/api/ws' ? await checkWebSocketAuth(request, env, sys) : await checkAuth(request, env, sys);
+      access.authenticated = access.admin || hasAppPasswordAccess(request, sys);
+      if (!access.authenticated && (request.headers.has('X-API-Key') || request.headers.has('Authorization'))) {
+        const principal = await authenticateHarnessRequest(request, env, sys, ctx);
+        access.authenticated = principal.authenticated && principal.canRead;
+      }
+      if (!access.authenticated) access.shield = guestVisit(env, sys, ctx);
+    }
+
     // 配置探测由处理器报告旧票状态。提交新挑战时仍必须经过 Siteverify。
     const isConfig = method === 'GET' && path === '/api/config';
     const turnstileToken = request.headers.get('X-Turnstile-Token');
@@ -441,7 +460,7 @@ async function dispatch(request, env, ctx, url) {
       // 全局 Turnstile 验证：仅 turnstile_enabled 开启时拦截所有 API 请求
       // turnstile_login_enabled 仅在登录时验证，不在此处拦截
       // 携带正确 App 访问口令的第三方客户端与已通过管理员登录鉴权的会话放行；登录处的 Turnstile 校验同样可由 App 口令绕过。
-      if (turnstileEnabled && !hasAppPasswordAccess(request, sys)) {
+      if (turnstileEnabled && !hasAppPasswordAccess(request, sys) && !access.authenticated) {
         const alreadyVerified = (!turnstileToken && await isTurnstileVerified(request, env, sys))
           || await checkAuth(request, env, sys);
 
@@ -461,7 +480,7 @@ async function dispatch(request, env, ctx, url) {
 
     const response = await route.handler();
     if (response.status === 101) return response;
-    if (isConfig || path === '/admin/api' || (isApiRequest &&
+    if (access.authenticated || access.shield || isConfig || path === '/admin/api' || (isApiRequest &&
         (turnstileToken || request.headers.has('X-Turnstile-Verified') || sys?.turnstile_enabled === 'true'))) {
       response.headers.set('Cache-Control', 'private, no-store');
     }

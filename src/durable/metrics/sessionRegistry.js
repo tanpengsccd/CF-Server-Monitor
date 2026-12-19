@@ -93,10 +93,14 @@ export class SessionRegistry {
     this.deadlines.set(ws, timer);
   }
 
-  canAcceptFrontend(ip) {
-    if (this.frontends.size >= 120) return false;
+  canAcceptFrontend(ip, authenticated = false) {
+    // Reserve the existing per-IP and total quotas independently for verified
+    // clients, so a busy shared NAT cannot consume all administrator slots.
     let count = 0;
+    let total = 0;
     for (const sub of this.frontends.values()) {
+      if ((sub.authenticated ?? (sub.view === 'admin')) !== authenticated) continue;
+      if (++total >= 120) return false;
       if ((sub.ip || 'unknown') === ip && ++count >= 6) return false;
     }
     return true;
@@ -188,7 +192,7 @@ export class SessionRegistry {
 export function storeSubscription(ws, current, scope, ids, known, visible, now = Date.now()) {
   if (current.lastSubscribe !== undefined && now - current.lastSubscribe < 1000) return null;
   const value = {
-    v: 1, role: 'frontend', view: current.view, ip: current.ip, expiresAt: current.expiresAt,
+    v: 1, role: 'frontend', authenticated: current.authenticated ?? (current.view === 'admin'), view: current.view, ip: current.ip, expiresAt: current.expiresAt,
     lastSubscribe: now, scope: scope === 'all' || known(scope) ? scope : 'all',
     visible: false, serverIds: []
   };

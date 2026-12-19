@@ -1,3 +1,4 @@
+import { syncShieldSettings } from '../services/surgeShield.js';
 import { normalizeSecuritySettings } from '../shared/securitySettings.js';
 import { normalizeReportSettings, buildReportUrl } from '../shared/agentReport.js';
 // Shared Asset & Operations Service Layer for /api/v1/* and /mcp
@@ -1903,7 +1904,8 @@ export async function patchSettingsForHarness(env, ctx, principal, patchInput = 
   }
 
   if (Object.keys(siteUpdates).length > 0) {
-    await saveSiteOptions(env.DB, siteUpdates);
+    const savedSite = await saveSiteOptions(env.DB, siteUpdates);
+    await syncShieldSettings(env, savedSite, siteUpdates);
     try {
       await addServerColumns(env.DB);
     } catch (_) {}
@@ -2235,7 +2237,10 @@ export async function importBackupForHarness(env, ctx, principal, payload = {}) 
     }
     importedSiteCount = Object.keys(siteUpdates).length;
     importedAppearanceCount = Object.keys(appearanceUpdates).length;
-    if (importedSiteCount > 0) await saveSiteOptions(env.DB, siteUpdates);
+    if (importedSiteCount > 0) {
+      const savedSite = await saveSiteOptions(env.DB, siteUpdates);
+      await syncShieldSettings(env, savedSite, siteUpdates);
+    }
     if (importedAppearanceCount > 0) await saveAppearanceOptions(env.DB, appearanceUpdates);
     if (importedSiteCount > 0 && ('wss_report_enabled' in siteUpdates || 'wss_report_hours' in siteUpdates)) {
       scheduleAgentReportModeChanged(env, ctx);

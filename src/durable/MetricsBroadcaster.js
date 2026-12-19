@@ -1,3 +1,5 @@
+import { GlobalShield } from './metrics/surgeShield.js';
+import { pausedResponse } from '../services/surgeShield.js';
 // Durable Object: 服务器监控指标广播中心
 // 负责维护 WebSocket 连接并在收到新指标时向订阅者实时推送
 //
@@ -100,6 +102,7 @@ export class MetricsBroadcaster extends MetricsState {
     this.env = env;
     this.agentServerDetails = new Map();
     this.detailQueries = new Map();
+    this.shield = new GlobalShield(this);
     this.protocols = new ProtocolObservations(state.storage);
     this.batchStats = { requests: 0, hosts: 0, replayOnly: 0 };
     this.closed = new WeakSet();
@@ -1021,9 +1024,11 @@ export class MetricsBroadcaster extends MetricsState {
     await this.loadingServers;
   }
 
-  _knownServer(id, view) {
+  // Visibility follows dashboard read access. Only a session's separate
+  // admin view may receive real IPs in the broadcast serializer.
+  _knownServer(id, authenticated) {
     if (this.knownServers) return this.knownServers.ids.has(id) &&
-      (view === 'admin' || this.knownServers.ids.get(id));
+      (authenticated || this.knownServers.ids.get(id));
     return this.sessions.byServer.has(id) || this.latestReportUpdates.has(id);
   }
 
@@ -1035,6 +1040,10 @@ export class MetricsBroadcaster extends MetricsState {
 
     if (method === 'GET' && (path === '/update' || path.endsWith('/update'))) {
       return this._handleAgentReportWebSocket(request, url);
+    }
+
+    if (method === 'POST' && path === '/shield') {
+      return Response.json(await this.shield.command(await request.json()));
     }
 
     if (method === 'POST' && path === '/agent-config-changed') {
@@ -1065,11 +1074,20 @@ export class MetricsBroadcaster extends MetricsState {
 
       const ip = (request.headers.get('X-CFSM-Client-IP') || request.headers.get('CF-Connecting-IP') || 'unknown').slice(0, 64);
       const view = request.headers.get('X-CFSM-View') === 'admin' ? 'admin' : 'public';
-      if (!this.sessions.canAcceptFrontend(ip)) return new Response(null, { status: 429 });
+      const authenticated = view === 'admin' || request.headers.get('X-CFSM-Authenticated') === '1';
+      await this.shield.ready(JSON.parse(request.headers.get('X-CFSM-Shield-Config') || 'null'));
+      const alreadyPaused = !authenticated && this.shield.checkGuest(true);
+      if (alreadyPaused) return pausedResponse(alreadyPaused);
+      if (!this.sessions.canAcceptFrontend(ip, authenticated)) return new Response(null, { status: 429 });
       await this._loadSubscriptionIds();
-      if (scope !== 'all' && !this._knownServer(scope, view)) return new Response(null, { status: 404 });
+      if (scope !== 'all' && !this._knownServer(scope, authenticated)) return new Response(null, { status: 404 });
       // Recheck after the await so simultaneous upgrades cannot overrun the cap.
-      if (!this.sessions.canAcceptFrontend(ip)) return new Response(null, { status: 429 });
+      if (!this.sessions.canAcceptFrontend(ip, authenticated)) return new Response(null, { status: 429 });
+      const paused = !authenticated && this.shield.checkGuest();
+      if (paused) {
+        const shield = await paused;
+        if (shield) return pausedResponse(shield);
+      }
       const minutes = Number(request.headers.get('X-CFSM-Timeout'));
       const expiresAt = minutes > 0 ? Date.now() + minutes * 60_000 : 0;
       // @ts-ignore - Cloudflare Workers 运行时提供 WebSocketPair
@@ -1080,7 +1098,7 @@ export class MetricsBroadcaster extends MetricsState {
       this.state.acceptWebSocket(server, ['frontend']);
       const initial = {
         role: 'frontend', v: 1, scope, serverIds: [],
-        view, ip, expiresAt,
+        view, ip, expiresAt, authenticated,
         // An idle viewer must never raise realtime demand for the whole fleet.
         visible: scope !== 'all'
       };
@@ -1104,6 +1122,7 @@ export class MetricsBroadcaster extends MetricsState {
       }
 
       const responseHeaders = new Headers();
+      responseHeaders.set('X-CFSM-Shield-State', JSON.stringify(this.shield.state));
       if (request.headers.get('Sec-WebSocket-Protocol') === 'cfsm-v1') responseHeaders.set('Sec-WebSocket-Protocol', 'cfsm-v1');
       if (origin && allowedOrigins.length > 0) {
         responseHeaders.set('Access-Control-Allow-Origin', origin);
@@ -1229,7 +1248,8 @@ export class MetricsBroadcaster extends MetricsState {
 
       await this._restoreReplay(normalizedServerIds.ids);
       const updates = this._getLatestReportUpdates(normalizedServerIds.ids);
-      const payload = { updates };
+      await this.shield.ready(body.cfg);
+      const payload = { updates, ...this.shield.state };
 
       return new Response(JSON.stringify(payload), {
         headers: {
@@ -1351,8 +1371,9 @@ export class MetricsBroadcaster extends MetricsState {
         }
 
         if (current.ip) await this._loadSubscriptionIds();
+        if (this.closed.has(ws)) return;
         const value = storeSubscription(ws, current, scope, normalizedServerIds.ids,
-          id => this._knownServer(id, current.view), msg.type !== 'unsubscribe' && msg.visible !== false);
+          id => this._knownServer(id, current.authenticated ?? (current.view === 'admin')), msg.type !== 'unsubscribe' && msg.visible !== false);
         if (!value) return;
         const changed = this.sessions.replace(ws, value);
         this._sendWsJson(ws, { type: 'subscribed', ts: Date.now(), subscribed: value.scope, count: value.serverIds.length });

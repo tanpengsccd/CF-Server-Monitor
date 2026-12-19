@@ -1,6 +1,7 @@
+import { isolateShield, shieldConfig, shieldMetadata } from '../services/surgeShield.js';
 import { checkAuth, hasAppPasswordAccess, simpleAuthResponse } from '../middleware/auth.js';
 import { getDashboardLatencyHistory, getLatestMetrics, getLatestMetricsForAllServers } from '../database/schema.js';
-import { getAllServers, getDashboardServer, getLatestMetricsCache } from '../utils/cache.js';
+import { getAllServers, getServerRevision, getDashboardServer, getLatestMetricsCache } from '../utils/cache.js';
 import { mergeMetricsIntoServer, coerceNumericMetricFields } from '../utils/metrics.js';
 import { normalizeBooleanSetting, normalizeDisplayMode, normalizeLongHistoryPoints } from '../utils/settings.js';
 import { createSuccessResponse, createBadRequestResponse, createNotFoundResponse } from '../utils/errors.js';
@@ -142,7 +143,7 @@ function attachLatencyHistoryToServers(servers, latencyHistory) {
   }
 }
 
-async function getDurableRealtimeState(env, serverIds) {
+async function getDurableRealtimeState(env, serverIds, sys) {
   const empty = { latestReportUpdates: [] };
   if (!env.METRICS_BROADCASTER || !Array.isArray(serverIds) || serverIds.length === 0) return empty;
 
@@ -156,10 +157,11 @@ async function getDurableRealtimeState(env, serverIds) {
       const response = await stub.fetch('http://internal/latest-report-updates', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ serverIds: chunk })
+        body: JSON.stringify({ serverIds: chunk, cfg: shieldConfig(sys) })
       });
       if (!response.ok) continue;
       const data = await response.json();
+      isolateShield(env).observe(data);
       if (Array.isArray(data?.updates)) updates.push(...data.updates);
     }
 
@@ -202,7 +204,7 @@ function mergeLatestReportUpdates(serverIds, durableUpdates, workerUpdates) {
 // Only plain data crosses requests. Merge with the freshest local report below.
 const realtimeReads = new WeakMap();
 
-async function readRealtimeUpdates(env, ids) {
+async function readRealtimeUpdates(env, ids, sys) {
   const binding = env.METRICS_BROADCASTER;
   if (!binding) return [];
   if (!realtimeReads.has(binding)) realtimeReads.set(binding, new Map());
@@ -220,7 +222,7 @@ async function readRealtimeUpdates(env, ids) {
     return next;
   });
   if (missing.length) {
-    const loading = getDurableRealtimeState(env, missing.map(entry => entry.id))
+    const loading = getDurableRealtimeState(env, missing.map(entry => entry.id), sys)
       .then(({ latestReportUpdates }) => {
         const updates = new Map(latestReportUpdates.map(update => [String(update.serverId), update]));
         for (const entry of missing) {
@@ -235,7 +237,7 @@ async function readRealtimeUpdates(env, ids) {
   return requested.map(entry => entry.update).filter(Boolean);
 }
 
-async function getRealtimeStateForServers(env, serverIds) {
+async function getRealtimeStateForServers(env, serverIds, sys) {
   const normalizedServerIds = Array.from(new Set(
     (Array.isArray(serverIds) ? serverIds : [])
       .map(serverId => String(serverId || '').trim())
@@ -245,7 +247,7 @@ async function getRealtimeStateForServers(env, serverIds) {
     return { latestReportUpdates: [] };
   }
 
-  const durableLatestReportUpdates = await readRealtimeUpdates(env, normalizedServerIds);
+  const durableLatestReportUpdates = await readRealtimeUpdates(env, normalizedServerIds, sys);
 
   // DO 命中后反向预热当前 Worker isolate，降低随后 DO 休眠造成的空缓存概率。
   for (const update of durableLatestReportUpdates) {
@@ -261,20 +263,20 @@ async function getRealtimeStateForServers(env, serverIds) {
   };
 }
 
-export async function handleServerAPI(request, env, sys) {
-  const isLoggedIn = await checkAuth(request, env, sys);
+export async function handleServerAPI(request, env, sys, access = {}) {
+  const isLoggedIn = access.admin ?? await checkAuth(request, env, sys);
   // App 口令只放宽可见范围（私有站点、隐藏服务器），与登录态等价，不涉及管理操作。
-  const canViewPrivate = isLoggedIn || hasAppPasswordAccess(request, sys);
+  const canViewPrivate = access.authenticated || isLoggedIn || hasAppPasswordAccess(request, sys);
   
   if (sys.is_public !== 'true' && !canViewPrivate) {
     return simpleAuthResponse();
   }
-  markFrontendRealtimeActive();
-  
   const url = new URL(request.url);
   const id = url.searchParams.get('id');
   
   if (!id) return createBadRequestResponse('Missing ID');
+  if (!canViewPrivate && access.shield) return staticResponse(env, sys, access.shield, id);
+  markFrontendRealtimeActive();
   
   const server = await getDashboardServer(env.DB, id, canViewPrivate);
   if (!server) return createNotFoundResponse('Server not found');
@@ -282,8 +284,10 @@ export async function handleServerAPI(request, env, sys) {
   const { cache, time, ttl } = getLatestMetricsCache();
   const [latestMetrics, realtimeState] = await Promise.all([
     cache && Date.now() - time < ttl && cache.has(id) ? cache.get(id) : getLatestMetrics(env.DB, id, server),
-    getRealtimeStateForServers(env, [id])
+    getRealtimeStateForServers(env, [id], sys)
   ]);
+  const shield = !canViewPrivate && shieldMetadata(shieldConfig(sys), isolateShield(env).state);
+  if (shield) return staticResponse(env, sys, shield, id);
   mergeMetricsIntoServer(server, latestMetrics);
   server.latestReportUpdates = realtimeState.latestReportUpdates;
   server.sysConfig = buildPublicDisplayConfig(sys);
@@ -291,23 +295,54 @@ export async function handleServerAPI(request, env, sys) {
   return createSuccessResponse(withoutPrivateServerFields(server, { includeRealIp: isLoggedIn }));
 }
 
-export async function handleServersAPI(request, env, sys) {
-  const isLoggedIn = await checkAuth(request, env, sys);
-  const canViewPrivate = isLoggedIn || hasAppPasswordAccess(request, sys);
+export async function handleServersAPI(request, env, sys, access = {}) {
+  const isLoggedIn = access.admin ?? await checkAuth(request, env, sys);
+  const canViewPrivate = access.authenticated || isLoggedIn || hasAppPasswordAccess(request, sys);
   
   if (sys.is_public !== 'true' && !canViewPrivate) {
     return simpleAuthResponse();
   }
+  if (!canViewPrivate && access.shield) return staticResponse(env, sys, access.shield);
   markFrontendRealtimeActive();
-  
+  const data = await buildDashboard(env, sys, canViewPrivate, isLoggedIn, false);
+  const shield = !canViewPrivate && shieldMetadata(shieldConfig(sys), isolateShield(env).state);
+  return shield ? staticResponse(env, sys, shield) : createSuccessResponse(data);
+}
+
+// Only build from the public projection. Never seed this with an authenticated
+// result or a live sample. Query strings and unknown IDs cannot create entries.
+async function staticResponse(env, sys, shield, id) {
+  const local = isolateShield(env);
+  let snapshot = local.snapshot;
+  if (!snapshot || snapshot.expires <= Date.now() || snapshot.revision !== getServerRevision() ||
+      snapshot.ttl !== shield.snapshotTtlSec) {
+    snapshot = local.snapshot = { ttl: shield.snapshotTtlSec, revision: getServerRevision(), expires: Infinity };
+    snapshot.loading = buildDashboard(env, sys, false, false, true).then(data => {
+      snapshot.expires = Date.now() + snapshot.ttl * 1000;
+      snapshot.byId = new Map(data.servers.map(server => [server.id, server]));
+      return data;
+    }).catch(error => {
+      snapshot.expires = 0;
+      throw error;
+    });
+  }
+  const data = await snapshot.loading;
+  const headers = { 'Cache-Control': 'private, no-store' };
+  if (!id) return createSuccessResponse({ ...data, shield }, headers);
+  const server = snapshot.byId.get(id);
+  if (!server) return createNotFoundResponse();
+  return createSuccessResponse({ ...server, sysConfig: data.sysConfig, latestReportUpdates: [], shield }, headers);
+}
+
+async function buildDashboard(env, sys, canViewPrivate, isLoggedIn, frozen) {
   const results = (await getAllServers(env.DB, canViewPrivate)).map(s => withoutPrivateServerFields(s, { includeRealIp: isLoggedIn }));
   const sysConfig = buildPublicDisplayConfig(sys);
   
   const serverIds = results.map(server => server.id).filter(Boolean);
   const [latestMetricsMap, realtimeState, latencyHistory] = await Promise.all([
-    getLatestMetricsForAllServers(env.DB),
-    getRealtimeStateForServers(env, serverIds),
-    sysConfig.show_three_net_details
+    getLatestMetricsForAllServers(env.DB, frozen ? { servers: results } : {}),
+    frozen ? { latestReportUpdates: [] } : getRealtimeStateForServers(env, serverIds, sys),
+    !frozen && sysConfig.show_three_net_details
       ? getDashboardLatencyHistory(env.DB, results)
       : Promise.resolve(new Map())
   ]);
@@ -362,5 +397,5 @@ export async function handleServersAPI(request, env, sys) {
     sysConfig
   };
 
-  return createSuccessResponse(data);
+  return data;
 }

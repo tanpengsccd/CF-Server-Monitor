@@ -1,3 +1,4 @@
+import { syncShieldSettings } from '../services/surgeShield.js';
 import { SECURITY_ACTIONS, handleSecurityAction } from './security.js';
 import { normalizeSecuritySettings } from '../shared/securitySettings.js';
 import { readBoundedJson } from '../utils/requestBody.js';
@@ -1031,7 +1032,8 @@ async function applyImportedSettings({ env, sys, settings }) {
   }
 
   if (siteFields.length > 0) {
-    await saveSiteOptions(env.DB, site.picked);
+    const savedSite = await saveSiteOptions(env.DB, site.picked);
+    await syncShieldSettings(env, savedSite, site.picked);
   }
   const savedAppearance = appearanceFields.length > 0
     ? await saveAppearanceOptions(env.DB, appearance.picked)
@@ -1262,7 +1264,8 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
         }
       }
       Object.assign(siteOptions, report);
-      await saveSiteOptions(env.DB, siteOptions);
+      const savedSite = await saveSiteOptions(env.DB, siteOptions);
+      await syncShieldSettings(env, savedSite, siteOptions);
       // 保存设置后非致命补列：确保 servers 表的告警相关列存在，避免启用月流量阈值后
       // 告警状态因缺列无法持久化而重复发送通知。设置已保存成功，补列失败不回滚、不报错。
       try {

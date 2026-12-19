@@ -1,3 +1,4 @@
+import { isolateShield, pausedResponse, shieldConfig } from '../services/surgeShield.js';
 import { isTurnstileVerified } from '../utils/turnstileTicket.js';
 import { readBoundedJson } from '../utils/requestBody.js';
 import { constantTimeSecretMatch } from '../services/harnessStorage.js';
@@ -373,7 +374,7 @@ function isWebSocketUpgradeRequest(request) {
   return !!upgradeHeader && upgradeHeader.toLowerCase() === 'websocket';
 }
 
-async function forwardWebSocketUpgrade(request, env, internalPath, logPrefix, admin = false, timeoutMinutes = 0) {
+async function forwardWebSocketUpgrade(request, env, internalPath, logPrefix, admin = false, timeoutMinutes = 0, viewer = null) {
   if (!env || !env.METRICS_BROADCASTER) {
     return new Response(JSON.stringify({ error: 'WebSocket not enabled', code: 503 }), {
       status: 503,
@@ -399,6 +400,8 @@ async function forwardWebSocketUpgrade(request, env, internalPath, logPrefix, ad
       headers.set('Sec-WebSocket-Protocol', 'cfsm-v1');
     }
     headers.set('X-CFSM-View', admin ? 'admin' : 'public');
+    headers.set('X-CFSM-Authenticated', viewer?.authenticated ? '1' : '0');
+    headers.set('X-CFSM-Shield-Config', JSON.stringify(viewer?.cfg || null));
     if (request.cf?.country && !headers.get('cf-ipcountry')) {
       headers.set('cf-ipcountry', request.cf.country);
     }
@@ -417,12 +420,12 @@ async function forwardWebSocketUpgrade(request, env, internalPath, logPrefix, ad
   }
 }
 
-export async function handleWebSocketUpgrade(request, env) {
-  if (!isWebSocketUpgradeRequest(request)) return new Response(null, { status: 426 });
+export async function handleWebSocketUpgrade(request, env, access = {}) {
+  if (!access.shield && !isWebSocketUpgradeRequest(request)) return new Response(null, { status: 426 });
   const settings = await loadSiteSettings(env.DB);
   // 私有站点的实时订阅：登录态或第三方 App 口令任一通过即可。
-  const admin = await checkWebSocketAuth(request, env, settings);
-  const appAccess = hasAppPasswordAccess(request, settings);
+  const admin = access.admin ?? await checkWebSocketAuth(request, env, settings);
+  const appAccess = access.authenticated || hasAppPasswordAccess(request, settings);
   if (settings.turnstile_enabled === 'true' && !admin && !appAccess && !await isTurnstileVerified(request, env, settings)) {
     return new Response(null, { status: 403, headers: { 'Cache-Control': 'private, no-store' } });
   }
@@ -434,7 +437,18 @@ export async function handleWebSocketUpgrade(request, env) {
     });
   }
 
-  const response = await forwardWebSocketUpgrade(request, env, '/ws', '[ws]', admin, settings.frontend_ws_timeout_minutes);
+  if (access.shield) return pausedResponse(access.shield);
+  const response = await forwardWebSocketUpgrade(request, env, '/ws', '[ws]', admin, settings.frontend_ws_timeout_minutes,
+    { authenticated: admin || appAccess, cfg: shieldConfig(settings) });
+  const local = isolateShield(env);
+  const state = response.headers?.get('X-CFSM-Shield-State');
+  if (state) local.observe(JSON.parse(state));
+  if (response.status === 503) {
+    const { shield } = await response.clone().json().catch(() => ({}));
+    if (shield?.active && shield.mode !== 'always_static') local.observe({
+      shieldActiveUntil: Date.now() + shield.retryAfterSec * 1000, triggerReason: shield.reason, triggeredAt: Date.now(), manual: shield.reason === 'manual'
+    });
+  }
   if (response?.status === 101) {
     markFrontendRealtimeActive();
   }
