@@ -134,8 +134,8 @@ https://panel.example.com/mcp
 ### 方式二：本地 CLI 快速部署
 
 ```bash
-git clone https://github.com/tanpengsccd/CF-Server-Monitor.git
-cd CF-Server-Monitor
+git clone https://github.com/tanpengsccd/CFSMX.git
+cd CFSMX
 npm ci
 
 # 首次创建 D1 数据库（将返回的 database_id 填入 wrangler.toml 或使用 CI 部署）
@@ -174,7 +174,7 @@ npm run deploy
 
 | 仓库 | 定位与职责 |
 | :--- | :--- |
-| [**CFSMX**（`CF-Server-Monitor`）](https://github.com/tanpengsccd/CF-Server-Monitor) | 本仓库 · 基于上游 CFSM 扩展的全功能云原生 VPS 监控与运维底座（Web 面板 + REST API v1 + MCP / OAuth 2.1 + DDNS & CMDB） |
+| [**CFSMX**](https://github.com/tanpengsccd/CFSMX) | 本仓库 · 基于上游 CFSM 扩展的全功能云原生 VPS 监控与运维底座（Web 面板 + REST API v1 + MCP / OAuth 2.1 + DDNS & CMDB） |
 | [**cfsm-utools-plugin**](https://github.com/tanpengsccd/cfsm-utools-plugin) | uTools 桌面速查与管理插件套件（`sm` / `vps` 秒搜、一键 SSH、安全编辑与 10 秒防误删） |
 | [**cf-server-monitor-theme-emerald-light**](https://github.com/tanpengsccd/cf-server-monitor-theme-emerald-light) | Gen-2 翡翠浅色 / 双态高颜值主题，开箱适配增强版面板与主题商店 |
 
