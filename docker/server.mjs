@@ -113,7 +113,6 @@ async function main() {
     compatibilityDate: '2024-12-01',
     compatibilityFlags: ['nodejs_compat'],
     resourcePersistencePath: dataDir,
-    kvNamespaces: ['REPORT_POLICY'],
     d1Databases: {
       DB: 'server-monitor-db'
     },
@@ -127,8 +126,7 @@ async function main() {
       directory: distDir,
       binding: 'ASSETS',
       routerConfig: {
-        has_user_worker: true,
-        invoke_user_worker_ahead_of_assets: true
+        has_user_worker: true
       }
     },
     bindings
@@ -215,7 +213,6 @@ async function main() {
 
   const enabledBindings = [
     'DB (D1 -> SQLite)',
-    'REPORT_POLICY (KV)',
     'METRICS_BROADCASTER (DO -> SQLite)',
     'ASSETS (./dist)',
     ...Object.keys(bindings).map((key) => `${key}=***`)
@@ -223,7 +220,7 @@ async function main() {
 
   console.log(`${LOG_PREFIX} 服务已就绪: http://${host}:${actualPort}`);
   console.log(`${LOG_PREFIX} Worker 入口: ${workerSource}`);
-  console.log(`${LOG_PREFIX} 持久化数据目录: ${dataDir} (d1/ + do/ + kv/)`);
+  console.log(`${LOG_PREFIX} 持久化数据目录: ${dataDir} (d1/ + do/)`);
   console.log(`${LOG_PREFIX} 已启用绑定: ${enabledBindings.join(', ')}`);
   console.log(`${LOG_PREFIX} Cron 定时巡检: ${disableCron ? '已通过 CFSMX_DISABLE_CRON 禁用' : '已启用 (*/1 * * * *, 0 * * * *)'}`);
 }

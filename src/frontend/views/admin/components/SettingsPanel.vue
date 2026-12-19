@@ -227,10 +227,10 @@
           <label><input type="checkbox" v-model="settings.agent_ws_require_handshake_auth" true-value="true" false-value="false"> 强制 WS 握手鉴权</label>
           <small>当前上游 Go 探针支持完整 URL，尚未发送 X-CFSM-Secret。确认所有 WS 探针升级前请保持握手鉴权关闭。</small>
           <ol>
-            <li>保存独立域名和随机路径，保留旧路径与公开域名上报。等待 KV 配置传播后再绑定域名。</li>
+            <li>保存独立域名和随机路径，保留旧路径与公开域名上报。策略存入 D1 并由各节点缓存（最长 120 秒），保存后等待约 2 分钟生效再绑定域名。</li>
             <li>配置 Cloudflare 代理 DNS 和 Workers Route，复用 *.example.com 通配符证书，避免 Custom Domain 单独签发证书时在 CT 日志公开主机名。验证根路径返回 404。</li>
             <li>复制新的安装命令，先迁移一台，再按原实例名逐台更新，核对最后上报时间与协议。</li>
-            <li>全部正常后再限制域名、关闭旧路径。回滚时先恢复兼容开关，等待传播后切回旧地址。</li>
+            <li>全部正常后再限制域名、关闭旧路径。回滚时先恢复兼容开关，等待缓存刷新（约 2 分钟）后再切回旧地址。</li>
           </ol>
         </fieldset>
 

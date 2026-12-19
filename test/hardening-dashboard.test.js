@@ -8,10 +8,27 @@ import { METRICS_HISTORY_CACHE_MAX_ENTRIES } from '../src/utils/config.js';
 const panel = 'https://panel.example.com';
 const request = path => new Request(panel + path);
 
-test('unknown pages and API routes return lightweight 404s without dispatching to D1, DO or assets', async () => {
+test('unknown pages and API routes return lightweight 404s without extra D1, DO or asset work on a warm isolate', async () => {
+  clearAllCaches();
+  let settingsReads = 0;
   const env = {
     API_SECRET: crypto.randomUUID(),
-    get DB() { assert.fail('D1'); },
+    DB: {
+      prepare(sql) {
+        return {
+          bind() { return this; },
+          async first() {
+            assert.match(sql, /settings/);
+            settingsReads++;
+            return { value: JSON.stringify({ jwt_secret: '2'.repeat(64) }) };
+          },
+          async all() {
+            assert.match(sql, /settings/);
+            return { results: [] };
+          }
+        };
+      }
+    },
     get METRICS_BROADCASTER() { assert.fail('DO'); },
     get ASSETS() { assert.fail('ASSETS'); }
   };
@@ -26,6 +43,8 @@ test('unknown pages and API routes return lightweight 404s without dispatching t
     }
   }
   assert.equal((await worker.fetch(request('/api/ws'), env, {})).status, 426);
+  assert.equal(settingsReads, 1);
+  clearAllCaches();
 });
 
 test('concurrent list and detail share DO reads, list misses never hit D1 and short cache expires', async t => {

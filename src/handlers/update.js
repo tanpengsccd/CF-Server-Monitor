@@ -422,11 +422,11 @@ export async function handleWebSocketUpgrade(request, env) {
   const settings = await loadSiteSettings(env.DB);
   // 私有站点的实时订阅：登录态或第三方 App 口令任一通过即可。
   const admin = await checkWebSocketAuth(request, env, settings);
-  if (settings.turnstile_enabled === 'true' && !admin && !await isTurnstileVerified(request, env, settings)) {
+  const appAccess = hasAppPasswordAccess(request, settings);
+  if (settings.turnstile_enabled === 'true' && !admin && !appAccess && !await isTurnstileVerified(request, env, settings)) {
     return new Response(null, { status: 403, headers: { 'Cache-Control': 'private, no-store' } });
   }
-  const authorized = settings?.is_public === 'true' || admin
-    || hasAppPasswordAccess(request, settings);
+  const authorized = settings?.is_public === 'true' || admin || appAccess;
   if (!authorized) {
     return new Response(JSON.stringify({ error: 'Unauthorized', code: 401 }), {
       status: 401,

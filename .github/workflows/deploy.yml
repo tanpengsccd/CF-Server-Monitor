@@ -66,10 +66,6 @@ jobs:
           [assets]
           directory = "./dist"
           binding = "ASSETS"
-          run_worker_first = true
-
-          [[kv_namespaces]]
-          binding = "REPORT_POLICY"
 
           [[d1_databases]]
           binding = "DB"

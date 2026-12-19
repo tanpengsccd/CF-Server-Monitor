@@ -17,7 +17,9 @@ export const APPEARANCE_FIELDS = ['site_title', 'custom_bg', 'custom_bg_mobile',
 export const BUILTIN_ADMIN_THEMES = ['builtin'];
 export const ADMIN_THEME_FOLLOW = 'follow';
 
-export const SITE_FIELDS = ['auto_discovery', 'is_public', 'show_price', 'show_expire', 'show_tf', 'show_three_net_details', 'wss_report_enabled', 'wss_report_hours', 'frontend_ws_timeout_minutes', 'long_history_points', 'tg_notify', 'tg_bot_token', 'tg_chat_id', 'notification_timezone', 'notification_language', 'expire_notification_time', 'notification_webhook_enabled', 'notification_webhook_url', 'notification_webhook_method', 'notification_webhook_format', 'notification_webhook_headers', 'notification_webhook_body', 'notification_template', 'turnstile_enabled', 'turnstile_login_enabled', 'turnstile_site_key', 'turnstile_secret_key', 'jwt_secret', 'username', 'password', 'cloudflare_account_id', 'cloudflare_token', 'cf_dns_enabled', 'cf_dns_token', 'cf_dns_reuse_cf_token', 'cf_dns_zone_id', 'cf_dns_notify', 'custom_ct', 'custom_cu', 'custom_cm', 'custom_bd', 'node_1', 'node_2', 'node_3', 'node_4', 'custom_ct_name', 'custom_cu_name', 'custom_cm_name', 'custom_bd_name', 'node_1_name', 'node_2_name', 'node_3_name', 'node_4_name', 'expire_reminder', 'resource_alert_rules', 'traffic_alert_threshold', 'theme_url', 'servers_optimized', 'ua', 'app_password'];
+export const REPORT_FIELDS = Object.freeze(Object.keys(REPORT_DEFAULTS));
+
+export const SITE_FIELDS = ['auto_discovery', 'is_public', 'show_price', 'show_expire', 'show_tf', 'show_three_net_details', 'wss_report_enabled', 'wss_report_hours', 'frontend_ws_timeout_minutes', 'long_history_points', 'tg_notify', 'tg_bot_token', 'tg_chat_id', 'notification_timezone', 'notification_language', 'expire_notification_time', 'notification_webhook_enabled', 'notification_webhook_url', 'notification_webhook_method', 'notification_webhook_format', 'notification_webhook_headers', 'notification_webhook_body', 'notification_template', 'turnstile_enabled', 'turnstile_login_enabled', 'turnstile_site_key', 'turnstile_secret_key', 'jwt_secret', 'username', 'password', 'cloudflare_account_id', 'cloudflare_token', 'cf_dns_enabled', 'cf_dns_token', 'cf_dns_reuse_cf_token', 'cf_dns_zone_id', 'cf_dns_notify', 'custom_ct', 'custom_cu', 'custom_cm', 'custom_bd', 'node_1', 'node_2', 'node_3', 'node_4', 'custom_ct_name', 'custom_cu_name', 'custom_cm_name', 'custom_bd_name', 'node_1_name', 'node_2_name', 'node_3_name', 'node_4_name', 'expire_reminder', 'resource_alert_rules', 'traffic_alert_threshold', 'theme_url', 'servers_optimized', 'ua', 'app_password', ...REPORT_FIELDS];
 
 // 导出/导入服务器时一并迁移站点与外观设置。以下字段与当前部署的环境强绑定，
 // 直接覆盖会让目标站点无法登录、探针失联或告警错位，因此既不导出也不导入：
@@ -45,7 +47,8 @@ export const SETTINGS_EXCLUDED_FIELDS = [
   'csp_api',
   'csp_frame_ancestors',
   'csp_admin_frame_ancestors',
-  'servers_optimized'
+  'servers_optimized',
+  ...REPORT_FIELDS
 ];
 
 export const IMPORTABLE_SITE_FIELDS = SITE_FIELDS.filter((field) => !SETTINGS_EXCLUDED_FIELDS.includes(field));
@@ -112,6 +115,8 @@ const RESOURCE_ALERT_CONNECTION_THRESHOLD_MAX = 10000000;
 const BYTES_PER_MEGABIT = 1000 * 1000 / 8;
 let cachedSiteSettings = null;
 let siteSettingsCacheExpiry = 0;
+let siteSettingsInFlight = null;
+let siteSettingsCacheGeneration = 0;
 let cachedAppearanceOptions = null;
 let appearanceOptionsCacheExpiry = 0;
 
@@ -188,7 +193,8 @@ const defaults = {
   theme_url: '',
   servers_optimized: 'false',
   ua: DEFAULT_USER_AGENT,
-  app_password: ''
+  app_password: '',
+  ...REPORT_DEFAULTS
 };
 
 export function normalizeLongHistoryPoints(value) {
@@ -756,7 +762,27 @@ export function isWssReportEnabled(settings = {}, now = Date.now()) {
 // 这些字段是在旧版「逐 key 存 settings」方案废弃之后才加入的，库里不可能存在对应的旧行，
 // 因此缺失时直接回退默认值即可。把它们排除在 hasMissingFields 之外，避免老部署每次
 // 刷新设置缓存都多做一次 SELECT * FROM settings 的兼容查询。
-const LEGACY_FALLBACK_EXEMPT_FIELDS = new Set(['ua', 'app_password']);
+const LEGACY_FALLBACK_EXEMPT_FIELDS = new Set(['ua', 'app_password', ...REPORT_FIELDS]);
+
+function normalizeStoredReportFields(target) {
+  for (const key of ['agent_report_host', 'agent_report_path']) {
+    try {
+      const normalized = normalizeReportSettings({ [key]: target[key] ?? REPORT_DEFAULTS[key] });
+      target[key] = normalized[key] ?? REPORT_DEFAULTS[key];
+    } catch (_) {
+      target[key] = REPORT_DEFAULTS[key];
+    }
+  }
+  target.agent_report_host_only = normalizeBooleanSetting(target.agent_report_host_only, REPORT_DEFAULTS.agent_report_host_only);
+  target.agent_report_host_block_web = normalizeBooleanSetting(target.agent_report_host_block_web, REPORT_DEFAULTS.agent_report_host_block_web);
+  target.agent_allow_legacy_update = normalizeBooleanSetting(target.agent_allow_legacy_update, REPORT_DEFAULTS.agent_allow_legacy_update);
+  target.agent_ws_require_handshake_auth = normalizeBooleanSetting(target.agent_ws_require_handshake_auth, REPORT_DEFAULTS.agent_ws_require_handshake_auth);
+}
+
+function isMissingSettingsTableError(error) {
+  const message = error && error.message ? error.message : String(error || '');
+  return /no such table:?\s*(?:main\.)?settings\b/i.test(message);
+}
 
 function hasMissingFields(source, fields) {
   if (!source || typeof source !== 'object') return true;
@@ -814,15 +840,7 @@ async function ensurePersistedJwtSecret(db, result, siteOptions) {
   return saveJwtSecretIfMissing(db, secret);
 }
 
-export async function loadSiteSettings(db, options = {}) {
-  const forceRefresh = options === true || Boolean(options && options.forceRefresh);
-  const now = Date.now();
-  if (!forceRefresh && cachedSiteSettings && now < siteSettingsCacheExpiry) {
-    debug('Settings缓存命中');
-    return cachedSiteSettings;
-  }
-  debug('Settings缓存更新');
-
+async function fetchSiteSettingsFromDb(db, { skipJwtPersist = false } = {}) {
   const result = { ...defaults };
   let siteOptions = null;
 
@@ -842,8 +860,10 @@ export async function loadSiteSettings(db, options = {}) {
     }
     copyFields(result, siteOptions, SITE_FIELDS);
 
-    if (!isValidJwtSecret(siteOptions?.jwt_secret) || !isValidJwtSecret(result.jwt_secret)) {
+    let hasPersistedJwt = isValidJwtSecret(siteOptions?.jwt_secret) && isValidJwtSecret(result.jwt_secret);
+    if (!hasPersistedJwt && !skipJwtPersist) {
       result.jwt_secret = await ensurePersistedJwtSecret(db, result, siteOptions);
+      hasPersistedJwt = isValidJwtSecret(result.jwt_secret);
     }
     result.tg_notify = normalizeTgNotify(result.tg_notify);
     result.expire_reminder = normalizeExpireReminder(result.expire_reminder);
@@ -871,24 +891,84 @@ export async function loadSiteSettings(db, options = {}) {
     result.cf_dns_notify = normalizeBooleanSetting(result.cf_dns_notify, defaults.cf_dns_notify);
     result.cf_dns_token = String(result.cf_dns_token ?? '').trim();
     result.cf_dns_zone_id = String(result.cf_dns_zone_id ?? '').trim();
-  } catch (e) {
-    console.error('加载站点设置失败:', e);
-    if (cachedSiteSettings) {
-      // 保留上次配置，避免 D1 抖动把通知等设置重置为默认值。
-      // 沿用 120s 刷新间隔，防止缓存过期后每次请求都重试 D1；强制刷新仍可提前恢复。
-      siteSettingsCacheExpiry = now + SITE_SETTINGS_CACHE_TTL_MS;
-      return cachedSiteSettings;
+    normalizeStoredReportFields(result);
+    return { ok: true, value: result, cacheable: hasPersistedJwt || !skipJwtPersist };
+  } catch (error) {
+    const missingTable = isMissingSettingsTableError(error);
+    if (!missingTable) {
+      console.error('加载站点设置失败:', error);
     }
+    return { ok: false, error, missingTable };
+  }
+}
+
+export async function loadSiteSettings(db, options = {}) {
+  const forceRefresh = options === true || Boolean(options && options.forceRefresh);
+  const throwOnColdFailure = Boolean(options && typeof options === 'object' && options.throwOnColdFailure);
+  const skipJwtPersist = Boolean(options && typeof options === 'object' && options.skipJwtPersist);
+  const now = Date.now();
+  if (!forceRefresh && cachedSiteSettings && now < siteSettingsCacheExpiry) {
+    debug('Settings缓存命中');
+    return cachedSiteSettings;
+  }
+  debug('Settings缓存更新');
+
+  const generation = siteSettingsCacheGeneration;
+  const canShareFlight = !forceRefresh && !skipJwtPersist;
+  let flight = !forceRefresh ? siteSettingsInFlight : null;
+  if (!flight || (!skipJwtPersist && flight.skipJwtPersist)) {
+    const run = fetchSiteSettingsFromDb(db, { skipJwtPersist }).finally(() => {
+      if (siteSettingsInFlight === run) {
+        siteSettingsInFlight = null;
+      }
+    });
+    run.skipJwtPersist = skipJwtPersist;
+    if (!forceRefresh && (canShareFlight || !siteSettingsInFlight)) {
+      siteSettingsInFlight = run;
+    }
+    flight = run;
   }
 
-  cachedSiteSettings = result;
-  siteSettingsCacheExpiry = now + SITE_SETTINGS_CACHE_TTL_MS;
-  return result;
+  const outcome = await flight;
+  const completedAt = Date.now();
+  if (outcome.ok) {
+    if (generation === siteSettingsCacheGeneration && outcome.cacheable) {
+      cachedSiteSettings = outcome.value;
+      siteSettingsCacheExpiry = completedAt + SITE_SETTINGS_CACHE_TTL_MS;
+    }
+    return outcome.value;
+  }
+
+  if (cachedSiteSettings) {
+    // 保留上次配置，避免 D1 抖动把通知与隔离策略重置为默认值。
+    // 沿用 120s 刷新间隔，防止缓存过期后每次请求都重试 D1；强制刷新仍可提前恢复。
+    if (generation === siteSettingsCacheGeneration) {
+      siteSettingsCacheExpiry = completedAt + SITE_SETTINGS_CACHE_TTL_MS;
+    }
+    return cachedSiteSettings;
+  }
+
+  if (outcome.missingTable) {
+    return { ...defaults };
+  }
+
+  if (throwOnColdFailure) {
+    throw outcome.error;
+  }
+
+  const fallback = { ...defaults };
+  if (generation === siteSettingsCacheGeneration) {
+    cachedSiteSettings = fallback;
+    siteSettingsCacheExpiry = completedAt + SITE_SETTINGS_CACHE_TTL_MS;
+  }
+  return fallback;
 }
 
 export function clearSiteSettingsCache() {
   cachedSiteSettings = null;
   siteSettingsCacheExpiry = 0;
+  siteSettingsInFlight = null;
+  siteSettingsCacheGeneration += 1;
 }
 
 // 外观设置的公共归一化。只处理实际存在的字段：老库可能还靠 legacy 单键存这几项，
@@ -1010,7 +1090,12 @@ export async function saveSiteOptions(db, updates) {
     ? await loadLegacySettings(db, SITE_FIELDS)
     : {};
   
-  const merged = { ...legacySiteOptions, ...existingSiteOptions, ...updates };
+  const definedUpdates = {};
+  for (const [key, value] of Object.entries(updates || {})) {
+    if (value !== undefined) definedUpdates[key] = value;
+  }
+
+  const merged = { ...legacySiteOptions, ...existingSiteOptions, ...definedUpdates };
   const siteOptions = {};
   for (const field of SITE_FIELDS) {
     if (field in merged) siteOptions[field] = merged[field];
@@ -1041,6 +1126,7 @@ export async function saveSiteOptions(db, updates) {
   siteOptions.cf_dns_notify = normalizeBooleanSetting(siteOptions.cf_dns_notify, defaults.cf_dns_notify);
   siteOptions.cf_dns_token = String(siteOptions.cf_dns_token ?? '').trim();
   siteOptions.cf_dns_zone_id = String(siteOptions.cf_dns_zone_id ?? '').trim();
+  normalizeStoredReportFields(siteOptions);
   
   await db.prepare(
     'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
@@ -1073,33 +1159,17 @@ export function debug(...args) {
   }
 }
 
-// Routing precedes D1, DO, asset and CORS dispatch, even on a cold isolate.
-// Keep one authoritative KV record separate from portable D1 site settings.
-const reportPolicies = new WeakMap();
-const POLICY_KEY = 'report-policy-v1';
-const POLICY_TTL = 30_000;
-
+// Routing policy is persisted in D1 settings (site_options) and served from the
+// isolate site-settings cache (120s TTL + singleflight, invalidated on save).
 export async function loadReportSettings(env) {
-  const kv = env.REPORT_POLICY;
-  if (!kv) return REPORT_DEFAULTS;
-  const cached = reportPolicies.get(kv);
-  if (cached && cached.expires > Date.now()) return cached.value;
-  if (cached?.loading) return cached.loading;
-  const entry = {};
-  entry.loading = kv.get(POLICY_KEY, { type: 'json', cacheTtl: 30 }).then(raw => {
-    entry.value = { ...REPORT_DEFAULTS, ...normalizeReportSettings(raw ?? {}) };
-    entry.expires = Date.now() + POLICY_TTL;
-    return entry.value;
-  }).finally(() => { delete entry.loading; });
-  reportPolicies.set(kv, entry);
-  return entry.loading;
-}
-
-export async function saveReportSettings(env, changes) {
-  const previous = await loadReportSettings(env);
-  if (!Object.entries(changes).some(([key, value]) => previous[key] !== value)) return;
-  if (!env.REPORT_POLICY) throw new Error('Missing REPORT_POLICY binding');
-  const value = { ...previous, ...changes };
-  await env.REPORT_POLICY.put(POLICY_KEY, JSON.stringify(value));
-  reportPolicies.set(env.REPORT_POLICY, { value, expires: Date.now() + POLICY_TTL });
+  if (!env?.DB) return REPORT_DEFAULTS;
+  const settings = await loadSiteSettings(env.DB, { throwOnColdFailure: true, skipJwtPersist: true });
+  return {
+    agent_report_host: settings.agent_report_host,
+    agent_report_path: settings.agent_report_path,
+    agent_report_host_only: settings.agent_report_host_only,
+    agent_report_host_block_web: settings.agent_report_host_block_web,
+    agent_allow_legacy_update: settings.agent_allow_legacy_update,
+    agent_ws_require_handshake_auth: settings.agent_ws_require_handshake_auth
+  };
 }

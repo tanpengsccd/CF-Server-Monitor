@@ -6,6 +6,7 @@ import { handleAdminAPI } from '../src/handlers/admin.js';
 import { generateToken } from '../src/middleware/auth.js';
 import { buildReportUrl, generateReportPath, matchAgentReportRoute, normalizeReportSettings, REPORT_DEFAULTS } from '../src/shared/agentReport.js';
 import { buildAutoDiscoveryInstallCommand, buildCustomInstallCommand } from '../src/frontend/utils/install-command.js';
+import { clearSiteSettingsCache, loadSiteSettings } from '../src/utils/settings.js';
 
 const panel = 'https://panel.example.com';
 const ingest = 'https://ingest.example.com';
@@ -54,11 +55,35 @@ test('installer stays on the panel and each transport uses the full endpoint', (
   }
 });
 
-test('isolation precedes all assets, CORS, D1 and DO, including streaming and WS guards', async () => {
+test('isolation precedes assets, CORS, and DO with warm D1 settings cache, including streaming and WS guards', async () => {
+  clearSiteSettingsCache();
+  let settingsReads = 0;
+  const jwtSecret = '0'.repeat(64);
+  const storedSiteOptions = JSON.stringify({
+    jwt_secret: jwtSecret,
+    ...policy,
+    agent_report_host_only: 'true',
+    agent_allow_legacy_update: 'false',
+    agent_ws_require_handshake_auth: 'true'
+  });
   const env = {
     API_SECRET: crypto.randomUUID(),
-    REPORT_POLICY: { get: async () => ({ ...policy, agent_report_host_only: 'true', agent_allow_legacy_update: 'false', agent_ws_require_handshake_auth: 'true' }) },
-    get DB() { assert.fail('D1'); },
+    DB: {
+      prepare(sql) {
+        return {
+          bind() { return this; },
+          async first() {
+            assert.match(sql, /settings/);
+            settingsReads++;
+            return { value: storedSiteOptions };
+          },
+          async all() {
+            assert.match(sql, /settings/);
+            return { results: [] };
+          }
+        };
+      }
+    },
     get METRICS_BROADCASTER() { assert.fail('DO'); },
     get ASSETS() { assert.fail('assets'); }
   };
@@ -78,37 +103,68 @@ test('isolation precedes all assets, CORS, D1 and DO, including streaming and WS
   assert.equal((await call(endpoint, { method: 'POST', body, duplex: 'half' })).status, 413);
   assert.equal((await call(endpoint, { method: 'POST', body: '{}' })).status, 401);
   assert.equal((await call(panel + '/__do/health')).status, 401);
+  // Warm isolate cache serves all routing checks with only one initial D1 read.
+  assert.equal(settingsReads, 1);
+  clearSiteSettingsCache();
 });
 
-test('routing policy reads are shared and a KV error never falls through to panel assets', async t => {
+test('routing policy D1 reads use singleflight, fail closed on cold D1 error, and keep cached isolation on warm D1 error', async t => {
+  clearSiteSettingsCache();
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  t.mock.method(console, 'error', () => {});
   let reads = 0;
+  let failNext = false;
+  const storedSiteOptions = JSON.stringify({ jwt_secret: '1'.repeat(64), ...policy });
   const env = {
     API_SECRET: crypto.randomUUID(),
-    REPORT_POLICY: {
-      async get() {
-        if (++reads === 2) throw new Error('unavailable');
-        return policy;
+    DB: {
+      prepare(sql) {
+        return {
+          bind() { return this; },
+          async first() {
+            assert.match(sql, /settings/);
+            reads++;
+            if (failNext) throw new Error('d1 unavailable');
+            return { value: storedSiteOptions };
+          },
+          async all() { return { results: [] }; }
+        };
       }
     },
     get ASSETS() { assert.fail('assets'); },
-    get DB() { assert.fail('D1'); }
+    get METRICS_BROADCASTER() { assert.fail('DO'); }
   };
-  const get = () => worker.fetch(new Request(ingest + '/favicon.ico'), env, {});
+  const get = () => worker.fetch(new Request(ingest + '/admin'), env, {});
   const burst = await Promise.all(Array.from({ length: 20 }, get));
   assert.ok(burst.every(response => response.status === 404));
   assert.equal(reads, 1);
-  t.mock.timers.tick(30_001);
+
+  // Warm isolate retains last known isolation policy when D1 transiently fails after TTL.
+  t.mock.timers.tick(120_001);
+  failNext = true;
+  assert.equal((await get()).status, 404);
+  assert.equal(reads, 2);
+
+  // Cold isolate with D1 outage fails closed (empty 503) instead of exposing panel routes.
+  clearSiteSettingsCache();
   const failed = await get();
   assert.equal(failed.status, 503);
   assert.equal(await failed.text(), '');
-  assert.equal((await get()).status, 404);
   assert.equal(reads, 3);
+
+  failNext = false;
+  assert.equal((await get()).status, 404);
+  assert.equal(reads, 4);
+  clearSiteSettingsCache();
 });
 
-test('REST and MCP share the routing policy while public endpoints and masked reads omit secrets', async t => {
-  const mf = new Miniflare({ modules: true, script: 'export default {}', d1Databases: ['DB'], kvNamespaces: ['REPORT_POLICY'] });
-  t.after(() => mf.dispose());
+test('REST and MCP share D1 routing policy without any KV binding while public endpoints and masked reads omit secrets', async t => {
+  clearSiteSettingsCache();
+  const mf = new Miniflare({ modules: true, script: 'export default {}', d1Databases: ['DB'] });
+  t.after(async () => {
+    clearSiteSettingsCache();
+    await mf.dispose();
+  });
   const env = { ...await mf.getBindings(), API_SECRET: crypto.randomUUID(), MCP_API_KEY: crypto.randomUUID() };
   const call = (path, method = 'GET', body) => worker.fetch(new Request(panel + path, {
     method, headers: { 'X-API-Key': env.MCP_API_KEY }, body: JSON.stringify(body)
@@ -128,7 +184,7 @@ test('REST and MCP share the routing policy while public endpoints and masked re
   const getTheme = t.mock.method(globalThis, 'fetch', async () => Response.json({ themes: [] }));
   await assertPrivate(await call('/theme'));
   getTheme.mock.restore();
-  for (const path of [settings, settings + '?include_secrets=false', '/api/config', '/api/v1/openapi.json']) await assertPrivate(await call(path));
+  for (const path of [settings, settings + '?include_secrets=false', '/api/config', '/api/v1/openapi.json', '/api/v1/backup/export']) await assertPrivate(await call(path));
   await assertPrivate(await call('/mcp', 'POST', {
     jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'cfsm_get_settings', arguments: {} }
   }));
@@ -140,6 +196,10 @@ test('REST and MCP share the routing policy while public endpoints and masked re
   assert.ok((await (await mcpCommand(true)).text()).includes(endpoint));
   const full = (await (await call(settings + '?include_secrets=true')).json()).data.settings;
   assert.deepEqual(normalizeReportSettings(full), { ...REPORT_DEFAULTS, ...policy });
+  // Unrelated PATCH via REST API must also preserve saved report policy fields.
+  assert.equal((await call(settings, 'PATCH', { site_title: 'API Patch', is_public: 'false' })).status, 200);
+  const afterApiPatch = (await (await call(settings + '?include_secrets=true')).json()).data.settings;
+  assert.deepEqual(normalizeReportSettings(afterApiPatch), { ...REPORT_DEFAULTS, ...policy });
   assert.equal((await worker.fetch(new Request(ingest + '/'), env, {})).status, 404);
   const upgrades = [];
   env.METRICS_BROADCASTER = { idFromName() {}, get: () => ({ fetch: async r => { upgrades.push(r.url); return { status: 101 }; } }) };
@@ -148,4 +208,67 @@ test('REST and MCP share the routing policy while public endpoints and masked re
     assert.equal(result.status, 101);
   }
   assert.deepEqual(upgrades, Array(3).fill('http://internal/update'));
+});
+
+test('external theme partial save_settings without report fields preserves saved ingest policy in D1', async t => {
+  clearSiteSettingsCache();
+  const mf = new Miniflare({ modules: true, script: 'export default {}', d1Databases: ['DB'] });
+  t.after(async () => {
+    clearSiteSettingsCache();
+    await mf.dispose();
+  });
+  const env = { ...await mf.getBindings(), API_SECRET: crypto.randomUUID() };
+  await env.DB.prepare('CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)').run();
+  const initialSys = await loadSiteSettings(env.DB);
+  const sys = { ...initialSys, password: 'configured-hash-placeholder' };
+  const token = await generateToken(env, sys);
+  const adminCall = payload => handleAdminAPI(new Request(panel + '/admin/api', {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  }), env, sys, null, { waitUntil() {} });
+
+  const fullPolicy = {
+    agent_report_host: 'ingest.example.com',
+    agent_report_path: '/u/ExternalThemeKeepPath',
+    agent_report_host_only: 'true',
+    agent_report_host_block_web: 'true',
+    agent_allow_legacy_update: 'false',
+    agent_ws_require_handshake_auth: 'true'
+  };
+  const savePolicyRes = await adminCall({
+    action: 'save_settings',
+    settings: { ...fullPolicy, site_title: 'Before External Save' }
+  });
+  assert.equal(savePolicyRes.status, 200, await savePolicyRes.clone().text());
+
+  // Simulate an external theme (e.g. emerald-light) saving unrelated site settings without the 6 report fields.
+  const externalThemeSaveRes = await adminCall({
+    action: 'save_settings',
+    settings: {
+      site_title: 'Updated By External Theme',
+      is_public: 'false',
+      custom_ct: 'ct.example.com'
+    }
+  });
+  assert.equal(externalThemeSaveRes.status, 200, await externalThemeSaveRes.clone().text());
+
+  clearSiteSettingsCache();
+  const persisted = await loadSiteSettings(env.DB);
+  assert.equal(persisted.is_public, 'false');
+  assert.equal(persisted.custom_ct, 'ct.example.com');
+  assert.deepEqual(normalizeReportSettings(persisted), fullPolicy);
+
+  // Explicit empty value still clears a report field when intentionally sent.
+  const explicitClearRes = await adminCall({
+    action: 'save_settings',
+    settings: { agent_report_path: '', agent_allow_legacy_update: 'true' }
+  });
+  assert.equal(explicitClearRes.status, 200);
+  clearSiteSettingsCache();
+  const afterClear = await loadSiteSettings(env.DB);
+  assert.equal(afterClear.agent_report_host, fullPolicy.agent_report_host);
+  assert.equal(afterClear.agent_report_path, '');
+  assert.equal(afterClear.agent_allow_legacy_update, 'true');
+  assert.equal(afterClear.agent_report_host_only, 'true');
 });

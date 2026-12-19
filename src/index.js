@@ -173,11 +173,6 @@ async function dispatch(request, env, ctx, url) {
       return response.status === 101 ? response : applyCors(response, request, corsAllowedOrigins);
     }
 
-    if ((method === 'GET' || method === 'HEAD') &&
-        /^\/(?:static\/|flags\/|os-icons\/|files\/|mikus\/|favicon\.(?:ico|png)$|manifest\.json$|(?:install(?:-alpine|-mac|-openwrt|-synology)?|uninstall|cf-server-monitor)\.(?:sh|ps1)$)/.test(path) && env.ASSETS) {
-      return env.ASSETS.fetch(request);
-    }
-
     if (method === 'OPTIONS') {
       if (isOAuthRoute(path) || path === '/mcp' || path === '/api/mcp') {
         return createMcpOAuthOptionsResponse(request);

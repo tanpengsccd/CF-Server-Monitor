@@ -1,7 +1,7 @@
 import { readBoundedJson } from '../utils/requestBody.js';
 import { reserveLogin } from '../utils/loginLimit.js';
-import { loadReportSettings, saveReportSettings } from '../utils/settings.js';
-import { normalizeReportSettings } from '../shared/agentReport.js';
+import { REPORT_DEFAULTS, normalizeReportSettings } from '../shared/agentReport.js';
+import { REPORT_FIELDS } from '../utils/settings.js';
 import { applyServerPatches, deleteServers, saveChangedOrder, ServiceError } from '../services/serverMutations.js';
 import { summarizeDurableObjectsUsage, DURABLE_OBJECTS_WEBSOCKET_MESSAGE_BILLING_RATIO } from '../utils/cfUsageClassifier.js';
 export { estimateDurableObjectsBillableRequests, summarizeDurableObjectsUsage } from '../utils/cfUsageClassifier.js';
@@ -526,7 +526,7 @@ async function handleGetSettingsAction({ env, sys, loadFullSettings }) {
   const fullSettings = loadFullSettings ? await loadFullSettings() : sys;
   return createSuccessResponse({
     success: true,
-    settings: sanitizeAdminSettings({ ...fullSettings, ...await loadReportSettings(env) }),
+    settings: sanitizeAdminSettings({ ...REPORT_DEFAULTS, ...fullSettings }),
     api_secret: env.API_SECRET
   });
 }
@@ -1199,6 +1199,7 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
 
       const siteOptions = {};
       for (const field of SITE_FIELDS) {
+        if (REPORT_FIELDS.includes(field)) continue;
         if (settings[field] !== undefined) {
           if (field === 'password') {
             if (settings[field] && settings[field].length > 0) {
@@ -1255,8 +1256,8 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
           }
         }
       }
+      Object.assign(siteOptions, report);
       await saveSiteOptions(env.DB, siteOptions);
-      await saveReportSettings(env, report);
       // 保存设置后非致命补列：确保 servers 表的告警相关列存在，避免启用月流量阈值后
       // 告警状态因缺列无法持久化而重复发送通知。设置已保存成功，补列失败不回滚、不报错。
       try {

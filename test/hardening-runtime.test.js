@@ -3,7 +3,7 @@ import test from 'node:test';
 import { Miniflare } from 'miniflare';
 import { buildWorkerBundle } from '../docker/build-worker.mjs';
 
-test('workerd routes assets through isolation and preserves both legacy and custom WS ingress', { timeout: 30_000 }, async t => {
+test('workerd isolates hidden-host worker routes on D1-only bindings while static assets bypass Worker', { timeout: 30_000 }, async t => {
   const key = crypto.randomUUID();
   const secret = crypto.randomUUID();
   const panel = 'https://panel.example.com';
@@ -12,10 +12,10 @@ test('workerd routes assets through isolation and preserves both legacy and cust
   const mf = new Miniflare({
     modules: true, script: (await buildWorkerBundle()).code, compatibilityDate: '2024-12-01',
     compatibilityFlags: ['nodejs_compat'], bindings: { API_SECRET: secret, MCP_API_KEY: key },
-    kvNamespaces: ['REPORT_POLICY'], d1Databases: ['DB'],
+    d1Databases: ['DB'],
     durableObjects: { METRICS_BROADCASTER: { className: 'MetricsBroadcaster', useSQLite: true } },
     assets: { directory: './public', binding: 'ASSETS', routerConfig: {
-      has_user_worker: true, invoke_user_worker_ahead_of_assets: true
+      has_user_worker: true
     } }
   });
   t.after(() => mf.dispose());
@@ -25,7 +25,10 @@ test('workerd routes assets through isolation and preserves both legacy and cust
   });
   const upgrade = (url, headers = {}) => mf.dispatchFetch(url, { headers: { Upgrade: 'websocket', ...headers } });
   assert.equal((await get('/api/config')).status, 200);
+  // Public static assets are served directly by Static Assets without invoking the Worker.
   assert.equal((await get('/favicon.ico')).status, 200);
+  assert.equal((await get('/flags/ad.svg')).status, 200);
+  assert.equal((await get('/install-agent.sh')).status, 200);
   const db = await mf.getD1Database('DB');
   const nodes = Array.from({ length: 32 }, () => crypto.randomUUID());
   await db.batch(nodes.map((id, index) => db.prepare('INSERT INTO servers (id, history_partition_id) VALUES (?, ?)').bind(id, index + 1)));
@@ -34,7 +37,8 @@ test('workerd routes assets through isolation and preserves both legacy and cust
     assert.equal((await get('/update', { method: 'POST', body: report(id) })).status, 200);
   }
   assert.equal((await save(policy)).status, 200);
-  for (const path of ['/', '/api/config', '/admin', '/favicon.ico', '/install-agent.sh', '/flags/ad.svg']) {
+  // All Worker-routed pages, APIs, and 404 paths on the hidden host return an empty 404.
+  for (const path of ['/', '/admin', '/api/config', '/api/servers', '/api/ws', '/mcp', '/oauth/authorize', '/theme', '/assets/index.js', '/nonexistent-route']) {
     const hidden = await mf.dispatchFetch(ingest + path);
     assert.equal(hidden.status, 404, path);
     assert.equal(await hidden.text(), '');

@@ -1,4 +1,3 @@
-import { loadReportSettings, saveReportSettings } from '../utils/settings.js';
 import { normalizeReportSettings, buildReportUrl } from '../shared/agentReport.js';
 // Shared Asset & Operations Service Layer for /api/v1/* and /mcp
 //
@@ -42,6 +41,7 @@ import {
   APPEARANCE_FIELDS,
   IMPORTABLE_APPEARANCE_FIELDS,
   IMPORTABLE_SITE_FIELDS,
+  REPORT_FIELDS,
   SITE_FIELDS,
   isValidThemeOptions,
   hasWssScheduleChange,
@@ -1534,7 +1534,7 @@ export async function generateProbeCommandForHarness(env, principal, options = {
   if (mode === 'auto_discovery') {
     const command = buildAutoDiscoveryInstallCommand({
       host,
-      reportUrl: buildReportUrl(host, await loadReportSettings(env)),
+      reportUrl: buildReportUrl(host, sys),
       targetOs: targetOs === 'docker' ? 'linux' : targetOs,
       installMode,
       ghProxy,
@@ -1582,7 +1582,7 @@ export async function generateProbeCommandForHarness(env, principal, options = {
 
   const command = buildCustomInstallCommand({
     host,
-    reportUrl: buildReportUrl(host, await loadReportSettings(env)),
+    reportUrl: buildReportUrl(host, sys),
     targetOs,
     installMode,
     ghProxy,
@@ -1632,7 +1632,6 @@ export async function getSettingsForHarness(env, principal, { includeSecrets = f
 
   const settings = {
     ...rest,
-    ...await loadReportSettings(env),
     password_configured: Boolean(String(password || '').trim())
   };
 
@@ -1827,6 +1826,7 @@ export async function patchSettingsForHarness(env, ctx, principal, patchInput = 
   // Site partial merge
   const siteUpdates = {};
   for (const field of SITE_FIELDS) {
+    if (REPORT_FIELDS.includes(field)) continue;
     if (patch[field] === undefined) continue;
     if (field === 'password') {
       if (patch.password && String(patch.password).length > 0) {
@@ -1879,7 +1879,9 @@ export async function patchSettingsForHarness(env, ctx, principal, patchInput = 
     }
   }
 
-  const updatedKeys = [...Object.keys(appearanceUpdates), ...Object.keys(siteUpdates), ...Object.keys(report)];
+  Object.assign(siteUpdates, report);
+
+  const updatedKeys = [...Object.keys(appearanceUpdates), ...Object.keys(siteUpdates)];
   if (updatedKeys.length === 0) {
     throw new ServiceError('empty_patch', 'No recognized settings fields provided', 400);
   }
@@ -1907,7 +1909,6 @@ export async function patchSettingsForHarness(env, ctx, principal, patchInput = 
     scheduleAgentReportModeChanged(env, ctx);
   }
 
-  await saveReportSettings(env, report);
   await auditMutation(env.DB, principal, {
     action: 'settings.patch',
     targetType: 'settings',
