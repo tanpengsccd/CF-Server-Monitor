@@ -1,6 +1,6 @@
 import { checkAuth, hasAppPasswordAccess, simpleAuthResponse } from '../middleware/auth.js';
 import { getDashboardLatencyHistory, getLatestMetrics, getLatestMetricsForAllServers } from '../database/schema.js';
-import { getAllServers, getServerDetail } from '../utils/cache.js';
+import { getAllServers, getDashboardServer, getLatestMetricsCache } from '../utils/cache.js';
 import { mergeMetricsIntoServer, coerceNumericMetricFields } from '../utils/metrics.js';
 import { normalizeBooleanSetting, normalizeDisplayMode, normalizeLongHistoryPoints } from '../utils/settings.js';
 import { createSuccessResponse, createBadRequestResponse, createNotFoundResponse } from '../utils/errors.js';
@@ -13,7 +13,8 @@ import { markFrontendRealtimeActive } from '../utils/realtimeBroadcastGate.js';
 import {
   DASHBOARD_LATENCY_WINDOW_HOURS,
   DASHBOARD_LATENCY_WINDOW_POINTS,
-  DASHBOARD_LATEST_REPORT_ID_CHUNK_SIZE
+  DASHBOARD_LATEST_REPORT_ID_CHUNK_SIZE,
+  LATEST_REPORT_CACHE_MAX_SERVERS
 } from '../utils/config.js';
 
 const PROBE_FIELDS = ['ct', 'cu', 'cm', 'bd', 'node_1', 'node_2', 'node_3', 'node_4'];
@@ -197,6 +198,43 @@ function mergeLatestReportUpdates(serverIds, durableUpdates, workerUpdates) {
     .filter(Boolean);
 }
 
+// Share overlapping list/detail reads, including short-lived negative results.
+// Only plain data crosses requests. Merge with the freshest local report below.
+const realtimeReads = new WeakMap();
+
+async function readRealtimeUpdates(env, ids) {
+  const binding = env.METRICS_BROADCASTER;
+  if (!binding) return [];
+  if (!realtimeReads.has(binding)) realtimeReads.set(binding, new Map());
+  const entries = realtimeReads.get(binding);
+  const now = Date.now();
+  const missing = [];
+  const requested = ids.map(id => {
+    const entry = entries.get(id);
+    if (entry && (entry.loading || entry.expires > now)) return entry;
+    const next = { id };
+    missing.push(next);
+    entries.delete(id);
+    entries.set(id, next);
+    if (entries.size > LATEST_REPORT_CACHE_MAX_SERVERS) entries.delete(entries.keys().next().value);
+    return next;
+  });
+  if (missing.length) {
+    const loading = getDurableRealtimeState(env, missing.map(entry => entry.id))
+      .then(({ latestReportUpdates }) => {
+        const updates = new Map(latestReportUpdates.map(update => [String(update.serverId), update]));
+        for (const entry of missing) {
+          entry.update = updates.get(entry.id);
+          entry.expires = Date.now() + 3000;
+          delete entry.loading;
+        }
+      });
+    for (const entry of missing) entry.loading = loading;
+  }
+  await Promise.all(new Set(requested.map(entry => entry.loading).filter(Boolean)));
+  return requested.map(entry => entry.update).filter(Boolean);
+}
+
 async function getRealtimeStateForServers(env, serverIds) {
   const normalizedServerIds = Array.from(new Set(
     (Array.isArray(serverIds) ? serverIds : [])
@@ -207,8 +245,7 @@ async function getRealtimeStateForServers(env, serverIds) {
     return { latestReportUpdates: [] };
   }
 
-  const durableState = await getDurableRealtimeState(env, normalizedServerIds);
-  const durableLatestReportUpdates = durableState.latestReportUpdates;
+  const durableLatestReportUpdates = await readRealtimeUpdates(env, normalizedServerIds);
 
   // DO 命中后反向预热当前 Worker isolate，降低随后 DO 休眠造成的空缓存概率。
   for (const update of durableLatestReportUpdates) {
@@ -239,11 +276,12 @@ export async function handleServerAPI(request, env, sys) {
   
   if (!id) return createBadRequestResponse('Missing ID');
   
-  const server = await getServerDetail(env.DB, id, canViewPrivate);
+  const server = await getDashboardServer(env.DB, id, canViewPrivate);
   if (!server) return createNotFoundResponse('Server not found');
   
+  const { cache, time, ttl } = getLatestMetricsCache();
   const [latestMetrics, realtimeState] = await Promise.all([
-    getLatestMetrics(env.DB, id, server),
+    cache && Date.now() - time < ttl && cache.has(id) ? cache.get(id) : getLatestMetrics(env.DB, id, server),
     getRealtimeStateForServers(env, [id])
   ]);
   mergeMetricsIntoServer(server, latestMetrics);

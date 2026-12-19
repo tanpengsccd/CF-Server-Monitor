@@ -955,6 +955,7 @@ const toggleAdminPasswordChange = () => {
 }
 
 const { visibility: passwordVisible, toggle: togglePassword } = usePasswordVisibility([
+  'reportEndpoint',
   'login', 'tgBotToken', 'tgChatId', 'notificationWebhookUrl', 'smtpPassword', 'turnstileSecret', 'cloudflareToken', 'cfDnsToken', 'jwtSecret', 'ua', 'appPassword', 'password', 'confirmPassword'
 ])
 

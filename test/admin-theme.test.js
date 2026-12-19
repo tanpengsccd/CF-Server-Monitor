@@ -217,6 +217,8 @@ test('Moving-branch theme HTML uses short Worker TTL, no-cache browser header, a
   const originalCaches = globalThis.caches;
   const originalFetch = globalThis.fetch;
   let buildVersion = 1;
+  let misses = 0;
+  let evictions = 0;
 
   globalThis.caches = {
     default: {
@@ -228,6 +230,7 @@ test('Moving-branch theme HTML uses short Worker TTL, no-cache browser header, a
         cacheStore.set(req.url, res.clone());
       },
       async delete(req) {
+        evictions++;
         return cacheStore.delete(req.url);
       }
     }
@@ -250,6 +253,7 @@ test('Moving-branch theme HTML uses short Worker TTL, no-cache browser header, a
     if (s.endsWith(`/assets/index-v${buildVersion}.js`)) {
       return new Response(`console.log(${buildVersion})`, { status: 200 });
     }
+    misses++;
     return new Response('Not Found', { status: 404 });
   };
 
@@ -269,6 +273,15 @@ test('Moving-branch theme HTML uses short Worker TTL, no-cache browser header, a
     const stillV1 = await worker.fetch(new Request(`${ORIGIN}/`), env, { waitUntil() {} });
     assert.match(await stillV1.text(), /index-v1\.js/);
 
+    const miss = async path => {
+      const response = await worker.fetch(new Request(ORIGIN + path), env, {});
+      assert.equal(response.status, 404);
+    };
+    for (const suffix of ['', '?v=2']) await miss('/assets/missing.js.map' + suffix);
+    assert.equal(misses, 1);
+    await miss('/assets/icon.png');
+    assert.equal(evictions, 0);
+
     // 3. Requesting missing v1 chunk returns 404 and immediately evicts stale branch HTML cache
     const missingAsset = await worker.fetch(new Request(`${ORIGIN}/assets/AdminLoginView-v1.js`), env, { waitUntil() {} });
     assert.equal(missingAsset.status, 404);
@@ -277,6 +290,18 @@ test('Moving-branch theme HTML uses short Worker TTL, no-cache browser header, a
     const healedV2 = await worker.fetch(new Request(`${ORIGIN}/`), env, { waitUntil() {} });
     assert.equal(healedV2.status, 200);
     assert.match(await healedV2.text(), /index-v2\.js/);
+    assert.equal(evictions, 4);
+    await miss('/admin/assets/other.css');
+    assert.equal(evictions, 4);
+    const later = Date.now() + 61_000;
+    const originalNow = Date.now;
+    try {
+      Date.now = () => later;
+      await miss('/assets/AdminLoginView-v1.js');
+      assert.equal(evictions, 8);
+    } finally {
+      Date.now = originalNow;
+    }
   } finally {
     globalThis.fetch = originalFetch;
     globalThis.caches = originalCaches;
@@ -291,3 +316,14 @@ test('theme labels distinguish built-in, follow, mutable ref and full commit cac
   assert.match(themeCacheLabel('/tree/main'), /60 秒/)
   assert.match(themeCacheLabel('/tree/' + 'a'.repeat(40) + '/site'), /固定提交.*24 小时/)
 })
+
+test('missing assets on a built-in theme never fall through to HTML', async () => {
+  clearAllCaches();
+  await saveSiteOptions(db, { theme_url: '' });
+  await saveAppearanceOptions(db, { admin_theme: 'builtin' });
+  for (const path of ['/assets/missing.js', '/admin/assets/missing.css']) {
+    const response = await worker.fetch(new Request(ORIGIN + path), env, {});
+    assert.equal(response.status, 404);
+    assert.doesNotMatch(await response.text(), /html/i);
+  }
+});

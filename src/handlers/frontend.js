@@ -256,10 +256,15 @@ function getThemeHtmlCacheUrl(parsedTheme, filename) {
   return `${parsedTheme.cacheBase}/${filename}?ttl=${ttl}`;
 }
 
+const missingAssets = new Map();
+const MISS_TTL = 60_000;
+let nextThemePurge = 0;
+
 async function purgeThemeHtmlWorkerCache(parsedTheme) {
   if (!parsedTheme || isCommitRef(parsedTheme.ref)) return;
   const cache = typeof caches !== 'undefined' ? caches.default : null;
-  if (!cache || typeof cache.delete !== 'function') return;
+  if (!cache || typeof cache.delete !== 'function' || Date.now() < nextThemePurge) return;
+  nextThemePurge = Date.now() + MISS_TTL;
   await Promise.all([
     cache.delete(new Request(getThemeHtmlCacheUrl(parsedTheme, 'index.html'), { method: 'GET' })).catch(() => {}),
     cache.delete(new Request(getThemeHtmlCacheUrl(parsedTheme, 'admin.html'), { method: 'GET' })).catch(() => {}),
@@ -443,17 +448,23 @@ async function serveThemeAsset(request, themeUrl, prefix = '/assets/') {
     });
   }
 
-  const contentType = getContentType(assetPath);
+  const cacheKey = `${parsedTheme.cacheBase}/assets/${assetPath}`;
+  const missing = () => new Response(null, {
+    status: 404, headers: { 'X-CFSM-Theme-Asset': '1', 'Cache-Control': 'no-store' }
+  });
+  if (missingAssets.get(cacheKey) > Date.now()) return missing();
   const response = await fetchWithCache(
     `${parsedTheme.rawBase}/assets/${assetPath}`,
-    contentType,
-    `${parsedTheme.cacheBase}/assets/${assetPath}`,
+    getContentType(assetPath),
+    cacheKey,
     getThemeWorkerCacheTtl(parsedTheme)
   );
-  if (response.status === 404 && !isCommitRef(parsedTheme.ref)) {
-    // A missing hashed chunk on a moving branch (e.g. tree/dist) usually means the branch
-    // was rebuilt while index.html/admin.html was still cached; evict cached HTML immediately.
-    await purgeThemeHtmlWorkerCache(parsedTheme);
+  if (response.status === 404) {
+    missingAssets.delete(cacheKey);
+    if (missingAssets.size >= 500) missingAssets.delete(missingAssets.keys().next().value);
+    missingAssets.set(cacheKey, Date.now() + MISS_TTL);
+    if (/\.(?:m?js|css)$/i.test(assetPath)) await purgeThemeHtmlWorkerCache(parsedTheme);
+    return missing();
   }
   const headers = new Headers(response.headers);
   headers.set('X-CFSM-Theme-Asset', '1');

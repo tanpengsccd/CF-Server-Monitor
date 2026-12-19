@@ -9,7 +9,7 @@
 
 import { authenticateHarnessRequest } from '../middleware/apiToken.js';
 import { buildMcpWwwAuthenticateHeader } from './oauth.js';
-import { loadAppearanceOptions, loadSiteSettings } from '../utils/settings.js';
+import { loadAppearanceOptions, loadReportSettings, loadSiteSettings } from '../utils/settings.js';
 import { CURRENT_VERSION } from '../utils/config.js';
 import {
   ServiceError,
@@ -260,6 +260,7 @@ export const MCP_TOOLS = [
         offline_notify_disabled: { type: 'boolean' },
         is_hidden: { type: 'boolean' },
         asset_meta: ASSET_META_SCHEMA,
+        include_secrets: { type: 'boolean', default: false, description: 'Required to include a private report endpoint in an installation command' },
         include_install_command: { type: 'boolean', default: true, description: 'Include probe one-liner installation command in response' },
         install_options: {
           type: 'object',
@@ -397,6 +398,7 @@ export const MCP_TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
+        include_secrets: { type: 'boolean', default: false, description: 'Required to include a private report endpoint in an installation command' },
         mode: { type: 'string', enum: ['install', 'uninstall', 'auto_discovery'], default: 'install' },
         server_id: { type: 'string', description: 'Required when mode="install"' },
         target_os: { type: 'string', enum: ['linux', 'docker', 'windows', 'mac'], default: 'linux' },
@@ -655,6 +657,12 @@ function toPublicToolDefinition(tool) {
   return publicDef;
 }
 
+async function maskPrivateCommand(env, args) {
+  if (args.include_secrets === true) return false;
+  const policy = await loadReportSettings(env);
+  return Boolean(policy.agent_report_host || policy.agent_report_path);
+}
+
 async function executeMcpTool(name, args = {}, { env, ctx, principal, request }) {
   switch (name) {
     case 'cfsm_get_overview':
@@ -665,11 +673,14 @@ async function executeMcpTool(name, args = {}, { env, ctx, principal, request })
       return await getServerForHarness(env, principal, args.id);
     case 'cfsm_get_server_history':
       return await queryServerHistoryForHarness(env, principal, args.id, args);
-    case 'cfsm_create_server':
-      return await createServerForHarness(env, ctx, principal, {
-        include_install_command: true,
-        ...args
-      }, request);
+    case 'cfsm_create_server': {
+      const payload = { include_install_command: true, ...args };
+      if (await maskPrivateCommand(env, args)) {
+        payload.include_install_command = false;
+        delete payload.install_options;
+      }
+      return await createServerForHarness(env, ctx, principal, payload, request);
+    }
     case 'cfsm_update_server': {
       const { id, ...patch } = args;
       return await patchServerForHarness(env, ctx, principal, id, patch);
@@ -683,6 +694,9 @@ async function executeMcpTool(name, args = {}, { env, ctx, principal, request })
     case 'cfsm_batch_delete_servers':
       return await batchDeleteServersForHarness(env, principal, args);
     case 'cfsm_generate_probe_command':
+      if (args.mode !== 'uninstall' && await maskPrivateCommand(env, args)) {
+        throw new ServiceError('secrets_required', 'Private installation commands require include_secrets=true', 400);
+      }
       return await generateProbeCommandForHarness(env, principal, args, request);
     case 'cfsm_get_settings':
       return await getSettingsForHarness(env, principal, { includeSecrets: args.include_secrets });

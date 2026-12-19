@@ -295,6 +295,13 @@ $i = 0
 while ($i -lt $rawArgs.Count) {
   $arg = [string]$rawArgs[$i]
 
+  # PowerShell -File may split a switch at the scheme colon into two arguments.
+  if ($arg -match '^(-{1,2}url|--report-url|--install-ghproxy)=https?$' -and
+      ($i + 1) -lt $rawArgs.Count -and $rawArgs[$i + 1] -like '//*') {
+    $i++
+    $arg = $arg + ':' + $rawArgs[$i]
+  }
+
   if ($arg -like '--on-conflict=*') {
     $OnConflict = $arg.Substring('--on-conflict='.Length)
     $i++

@@ -22,7 +22,7 @@ import { handleTheme } from './handlers/theme.js';
 import { isValidThemeOptions, loadSettings, loadSiteSettings, loadAppearanceOptions, normalizeAdminTheme, normalizeFrontendWsTimeoutMinutes, normalizeLongHistoryPoints, saveThemeOptions, setDebug, debug } from './utils/settings.js';
 import { omitNullLossProbeFields } from './handlers/dashboard.js';
 import { checkAuth, hasAppPasswordAccess, simpleAuthResponse } from './middleware/auth.js';
-import { getServerDetail, getMetricsHistoryCache, setMetricsHistoryCache, getCacheDuration } from './utils/cache.js';
+import { getDashboardServer, getMetricsHistoryCache, setMetricsHistoryCache, getCacheDuration } from './utils/cache.js';
 import { AppError, createSuccessResponse, createUnauthorizedResponse, createBadRequestResponse, createNotFoundResponse, createErrorResponse } from './utils/errors.js';
 import { verifyTurnstileToken } from './utils/common.js';
 import { getCorsAllowedOrigins, createOptionsResponse, applyCors } from './utils/cors.js';
@@ -78,7 +78,7 @@ async function fetchHistoryData(env, request, id, hours, columns, sys = null) {
     return createUnauthorizedResponse();
   }
   
-  const server = await getServerDetail(env.DB, id, canViewPrivate);
+  const server = await getDashboardServer(env.DB, id, canViewPrivate);
   if (!server) return createNotFoundResponse();
   
   // 最多查询7天数据
@@ -205,11 +205,10 @@ async function dispatch(request, env, ctx, url) {
 
     if (method === 'GET' && (path.startsWith('/assets/') || path.startsWith('/admin/assets/'))) {
       try {
-        const themeAssetResponse = await serveFrontend(request, env, await loadSettings(env.DB));
-        if (themeAssetResponse.headers.get('X-CFSM-Theme-Asset') === '1') {
-          return applyCors(cleanThemeAssetResponse(themeAssetResponse), request, corsAllowedOrigins);
-        }
-      } catch (e) {
+        const asset = await serveFrontend(request, env, await loadSettings(env.DB));
+        return applyCors(cleanThemeAssetResponse(asset), request, corsAllowedOrigins);
+      } catch {
+        return new Response(null, { status: 502 });
       }
     }
 
@@ -236,58 +235,8 @@ async function dispatch(request, env, ctx, url) {
       }), request, corsAllowedOrigins);
     }
 
-    const bypassTurnstilePaths = [
-      '/admin/api',
-      '/api/ws',
-      '/mcp',
-      '/api/mcp',
-      '/install-agent.sh',
-      '/install-agent.ps1',
-    ];
-
-    const isApiRequest = path.startsWith('/api/') || path.startsWith('/admin/api') || path === '/mcp';
-    if (path === '/api/config' || path === '/api/theme_options' || path === '/clearHistory') {
-      await initDatabase(env.DB);
-    }
-
-    // 配置探测由处理器报告旧票状态。提交新挑战时仍必须经过 Siteverify。
-    const isConfig = method === 'GET' && path === '/api/config';
-    const turnstileToken = request.headers.get('X-Turnstile-Token');
-    const isTurnstileBypassed = (reqPath) => {
-      if (bypassTurnstilePaths.includes(reqPath)) return true;
-      if (reqPath === '/api/v1' || reqPath.startsWith('/api/v1/')) return true;
-      if (isConfig && !turnstileToken) return true;
-      return false;
-    };
-
     let setTurnstileVerified = false;
     let sys = null;
-
-    if (isApiRequest && !isTurnstileBypassed(path)) {
-      sys = await loadSiteSettings(env.DB);
-      const turnstileEnabled = sys.turnstile_enabled === 'true';
-      const turnstileSecretKey = sys.turnstile_secret_key || '';
-      
-      // 全局 Turnstile 验证：仅 turnstile_enabled 开启时拦截所有 API 请求
-      // turnstile_login_enabled 仅在登录时验证，不在此处拦截
-      // 携带正确 App 访问口令的第三方客户端与已通过管理员登录鉴权的会话放行；登录处的 Turnstile 校验同样可由 App 口令绕过。
-      if (turnstileEnabled && !hasAppPasswordAccess(request, sys)) {
-        const alreadyVerified = (!turnstileToken && await isTurnstileVerified(request, env, sys))
-          || await checkAuth(request, env, sys);
-        
-        if (!alreadyVerified) {
-          const isVerified = await verifyTurnstileToken(turnstileToken, turnstileSecretKey);
-          
-          if (!isVerified) {
-            const response = createErrorResponse(new AppError('Turnstile verification failed', 403));
-            response.headers.set('Cache-Control', 'private, no-store');
-            return applyCors(response, request, corsAllowedOrigins);
-          }
-          
-          setTurnstileVerified = true;
-        }
-      }
-    }
 
     async function ensureSiteSettings() {
       if (!sys) {
@@ -470,27 +419,58 @@ async function dispatch(request, env, ctx, url) {
       }}
     ];
 
-    for (const route of routes) {
-      if (route.method === method && route.path === path) {
-        const response = await route.handler();
+    const route = routes.find(item => item.method === method && item.path === path);
+    const isApiRequest = path.startsWith('/api/') || path === '/api' || path === '/admin/api';
+    if (!route) {
+      if (isApiRequest) return applyCors(createNotFoundResponse(), request, corsAllowedOrigins);
+      if (method === 'GET' && (path === '/' || path === '/admin')) {
+        const frontend = await serveFrontend(request, env, await loadSettings(env.DB));
+        return applyCors(frontend, request, corsAllowedOrigins);
+      }
+      return new Response(null, { status: 404, headers: { 'Cache-Control': 'public, max-age=60' } });
+    }
 
-        // WebSocket 升级响应直接原样返回，不能修改 response 对象
-        if (response.status === 101) {
-          return response;
+    if (path === '/api/config' || path === '/api/theme_options' || path === '/clearHistory') {
+      await initDatabase(env.DB);
+    }
+
+    // 配置探测由处理器报告旧票状态。提交新挑战时仍必须经过 Siteverify。
+    const isConfig = method === 'GET' && path === '/api/config';
+    const turnstileToken = request.headers.get('X-Turnstile-Token');
+    const bypass = path === '/admin/api' || path === '/api/ws' || (isConfig && !turnstileToken);
+    if (isApiRequest && !bypass) {
+      sys = await loadSiteSettings(env.DB);
+      const turnstileEnabled = sys.turnstile_enabled === 'true';
+      const turnstileSecretKey = sys.turnstile_secret_key || '';
+
+      // 全局 Turnstile 验证：仅 turnstile_enabled 开启时拦截所有 API 请求
+      // turnstile_login_enabled 仅在登录时验证，不在此处拦截
+      // 携带正确 App 访问口令的第三方客户端与已通过管理员登录鉴权的会话放行；登录处的 Turnstile 校验同样可由 App 口令绕过。
+      if (turnstileEnabled && !hasAppPasswordAccess(request, sys)) {
+        const alreadyVerified = (!turnstileToken && await isTurnstileVerified(request, env, sys))
+          || await checkAuth(request, env, sys);
+
+        if (!alreadyVerified) {
+          const isVerified = await verifyTurnstileToken(turnstileToken, turnstileSecretKey);
+
+          if (!isVerified) {
+            const response = createErrorResponse(new AppError('Turnstile verification failed', 403));
+            response.headers.set('Cache-Control', 'private, no-store');
+            return applyCors(response, request, corsAllowedOrigins);
+          }
+
+          setTurnstileVerified = true;
         }
-
-        // 配置探测、登录校验和带票的 API 响应均不可共享缓存。
-        if (isConfig || path === '/admin/api' || (isApiRequest && (turnstileToken || request.headers.has('X-Turnstile-Verified') || sys?.turnstile_enabled === 'true'))) {
-          response.headers.set('Cache-Control', 'private, no-store');
-        }
-
-        return applyCors(response, request, corsAllowedOrigins);
       }
     }
 
-    const fullSettings = await loadSettings(env.DB);
-    const frontendResponse = await serveFrontend(request, env, fullSettings);
-    return applyCors(frontendResponse, request, corsAllowedOrigins);
+    const response = await route.handler();
+    if (response.status === 101) return response;
+    if (isConfig || path === '/admin/api' || (isApiRequest &&
+        (turnstileToken || request.headers.has('X-Turnstile-Verified') || sys?.turnstile_enabled === 'true'))) {
+      response.headers.set('Cache-Control', 'private, no-store');
+    }
+    return applyCors(response, request, corsAllowedOrigins);
 }
 
 export default {

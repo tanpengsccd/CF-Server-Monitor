@@ -158,6 +158,14 @@ async function readOptionalJsonBody(request, { allowEmpty = false } = {}) {
   }
 }
 
+// Reject unknown paths before token lookup or schema initialization.
+const API_PATHS = new Set([
+  '/me', '/overview', '/servers', '/agent-command/auto-discovery', '/settings',
+  '/notifications/test', '/usage', '/themes', '/backup/export', '/backup/import',
+  '/maintenance/upgrade-db', '/maintenance/clear-history', '/ddns', '/ddns/sync',
+  '/ddns/test', '/audit-logs'
+]);
+
 export async function handleApiV1Request(request, env, sys = null, ctx = null) {
   const url = new URL(request.url);
   const method = request.method.toUpperCase();
@@ -170,6 +178,9 @@ export async function handleApiV1Request(request, env, sys = null, ctx = null) {
     });
   }
 
+  if (!API_PATHS.has(subPath) && !/^\/servers\/[^/]+(?:\/(?:history|ddns|agent-command))?$/.test(subPath)) {
+    return errResponse('not_found', 'Unknown API endpoint', 404);
+  }
   let principal = null;
   try {
     principal = await authenticateHarnessRequest(request, env, sys, ctx);

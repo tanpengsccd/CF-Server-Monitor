@@ -210,12 +210,17 @@
         <fieldset class="report-policy">
           <legend>探针上报入口</legend>
           <label class="form-label">独立上报域名
-            <input class="form-input" v-model="settings.agent_report_host" autocomplete="off" placeholder="ingest.example.com（留空使用面板域名）">
+            <input class="form-input" :class="{ 'secret-input-masked': !passwordVisible.reportEndpoint }" spellcheck="false" v-model="settings.agent_report_host" autocomplete="off" placeholder="ingest.example.com（留空使用面板域名）">
           </label>
           <label class="form-label">上报路径
-            <input class="form-input" v-model="settings.agent_report_path" autocomplete="off" placeholder="/update（留空保留默认路径）">
+            <input class="form-input" :class="{ 'secret-input-masked': !passwordVisible.reportEndpoint }" spellcheck="false" v-model="settings.agent_report_path" autocomplete="off" placeholder="/update（留空保留默认路径）">
           </label>
-          <button class="btn btn-secondary" type="button" @click="settings.agent_report_path = generateReportPath()">随机生成高熵路径</button>
+          <div class="form-row">
+            <button class="btn btn-secondary" type="button" @click="settings.agent_report_path = generateReportPath()">随机生成高熵路径</button>
+            <button class="btn btn-secondary" type="button" @click="$emit('toggle-password', 'reportEndpoint')">
+              {{ passwordVisible.reportEndpoint ? '隐藏地址' : '显示地址' }}
+            </button>
+          </div>
           <label><input type="checkbox" v-model="settings.agent_report_host_block_web" true-value="true" false-value="false"> 独立域名仅开放上报入口</label>
           <label><input type="checkbox" v-model="settings.agent_report_host_only" true-value="true" false-value="false"> 仅允许从独立域名上报</label>
           <label><input type="checkbox" v-model="settings.agent_allow_legacy_update" true-value="true" false-value="false"> 允许旧路径 /update</label>

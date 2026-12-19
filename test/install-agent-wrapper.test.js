@@ -459,3 +459,22 @@ test('report URL overrides reach the external installer as a single supported -u
   assert.deepEqual(harness.runWrapper(['install', '-url=explicit'], { extraEnv }).capturedArgs, ['install', '-url=explicit'])
   assert.match(readFileSync(ps1WrapperPath, 'utf8'), /CFSM_REPORT_URL/)
 })
+
+test('PowerShell -File keeps the scheme, case-sensitive path and explicit URL precedence', t => {
+  const pwsh = process.platform === 'win32' ? 'powershell.exe' : 'pwsh'
+  if (spawnSync(pwsh, ['-NoProfile', '-NonInteractive', '-Command', 'exit 0']).error?.code === 'ENOENT') {
+    return t.skip('PowerShell unavailable')
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'cfsmx-powershell-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const script = join(dir, 'stub.ps1')
+  const output = join(dir, 'args.txt')
+  writeFileSync(script, '[System.IO.File]::WriteAllLines($env:CFSMX_STUB_ARGS_FILE, [string[]]$args)\nexit 0\n')
+  const url = 'https://ingest.example.com/u/ExamplePath'
+  for (const [flags, expected] of [[[], url], [['-url=' + url + 'A'], url + 'A'], [['--report-url=' + url + 'B'], url + 'B']]) {
+    execFileSync(pwsh, ['-NoProfile', '-NonInteractive', '-File', ps1WrapperPath, 'install', '-instance=example', ...flags], {
+      env: { ...process.env, CFSMX_UPSTREAM_SCRIPT: script, CFSMX_STUB_ARGS_FILE: output, CFSM_REPORT_URL: url }
+    })
+    assert.deepEqual(readFileSync(output, 'utf8').trim().split(/\r?\n/), ['install', '-instance=example', '-url=' + expected])
+  }
+})

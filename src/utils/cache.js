@@ -13,6 +13,7 @@ import { SERVER_DETAIL_CACHE_MAX_ENTRIES, METRICS_HISTORY_CACHE_MAX_ENTRIES } fr
 
 const SERVERS_LIST_TTL = 120 * 1000;
 let serversListCache = null;
+let pendingList = null;
 
 const LATEST_ALL_TTL = 30 * 1000;
 let latestAllCache = null;
@@ -64,8 +65,17 @@ export async function getAllServers(db, includeHidden = true) {
   }
 
   try {
-    const { results } = await db.prepare('SELECT * FROM servers ORDER BY sort_order ASC').all();
-    serversListCache = { data: results, time: now };
+    if (!pendingList) {
+      const flight = db.prepare('SELECT * FROM servers ORDER BY sort_order ASC').all()
+        .then(({ results }) => {
+          if (pendingList === flight) {
+            serversListCache = { data: results, byId: new Map(results.map(row => [row.id, row])), time: now };
+          }
+          return results;
+        }).finally(() => { if (pendingList === flight) pendingList = null; });
+      pendingList = flight;
+    }
+    const results = await pendingList;
     debug('服务器列表缓存更新');
     return filterServersByHidden(results, includeHidden);
   } catch (e) {
@@ -76,22 +86,39 @@ export async function getAllServers(db, includeHidden = true) {
 
 export function clearServersListCache() {
   serversListCache = null;
+  pendingList = null;
   serverDetailCache.clear();
 }
 
 export function clearServerDetailCache() {
-  serverDetailCache.clear();
+  clearServersListCache();
 }
 
 // 按 id 就地打补丁更新已缓存的服务器详情字段（不创建条目、不清全表）
 // 用于运行时状态列（如 traffic_alert_state）写回后刷新缓存，避免 TTL 内读到旧值重复触发。
 export function patchServerDetailCache(id, fields) {
+  const listed = serversListCache?.byId.get(id);
+  if (listed) Object.assign(listed, fields);
   const entry = serverDetailCache.get(id);
   if (entry && entry.data) Object.assign(entry.data, fields);
 }
 
+// A cold public detail/history request warms the list once. Never use
+// arbitrary visitor-supplied IDs as negative cache keys.
+export async function getDashboardServer(db, id, includeHidden) {
+  if (!serversListCache || Date.now() - serversListCache.time >= SERVERS_LIST_TTL) {
+    await getAllServers(db);
+  }
+  const row = serversListCache?.byId.get(id);
+  if (!row || (!includeHidden && Number(row.is_hidden) === 1)) return null;
+  return { ...row };
+}
+
 export async function getServerDetail(db, id, includeHidden = false) {
   const now = Date.now();
+  if (serversListCache && now - serversListCache.time < SERVERS_LIST_TTL) {
+    return getDashboardServer(db, id, includeHidden);
+  }
   const cached = serverDetailCache.get(id);
   
   if (cached) {
