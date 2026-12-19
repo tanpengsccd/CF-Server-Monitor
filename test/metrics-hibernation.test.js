@@ -39,8 +39,7 @@ function runtime(sockets) {
   const state = {
     getWebSockets: () => [...sockets],
     setWebSocketAutoResponse(pair) {
-      assert.equal(pair.request, 'ping');
-      assert.equal(pair.response, 'pong');
+      assert.equal(pair, undefined);
     },
     storage: {
       async get(key) { return structuredClone(disk.get(key)); },
@@ -103,12 +102,16 @@ test('ten agents, overlapping viewers and cold close only change the demanded in
   assert.equal((await health(obj)).subscribers, 0);
 });
 
-test('frontend subscription frames isolate detail demand, release on hide and resume after wake', async () => {
+test('frontend subscription frames isolate detail demand, release on hide and resume after wake', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const target = agent('Node-4');
   const other = agent('node-7');
   const viewer = socket({ scope: 'all', pending: Date.now() + 10000 });
   const { wake } = runtime([target, other, viewer]);
-  const send = msg => wake().webSocketMessage(viewer, JSON.stringify(msg));
+  const send = msg => {
+    t.mock.timers.tick(1000);
+    return wake().webSocketMessage(viewer, JSON.stringify(msg));
+  };
   const frame = subscriptionFrame('Node-4', ['node-7']);
   await send(frame);
   assert.deepEqual(viewer.deserializeAttachment().serverIds, ['Node-4']);
@@ -119,12 +122,13 @@ test('frontend subscription frames isolate detail demand, release on hide and re
   assert.equal(target.sent.at(-1).nextWssReportAfterMs, 2000);
   assert.equal(other.sent.length, 0);
   const groups = subscriptionGroups(Array.from({ length: 501 }, (_, i) => 'node-' + i));
-  assert.deepEqual(groups.map(ids => ids.length), [500, 1]);
+  assert.equal(groups.flat().length, 501);
+  assert.ok(groups.every(group => JSON.stringify(group).length <= 1152));
   await send(subscriptionFrame('all', groups[0]));
   assert.equal(other.sent.at(-1).sampleNow, true);
   await send({ type: 'subscribe', scope: 'all', serverIds: groups[1] });
   assert.equal(other.sent.at(-1).sampleNow, false);
-  assert.equal(wake().sessions.hasDemand('node-500'), true);
+  assert.equal(wake().sessions.hasDemand('node-500'), false);
 });
 
 test('health counts authenticated distinct hosts, pending peers, duplicates and legacy demand', async () => {
@@ -206,19 +210,26 @@ test('last agent close spills pending history and reconnect consumes the checkpo
   assert.equal(disk.has('history:v1:returning'), false);
 });
 
-test('oversize filters use storage, restore exact membership and release the old slot', async () => {
+test('oversize filters are bounded inline and viewer activity never writes replay or subscriptions', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
   const ws = socket({ scope: 'all' });
-  const ids = Array.from({ length: 500 }, (_, i) => 'host-' + i);
+  const ids = Array.from({ length: 500 }, () => crypto.randomUUID());
   const { wake, disk } = runtime([ws]);
-  await subscribe(wake(), ws, 'all', ids);
-  const key = ws.deserializeAttachment().idsKey;
-  assert.ok(disk.has(key));
   const obj = wake();
-  await health(obj);
-  assert.equal(obj.sessions.subscribedServerRefCount.size, 500);
+  for (const id of ids) obj.latestReportUpdates.set(id, { serverId: id, samples: [] });
+  await subscribe(obj, ws, 'all', ['unknown', ...ids.slice(1)]);
+  const stored = ws.deserializeAttachment();
+  assert.ok(JSON.stringify(stored).length <= 1400);
+  assert.ok(stored.serverIds.length > 0 && stored.serverIds.length < ids.length);
+  assert.ok(!stored.serverIds.includes('unknown'));
+  assert.equal(wake().sessions.subscribedServerRefCount.size, stored.serverIds.length);
   await subscribe(obj, ws, 'all', []);
+  assert.equal(obj.sessions.subscribers, 1);
+  t.mock.timers.tick(1000);
+  await subscribe(obj, ws, 'all', ['unknown']);
   assert.equal(obj.sessions.subscribers, 0);
-  assert.equal(disk.has(key), false);
+  await obj.webSocketClose(ws);
+  assert.equal(disk.size, 0);
 });
 
 test('same filter in either order shares a serialization within its role', t => {
@@ -341,4 +352,40 @@ test('irrelevant table filters start no timer and slow peers cannot block anothe
   assert.deepEqual(slow.closed, [1013]);
   assert.equal(fast.sent.length, 1);
   assert.equal(table.sent.length, 0);
+});
+
+test('pending agents time out, reject pings, and cannot exceed sixteen', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const pending = Array.from({ length: 16 }, () => socket({ role: 'agent', authenticated: false }));
+  const obj = runtime(pending).wake();
+  await health(obj);
+  await obj.webSocketMessage(pending[0], 'ping');
+  await obj.webSocketMessage(pending[1], '{"type":"ping"}');
+  await obj.webSocketMessage(pending[2], JSON.stringify({ id: 'node', secret: 'incorrect' }));
+  assert.deepEqual(pending[0].closed, [4001]);
+  for (const ws of pending.slice(0, 3)) {
+    assert.equal(ws.closed.length, 1);
+    assert.ok(!ws.sent.some(frame => frame.type === 'pong'));
+  }
+  obj.env.DB.prepare = () => ({ first: async () => ({ value: JSON.stringify({ jwt_secret: crypto.randomUUID() }) }), all: async () => ({ results: [] }) });
+  const denied = await obj.fetch(new Request('http://internal/update', { headers: { Upgrade: 'websocket' } }));
+  assert.equal(denied.status, 429);
+  t.mock.timers.tick(9999);
+  assert.deepEqual(pending[3].closed, []);
+  t.mock.timers.tick(1);
+  assert.deepEqual(pending[3].closed, [4001]);
+});
+
+test('frontend lifetime and connection quotas survive hibernation', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: Date.now() });
+  const viewers = Array.from({ length: 120 }, (_, i) => socket({
+    role: 'frontend', ip: 'group-' + Math.floor(i / 6), expiresAt: Date.now() + 60_000
+  }));
+  const upgrade = ip => new Request('http://internal/ws', { headers: { Upgrade: 'websocket', 'CF-Connecting-IP': ip } });
+  const full = runtime(viewers).wake();
+  assert.equal((await full.fetch(upgrade('new'))).status, 429);
+  const partial = runtime(viewers.slice(0, 6)).wake();
+  assert.equal((await partial.fetch(upgrade('group-0'))).status, 429);
+  t.mock.timers.tick(60_000);
+  assert.deepEqual(viewers[119].closed, [4002]);
 });

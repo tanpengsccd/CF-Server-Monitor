@@ -45,3 +45,10 @@ export async function createPasskeyTestDb() {
     close() { sqlite.close(); }
   };
 }
+
+export async function seedPasskey(db) {
+  await db.prepare(`CREATE TABLE IF NOT EXISTS passkey_credentials (
+    id TEXT PRIMARY KEY, rp_id TEXT, transports TEXT, created_at INTEGER, name TEXT, last_used_at INTEGER
+  )`).run();
+  await db.prepare("INSERT INTO passkey_credentials (id, rp_id, transports, created_at) VALUES ('fixture', 'example.com', '[]', 0)").run();
+}

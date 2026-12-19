@@ -1,3 +1,4 @@
+import { isTurnstileVerified } from '../utils/turnstileTicket.js';
 import { readBoundedJson } from '../utils/requestBody.js';
 import { constantTimeSecretMatch } from '../services/harnessStorage.js';
 import { createBroadcastQueue } from '../utils/broadcastQueue.js';
@@ -372,7 +373,7 @@ function isWebSocketUpgradeRequest(request) {
   return !!upgradeHeader && upgradeHeader.toLowerCase() === 'websocket';
 }
 
-async function forwardWebSocketUpgrade(request, env, internalPath, logPrefix, admin = false) {
+async function forwardWebSocketUpgrade(request, env, internalPath, logPrefix, admin = false, timeoutMinutes = 0) {
   if (!env || !env.METRICS_BROADCASTER) {
     return new Response(JSON.stringify({ error: 'WebSocket not enabled', code: 503 }), {
       status: 503,
@@ -392,6 +393,11 @@ async function forwardWebSocketUpgrade(request, env, internalPath, logPrefix, ad
     const realOrigin = new URL(request.url).origin;
     const headers = new Headers(request.headers);
     headers.set('X-Real-Origin', realOrigin);
+    headers.set('X-CFSM-Timeout', String(timeoutMinutes));
+    headers.set('X-CFSM-Client-IP', request.headers.get('CF-Connecting-IP') || 'unknown');
+    if (internalPath === '/ws' && headers.get('Sec-WebSocket-Protocol')?.split(/,\s*/).includes('cfsm-v1')) {
+      headers.set('Sec-WebSocket-Protocol', 'cfsm-v1');
+    }
     headers.set('X-CFSM-View', admin ? 'admin' : 'public');
     if (request.cf?.country && !headers.get('cf-ipcountry')) {
       headers.set('cf-ipcountry', request.cf.country);
@@ -412,9 +418,13 @@ async function forwardWebSocketUpgrade(request, env, internalPath, logPrefix, ad
 }
 
 export async function handleWebSocketUpgrade(request, env) {
-  const settings = await loadSiteSettings(env.DB, { forceRefresh: true });
+  if (!isWebSocketUpgradeRequest(request)) return new Response(null, { status: 426 });
+  const settings = await loadSiteSettings(env.DB);
   // 私有站点的实时订阅：登录态或第三方 App 口令任一通过即可。
   const admin = await checkWebSocketAuth(request, env, settings);
+  if (settings.turnstile_enabled === 'true' && !admin && !await isTurnstileVerified(request, env, settings)) {
+    return new Response(null, { status: 403, headers: { 'Cache-Control': 'private, no-store' } });
+  }
   const authorized = settings?.is_public === 'true' || admin
     || hasAppPasswordAccess(request, settings);
   if (!authorized) {
@@ -424,7 +434,7 @@ export async function handleWebSocketUpgrade(request, env) {
     });
   }
 
-  const response = await forwardWebSocketUpgrade(request, env, '/ws', '[ws]', admin);
+  const response = await forwardWebSocketUpgrade(request, env, '/ws', '[ws]', admin, settings.frontend_ws_timeout_minutes);
   if (response?.status === 101) {
     markFrontendRealtimeActive();
   }

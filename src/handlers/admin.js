@@ -1,3 +1,5 @@
+import { readBoundedJson } from '../utils/requestBody.js';
+import { reserveLogin } from '../utils/loginLimit.js';
 import { loadReportSettings, saveReportSettings } from '../utils/settings.js';
 import { normalizeReportSettings } from '../shared/agentReport.js';
 import { applyServerPatches, deleteServers, saveChangedOrder, ServiceError } from '../services/serverMutations.js';
@@ -448,12 +450,17 @@ async function handleLoginAction({ request, env, sys, data }) {
     }
   }
 
+  const resetFailures = reserveLogin(request);
+  if (!resetFailures) return Response.json({ error: 'rateLimited', code: 429 }, {
+    status: 429, headers: { 'Retry-After': '900' }
+  });
   const credentialResult = await validateCredentials(username, password, env, sys);
 
   if (!credentialResult.valid) {
     return createUnauthorizedResponse('invalidCredentials');
   }
 
+  resetFailures();
   if (credentialResult.needsPasswordUpgrade) {
     try {
       const upgradedPasswordHash = await hashPassword(password);
@@ -1041,7 +1048,7 @@ async function applyImportedSettings({ env, sys, settings }) {
 
 export async function handleAdminAPI(request, env, sys, loadFullSettings = null, ctx = null) {
   try {
-    const data = await request.json();
+    const data = await readBoundedJson(request);
 
     const publicActionHandler = PUBLIC_ADMIN_ACTION_HANDLERS[data.action];
     if (publicActionHandler) {
@@ -1573,7 +1580,7 @@ export async function handleAdminAPI(request, env, sys, loadFullSettings = null,
     return createBadRequestResponse('unknownAction');
     
   } catch (e) {
-    console.error('Admin API 错误:', e);
+    if (e instanceof AppError) return createErrorResponse(e, false);
     return createErrorResponse(e);
   }
 }

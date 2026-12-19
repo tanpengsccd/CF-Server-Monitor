@@ -9,8 +9,15 @@ export function subscriptionFrame(scope, serverIds) {
 export function subscriptionGroups(serverIds) {
   const ids = [...new Set(serverIds)]
   const groups = []
-  for (let i = 0; i < ids.length; i += MAX_SUBSCRIBE_IDS) {
-    groups.push(ids.slice(i, i + MAX_SUBSCRIBE_IDS))
+  // Leave space for the session metadata in the 1400-byte inline attachment.
+  let size = 0
+  for (const id of ids) {
+    if (!groups.length || size + id.length + 3 > 1150 || groups.at(-1).length >= MAX_SUBSCRIBE_IDS) {
+      groups.push([])
+      size = 0
+    }
+    groups.at(-1).push(id)
+    size += id.length + 3
   }
   return groups
 }

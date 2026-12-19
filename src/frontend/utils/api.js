@@ -1,3 +1,4 @@
+import { getTurnstileState } from './turnstileStorage.js'
 import { safeStorage } from './safeStorage.js'
 import { subscriptionFrame } from '../../utils/liveSubscription.js'
 import { http, isVerificationFailure } from './http.js'
@@ -197,7 +198,11 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
       if (token && !isSameHostWebSocket(url)) {
         url.searchParams.set('token', token)
       }
-      socket = new WebSocket(url.toString())
+      // Cross-site dashboards cannot rely on SameSite cookies. Keep the ticket out of URLs.
+      const ticket = !isSameHostWebSocket(url) && getTurnstileState(getApiBases()[apiIndex]).verified
+      socket = ticket
+        ? new WebSocket(url.toString(), ['cfsm-v1', 'cfsm-ts.' + ticket.replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '')])
+        : new WebSocket(url.toString())
       ws = socket
     } catch (e) {
       stop('disconnected', 'WebSocket unavailable')
@@ -214,7 +219,7 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
         scheduleReconnect('subscribe failed')
         return
       }
-      // Literal text lets the runtime answer without waking the Durable Object.
+      // The server checks the session lifetime before replying.
       heartbeat = setInterval(() => {
         if (!active()) return
         if (!awaitingPong) {
@@ -265,6 +270,11 @@ export const createLiveSocket = (subscribe, handlers = {}, apiIndex = 0, serverI
 
     socket.addEventListener('close', (event) => {
       if (!active()) return
+      if (event.code === 4002) {
+        stop('snapshot', 'connection lifetime exceeded')
+        onTimeout?.({ durationMs: maxConnectionDurationMs })
+        return
+      }
       if (openedAt !== null && Date.now() - openedAt >= TIME.RECONNECT_STABLE_MS) reconnectAttempts = 0
       ws = null
       invalidate()

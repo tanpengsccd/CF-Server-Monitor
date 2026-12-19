@@ -44,12 +44,12 @@ const request = (headers = {}, path = '/api/config') =>
   worker.fetch(new Request(monitor + path, { headers }), env, {})
 
 const mockSiteverify = t => t.mock.method(globalThis, 'fetch', async (_, { body }) =>
-  Response.json({ success: JSON.parse(body).response === 'valid' }))
+  Response.json({ success: JSON.parse(body).response === 'valid-example-challenge' }))
 
 test('ticket issuance respects the exact CORS allowlist and is private', async t => {
   mockSiteverify(t)
   for (const origin of [embed, 'https://sub.embed.example.org', monitor, null]) {
-    const response = await request({ [challenge]: 'valid', ...(origin && { Origin: origin }) })
+    const response = await request({ [challenge]: 'valid-example-challenge', ...(origin && { Origin: origin }) })
     assert.equal(response.status, 200)
     assert.equal(response.headers.get('Cache-Control'), noStore)
     assert.equal(response.headers.get('Access-Control-Allow-Origin'), origin === embed ? embed : null)
@@ -71,13 +71,13 @@ test('CORS merges Vary by field name without duplicates', () => {
 
 test('config reports invalid or expired tickets as unverified while protected routes reject them', async t => {
   const verify = mockSiteverify(t)
-  const issued = await (await request({ [challenge]: 'valid' })).json()
+  const issued = await (await request({ [challenge]: 'valid-example-challenge' })).json()
   const headers = { [ticket]: issued.turnstile_verified }
   const valid = await request(headers)
   assert.equal((await valid.json()).verified, true)
   assert.equal(valid.headers.get('Cache-Control'), noStore)
 
-  const later = Date.now() + 3_601_000
+  const later = Date.now() + 1_801_000
   t.mock.method(Date, 'now', () => later)
   for (const stale of [headers, { [ticket]: 'malformed!' }]) {
     const response = await request(stale)
@@ -97,9 +97,9 @@ test('config reports invalid or expired tickets as unverified while protected ro
 
 test('failed new challenges never downgrade, even with a second ticket header', async t => {
   const verify = mockSiteverify(t)
-  const issued = await (await request({ [challenge]: 'valid' })).json()
+  const issued = await (await request({ [challenge]: 'valid-example-challenge' })).json()
   for (const previous of ['', 'invalid', issued.turnstile_verified]) {
-    const response = await request({ [ticket]: previous, [challenge]: 'failed', Origin: embed })
+    const response = await request({ [ticket]: previous, [challenge]: 'failed-example-challenge', Origin: embed })
     assert.equal(response.status, 403)
     assert.equal(response.headers.get('Cache-Control'), noStore)
     assert.equal(response.headers.get('Access-Control-Allow-Origin'), embed)
@@ -262,7 +262,7 @@ test('login challenges reach only the selected admin request with Web Storage di
     if (url.endsWith('/siteverify')) {
       const token = JSON.parse(init.body).response
       challenges.push(token)
-      return Response.json({ success: token !== 'rejected' })
+      return Response.json({ success: token !== 'rejected-example-challenge' })
     }
     sent.push([url, init.headers[challenge]])
     if (!url.endsWith('/admin/api')) return Response.json({})
@@ -270,18 +270,44 @@ test('login challenges reach only the selected admin request with Web Storage di
     cache.push(response.headers.get('Cache-Control'))
     return response
   })
-  assert.equal((await login('admin', env.API_SECRET, 'rejected', 1)).error, 'verificationFailed')
-  assert.equal((await login('admin', 'wrong', 'first', 1)).error, 'invalidCredentials')
-  const accepted = await login('admin', env.API_SECRET, 'second', 1)
+  assert.equal((await login('admin', env.API_SECRET, 'rejected-example-challenge', 1)).error, 'verificationFailed')
+  assert.equal((await login('admin', 'wrong', 'first-example-challenge', 1)).error, 'invalidCredentials')
+  const accepted = await login('admin', env.API_SECRET, 'second-example-challenge', 1)
   assert.equal(accepted.status, 200)
   assert.ok(accepted.data.token)
   assert.equal(safeStorage.getItem(STORAGE.JWT_TOKEN), accepted.data.token)
   logout()
   await http.getAll('/api/servers')
-  assert.deepEqual(challenges, ['rejected', 'first', 'second'])
+  assert.deepEqual(challenges, ['rejected-example-challenge', 'first-example-challenge', 'second-example-challenge'])
   assert.deepEqual(cache, [noStore, noStore, noStore])
   assert.deepEqual(sent, [
-    [embed + '/admin/api', 'rejected'], [embed + '/admin/api', 'first'], [embed + '/admin/api', 'second'],
+    [embed + '/admin/api', 'rejected-example-challenge'], [embed + '/admin/api', 'first-example-challenge'], [embed + '/admin/api', 'second-example-challenge'],
     [monitor + '/api/servers', undefined], [embed + '/api/servers', undefined]
   ])
+})
+
+test('same-origin cookie and cross-site WS subprotocol require a fresh ticket bound to IP and UA', async t => {
+  const verify = mockSiteverify(t)
+  const client = { 'CF-Connecting-IP': '::1', 'User-Agent': 'example browser' }
+  const issued = await request({ ...client, [challenge]: 'valid-example-challenge' })
+  const cookie = issued.headers.get('Set-Cookie')
+  assert.match(cookie, /Max-Age=1800; Secure; HttpOnly; SameSite=Lax/)
+  const data = await issued.json()
+  const ws = (headers = {}) => request({ ...client, Upgrade: 'websocket', ...headers }, '/api/ws')
+  assert.equal((await request({}, '/api/ws')).status, 426)
+  assert.equal((await ws()).status, 403)
+  const proof = { Cookie: cookie.split(';')[0] }
+  assert.equal((await ws({ ...proof, 'User-Agent': 'different' })).status, 403)
+  assert.equal((await ws({ ...proof, 'CF-Connecting-IP': '::2' })).status, 403)
+  let calls = 0
+  env.METRICS_BROADCASTER = { idFromName() {}, get: () => ({ fetch: async () => { calls++; return { status: 101 } } }) }
+  t.after(() => { delete env.METRICS_BROADCASTER })
+  assert.equal((await ws(proof)).status, 101)
+  const subprotocol = 'cfsm-v1, cfsm-ts.' + Buffer.from(data.turnstile_verified, 'base64').toString('base64url')
+  assert.equal((await ws({ 'Sec-WebSocket-Protocol': subprotocol })).status, 101)
+  assert.equal(calls, 2)
+  for (const malformed of ['short', 'x'.repeat(2049), 'invalid value'.repeat(3)]) {
+    assert.equal((await request({ [challenge]: malformed })).status, 403)
+  }
+  assert.equal(verify.mock.callCount(), 1)
 })

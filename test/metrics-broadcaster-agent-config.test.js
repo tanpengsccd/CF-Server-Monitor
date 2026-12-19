@@ -353,7 +353,8 @@ test('Agent upgrade is owned by the hibernation runtime and does not set an all-
   assert.equal(attachment.authenticated, false);
   assert.equal(sent[0].protocol, 'update');
   await broadcaster.webSocketMessage(server, '{"type":"ping"}');
-  assert.deepEqual(sent[1], { type: 'pong' });
+  assert.equal(sent[1].type, 'error');
+  assert.equal(sent[1].code, 401);
 });
 
 test('WSS agent ack suggests configured realtime or idle report interval', () => {

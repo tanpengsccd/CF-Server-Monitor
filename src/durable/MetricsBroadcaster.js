@@ -9,7 +9,7 @@
 // - 兼容旧 POST 上报，/update 处理器在成功写入 DB 后会调用 /__do_push/<id>。
 //
 // - 前端订阅与 Agent 连接使用 DO WebSocket Hibernation API，闲置时休眠以节省资源。
-//   通过 setWebSocketAutoResponse 自动响应 ping，无需唤醒 DO。
+//   心跳由消息处理器校验会话后响应。
 
 import { AGENT_REPORT_KIND, isAgent, SessionRegistry, storeSubscription } from './metrics/sessionRegistry.js';
 import { withScheduling } from './metrics/subscriptionScheduler.js';
@@ -104,7 +104,7 @@ export class MetricsBroadcaster extends MetricsState {
     this.batchStats = { requests: 0, hosts: 0, replayOnly: 0 };
     this.closed = new WeakSet();
     this.frames = new WeakMap();
-    this.state.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
+    this.state.setWebSocketAutoResponse?.();
   }
 
   get sessions() {
@@ -113,7 +113,7 @@ export class MetricsBroadcaster extends MetricsState {
 
   async _ready(closing) {
     this.registry ??= new SessionRegistry(this, closing);
-    await this.registry.ready(this.state.storage);
+    await this.registry.ready();
     this.registry.activateLegacy();
   }
 
@@ -674,6 +674,7 @@ export class MetricsBroadcaster extends MetricsState {
   }
 
   async _handleAgentConfigChanged(request) {
+    this.knownServers = null;
     let body = null;
     try {
       body = await request.json();
@@ -824,6 +825,10 @@ export class MetricsBroadcaster extends MetricsState {
       return;
     }
 
+    if (!attachment.authenticated && (msg?.type === 'ping' || msg?.type === 'pong')) {
+      this._closeWsWithError(ws, 'Authentication required', 401);
+      return;
+    }
     if (msg?.type === 'pong') return;
     if (msg?.type === 'ping') return this._sendWsJson(ws, { type: 'pong' });
 
@@ -941,7 +946,9 @@ export class MetricsBroadcaster extends MetricsState {
       return new Response('Forbidden', { status: 403 });
     }
 
-    const settings = await loadSiteSettings(this.env.DB, { forceRefresh: true });
+    if (this.sessions.unauthenticated.size >= 16) return new Response(null, { status: 429 });
+    const settings = await loadSiteSettings(this.env.DB);
+    if (this.sessions.unauthenticated.size >= 16) return new Response(null, { status: 429 });
     const scheduleState = getWssReportScheduleState(settings);
     if (!scheduleState.active) {
       return wssUnavailableResponse(scheduleState);
@@ -957,6 +964,7 @@ export class MetricsBroadcaster extends MetricsState {
       v: 1, role: 'agent',
       kind: AGENT_REPORT_KIND,
       authenticated: false,
+      authDeadline: Date.now() + 10_000,
       serverId: '',
       historyPartitionId: 0,
       region: (request.headers.get('cf-ipcountry') || '').slice(0, 3),
@@ -1001,6 +1009,24 @@ export class MetricsBroadcaster extends MetricsState {
     });
   }
 
+  async _loadSubscriptionIds() {
+    if (this.knownServers?.expires > Date.now()) return;
+    this.loadingServers ??= (async () => {
+      const { results } = await this.env.DB.prepare('SELECT id, is_hidden FROM servers').all();
+      this.knownServers = {
+        ids: new Map(results.map(row => [String(row.id), Number(row.is_hidden) !== 1])),
+        expires: Date.now() + 120_000
+      };
+    })().finally(() => { this.loadingServers = null; });
+    await this.loadingServers;
+  }
+
+  _knownServer(id, view) {
+    if (this.knownServers) return this.knownServers.ids.has(id) &&
+      (view === 'admin' || this.knownServers.ids.get(id));
+    return this.sessions.byServer.has(id) || this.latestReportUpdates.has(id);
+  }
+
   async fetch(request) {
     await this._ready();
     const url = new URL(request.url);
@@ -1037,6 +1063,15 @@ export class MetricsBroadcaster extends MetricsState {
         return new Response('Invalid subscription scope', { status: 400 });
       }
 
+      const ip = (request.headers.get('X-CFSM-Client-IP') || request.headers.get('CF-Connecting-IP') || 'unknown').slice(0, 64);
+      const view = request.headers.get('X-CFSM-View') === 'admin' ? 'admin' : 'public';
+      if (!this.sessions.canAcceptFrontend(ip)) return new Response(null, { status: 429 });
+      await this._loadSubscriptionIds();
+      if (scope !== 'all' && !this._knownServer(scope, view)) return new Response(null, { status: 404 });
+      // Recheck after the await so simultaneous upgrades cannot overrun the cap.
+      if (!this.sessions.canAcceptFrontend(ip)) return new Response(null, { status: 429 });
+      const minutes = Number(request.headers.get('X-CFSM-Timeout'));
+      const expiresAt = minutes > 0 ? Date.now() + minutes * 60_000 : 0;
       // @ts-ignore - Cloudflare Workers 运行时提供 WebSocketPair
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
@@ -1045,12 +1080,13 @@ export class MetricsBroadcaster extends MetricsState {
       this.state.acceptWebSocket(server, ['frontend']);
       const initial = {
         role: 'frontend', v: 1, scope, serverIds: [],
-        view: request.headers.get('X-CFSM-View') === 'admin' ? 'admin' : 'public',
-        // Wait for the explicit filter before raising a table's demand.
-        pending: scope === 'all' ? Date.now() + 1000 : false
+        view, ip, expiresAt,
+        // An idle viewer must never raise realtime demand for the whole fleet.
+        visible: scope !== 'all'
       };
       server.serializeAttachment(initial);
       const changed = this.sessions.replace(server, initial);
+      if (expiresAt) this.sessions.armDeadline(server, expiresAt);
       if (changed.length) {
         const hints = this._applyDemandChanges(changed);
         if (this.state.waitUntil) this.state.waitUntil(hints);
@@ -1068,6 +1104,7 @@ export class MetricsBroadcaster extends MetricsState {
       }
 
       const responseHeaders = new Headers();
+      if (request.headers.get('Sec-WebSocket-Protocol') === 'cfsm-v1') responseHeaders.set('Sec-WebSocket-Protocol', 'cfsm-v1');
       if (origin && allowedOrigins.length > 0) {
         responseHeaders.set('Access-Control-Allow-Origin', origin);
         responseHeaders.set('Access-Control-Allow-Credentials', 'true');
@@ -1268,11 +1305,16 @@ export class MetricsBroadcaster extends MetricsState {
 
   async _dispatchMessage(ws, message) {
     await this._ready();
-    if (message === '{"type":"ping"}') {
-      this._sendWsJson(ws, { type: 'pong' });
-      return;
-    }
     const attachment = ws.deserializeAttachment() || {};
+    if (this.closed.has(ws) || ws.readyState >= 2) return;
+    if (isAgent(attachment) && !attachment.authenticated) {
+      if (Date.now() >= attachment.authDeadline) return ws.close(4001, 'auth timeout');
+      if (message === 'ping') return ws.close(4001, 'authentication required');
+    } else {
+      if (attachment.expiresAt && Date.now() >= attachment.expiresAt) return ws.close(4002, 'session timeout');
+      if (message === 'ping') return ws.send('pong');
+      if (message === '{"type":"ping"}') return this._sendWsJson(ws, { type: 'pong' });
+    }
     if (isAgent(attachment)) {
       try {
         await this._handleAgentReportMessage(ws, message, attachment);
@@ -1284,6 +1326,8 @@ export class MetricsBroadcaster extends MetricsState {
     }
     // 保留处理扩展消息的入口
     try {
+      if (typeof message !== 'string' || message.length > 40_000) return this._closeInvalidSubscription(ws);
+      if (attachment.lastSubscribe !== undefined && Date.now() - attachment.lastSubscribe < 1000) return;
       const msg = JSON.parse(message || '{}');
       if (msg && (msg.type === 'subscribe' || msg.type === 'unsubscribe')) {
         const current = attachment;
@@ -1306,17 +1350,12 @@ export class MetricsBroadcaster extends MetricsState {
           return;
         }
 
-        const serverIds = normalizedServerIds.ids;
-
-        const previous = this.sessions.frontends.get(ws);
-        const cleared = scope === 'all' && ids?.length === 0 && previous?.ids.size;
-        const value = await storeSubscription(ws, this.state.storage, {
-          view: current.view, scope, serverIds,
-          visible: msg.type !== 'unsubscribe' && msg.visible !== false && !cleared
-        });
+        if (current.ip) await this._loadSubscriptionIds();
+        const value = storeSubscription(ws, current, scope, normalizedServerIds.ids,
+          id => this._knownServer(id, current.view), msg.type !== 'unsubscribe' && msg.visible !== false);
+        if (!value) return;
         const changed = this.sessions.replace(ws, value);
-        this._sendWsJson(ws, { type: 'subscribed', ts: Date.now(), subscribed: scope, count: serverIds.length });
-        if (current.idsKey) await this.state.storage.delete(current.idsKey);
+        this._sendWsJson(ws, { type: 'subscribed', ts: Date.now(), subscribed: value.scope, count: value.serverIds.length });
         await this._applyDemandChanges(changed);
       }
     } catch {
@@ -1327,11 +1366,8 @@ export class MetricsBroadcaster extends MetricsState {
   async _applyDemandChanges(changed) {
     if (!this.sessions.tables) this._flushFrontendBroadcastBatch();
     if (!changed.length) return;
-    const released = changed.filter(id => !this.sessions.hasDemand(id));
-    await Promise.all([
-      this._hintAgentRealtimeIntervals(null, changed),
-      this._saveReplay(released)
-    ]);
+    // Persist replay only on agent ingestion, never on viewer activity.
+    await this._hintAgentRealtimeIntervals(null, changed);
   }
 
   async webSocketClose(ws, code, reason) {
@@ -1356,7 +1392,6 @@ export class MetricsBroadcaster extends MetricsState {
       if (!this.sessions.agents.size) await this._scheduleAgentWssHourAlarm({});
     } else {
       const changed = this.sessions.replace(ws, null);
-      if (a.idsKey) await this.state.storage.delete(a.idsKey);
       await this._applyDemandChanges(changed);
     }
   }

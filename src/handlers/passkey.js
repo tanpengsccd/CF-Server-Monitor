@@ -1,3 +1,4 @@
+import { clientBinding } from '../utils/turnstileTicket.js';
 import {
   generateRegistrationOptions,
   verifyRegistrationResponse,
@@ -84,6 +85,44 @@ async function ensureTables(db) {
     ON passkey_login_rate(window_start)
   `)]);
   initializedDatabases.add(db);
+}
+
+const registrations = new WeakMap();
+const loginWindows = new WeakMap();
+
+// No schema creation, challenge writes or cleanup on public empty-site probes.
+export async function hasRegisteredPasskeys(db) {
+  const cached = registrations.get(db);
+  if (cached && Date.now() < cached.expires) return cached.value;
+  let value;
+  try {
+    value = Boolean(await db.prepare('SELECT 1 AS present FROM passkey_credentials LIMIT 1').first());
+  } catch (error) {
+    if (!/no such table: (?:main\.)?passkey_credentials/i.test(error.message)) throw error;
+    value = false;
+  }
+  registrations.set(db, { value, expires: Date.now() + 120_000 });
+  return value;
+}
+
+function allowLoginAttempt(db, key, start) {
+  let current = loginWindows.get(db);
+  if (!current || current.start !== start) {
+    current = { start, counts: new Map() };
+    loginWindows.set(db, current);
+  }
+  const counts = current.counts;
+  const count = counts.get(key) || 0;
+  if (count >= LOGIN_CHALLENGE_IP_RATE_LIMIT) return false;
+  if (counts.size >= 4096 && !count) counts.delete(counts.keys().next().value);
+  counts.set(key, count + 1);
+  return true;
+}
+
+function limited() {
+  return Response.json({ error: 'passkeyRateLimited', code: 429 }, {
+    status: 429, headers: { 'Retry-After': '60' }
+  });
 }
 
 async function loginRateScope(request, env, windowStart) {
@@ -193,21 +232,34 @@ async function dispatchPasskeyAction({ request, env, sys, data }) {
   if (!trusted) return createBadRequestResponse('passkeyOriginInvalid');
   const { origin, rpID } = trusted;
   const db = env.DB;
+  const isOptions = data.action === 'passkey_login_options';
+  const isVerify = data.action === 'passkey_login_verify';
+  const now = Date.now();
+  const windowStart = Math.floor(now / LOGIN_CHALLENGE_WINDOW_MS) * LOGIN_CHALLENGE_WINDOW_MS;
+  let ipScope;
+  let session = '';
+  if (isOptions || isVerify) {
+    if (!await hasRegisteredPasskeys(db)) return createBadRequestResponse('passkeyNotRegistered');
+    ipScope = await loginRateScope(request, env, windowStart);
+    if (!allowLoginAttempt(db, data.action + ipScope, windowStart)) return limited();
+    const protectedLogin = [sys?.turnstile_enabled, sys?.turnstile_login_enabled]
+      .some(value => value === 'true' || value === true);
+    if (protectedLogin && !hasAppPasswordAccess(request, sys)) {
+      if (isOptions && !await verifyTurnstileToken(request.headers.get('X-Turnstile-Token'), sys.turnstile_secret_key)) {
+        return createErrorResponse(new AppError('verificationFailed', 403), false);
+      }
+      // Siteverify tokens are single-use. Only a verified options request can
+      // create this binding, consumed atomically by the matching assertion.
+      session = 'turnstile:' + await clientBinding(request);
+    }
+  }
   await ensureTables(db);
 
-  if (data.action === 'passkey_login_options') {
-    const turnstileEnabled = [sys?.turnstile_enabled, sys?.turnstile_login_enabled]
-      .some(value => value === 'true' || value === true);
-    if (turnstileEnabled && !hasAppPasswordAccess(request, sys) && !await verifyTurnstileToken(request.headers.get('X-Turnstile-Token'), sys?.turnstile_secret_key || '')) {
-      return createErrorResponse(new AppError('verificationFailed', 403));
-    }
+  if (isOptions) {
     // Prepare a fresh challenge locally, then persist it and fetch the allowed
     // credentials in one D1 round trip before opening the device prompt.
     const challenge = crypto.getRandomValues(new Uint8Array(32));
-    const now = Date.now();
-    const windowStart = Math.floor(now / LOGIN_CHALLENGE_WINDOW_MS) * LOGIN_CHALLENGE_WINDOW_MS;
     const id = toB64(crypto.getRandomValues(new Uint8Array(32)));
-    const ipScope = await loginRateScope(request, env, windowStart);
     // D1 batches execute transactionally. The conditional insert and the
     // counter update must stay together so concurrent requests cannot exceed
     // the limits. The counter remains after a challenge is consumed.
@@ -216,10 +268,10 @@ async function dispatchPasskeyAction({ request, env, sys, data }) {
       db.prepare('DELETE FROM passkey_login_rate WHERE window_start < ?').bind(windowStart - LOGIN_CHALLENGE_WINDOW_MS),
       db.prepare(`
         INSERT INTO passkey_challenges (id, challenge, kind, origin, session_hash, expires_at)
-        SELECT ?, ?, 'login', ?, '', ?
+        SELECT ?, ?, 'login', ?, ?, ?
         WHERE (SELECT COUNT(*) FROM passkey_challenges WHERE kind = 'login' AND expires_at >= ?) < ?
           AND COALESCE((SELECT issued FROM passkey_login_rate WHERE scope = ? AND window_start = ?), 0) < ?
-      `).bind(id, toB64(challenge), origin, now + CHALLENGE_TTL_MS, now, LOGIN_CHALLENGE_CAPACITY, ipScope, windowStart, LOGIN_CHALLENGE_IP_RATE_LIMIT),
+      `).bind(id, toB64(challenge), origin, session, now + CHALLENGE_TTL_MS, now, LOGIN_CHALLENGE_CAPACITY, ipScope, windowStart, LOGIN_CHALLENGE_IP_RATE_LIMIT),
       db.prepare(`
         INSERT INTO passkey_login_rate (scope, window_start, issued)
         SELECT ?, ?, 1 WHERE EXISTS (SELECT 1 FROM passkey_challenges WHERE id = ?)
@@ -227,12 +279,7 @@ async function dispatchPasskeyAction({ request, env, sys, data }) {
       `).bind(ipScope, windowStart, id),
       credentialDescriptorsQuery(db, rpID)
     ]);
-    if (!results[2].meta?.changes) {
-      return new Response(JSON.stringify({ error: 'passkeyRateLimited', code: 429 }), {
-        status: 429,
-        headers: { 'Content-Type': 'application/json', 'Retry-After': '60' }
-      });
-    }
+    if (!results[2].meta?.changes) return limited();
     const options = await generateAuthenticationOptions({
       rpID,
       challenge,
@@ -243,8 +290,9 @@ async function dispatchPasskeyAction({ request, env, sys, data }) {
     return createSuccessResponse({ options, challengeId: id });
   }
 
-  if (data.action === 'passkey_login_verify') {
-    const challenge = await consumeChallenge(db, data.challengeId, 'login', origin);
+  if (isVerify) {
+    const challenge = await consumeChallenge(db, data.challengeId, 'login', origin, session);
+    if (!challenge && session) return createErrorResponse(new AppError('verificationFailed', 403), false);
     if (!challenge) return createBadRequestResponse('passkeyChallengeInvalid');
     if (!isSameOriginClientData(data.credential)) return createBadRequestResponse('passkeyVerificationFailed');
     const row = await db.prepare('SELECT id, public_key, counter, transports FROM passkey_credentials WHERE id = ? AND rp_id = ?').bind(String(data.credential?.id || ''), rpID).first();
@@ -317,12 +365,14 @@ async function dispatchPasskeyAction({ request, env, sys, data }) {
       VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING
     `).bind(cred.id, rpID, toB64(cred.publicKey), cred.counter, JSON.stringify(cred.transports || []), name, Date.now()).run();
     if (!inserted.meta?.changes) return createBadRequestResponse('passkeyVerificationFailed');
+    registrations.delete(db);
     return createSuccessResponse({ success: true });
   }
 
   if (data.action === 'passkey_delete') {
     if (!await verifyCurrentPassword(data, env, sys)) return createBadRequestResponse('invalidCredentials');
     await db.prepare('DELETE FROM passkey_credentials WHERE id = ? AND rp_id = ?').bind(String(data.id || ''), rpID).run();
+    registrations.delete(db);
     return createSuccessResponse({ success: true });
   }
   return createBadRequestResponse('unknownAction');

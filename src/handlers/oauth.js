@@ -14,6 +14,9 @@
 //   - Reuses existing admin credentials & revocable api_tokens table (visible & revocable in /admin).
 //   - Preserves Cloudflare Free Plan efficiency (0 D1 writes on discovery/DCR/refresh, 120s cache on MCP auth).
 
+import { readBoundedText, readBoundedJson } from '../utils/requestBody.js';
+import { reserveLogin } from '../utils/loginLimit.js';
+import { verifyTurnstileToken } from '../utils/common.js';
 import { validateCredentials } from '../middleware/auth.js';
 import { isValidJwtSecret, loadSiteSettings } from '../utils/settings.js';
 import {
@@ -38,10 +41,6 @@ const ACCESS_TOKEN_TTL_SECONDS = 3600; // 1 hour
 const REFRESH_TOKEN_TTL_DAYS = 90;
 const AUTH_CODE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const CSRF_TTL_MS = 15 * 60 * 1000; // 15 minutes
-
-const OAUTH_LOGIN_WINDOW_MS = 15 * 60 * 1000;
-const OAUTH_LOGIN_MAX_FAILURES = 10;
-const oauthLoginFailures = new Map();
 
 const ALLOWED_AUTH_METHODS = new Set(['none', 'client_secret_post', 'client_secret_basic']);
 const OAUTH_EXACT_PATHS = new Set([
@@ -351,38 +350,6 @@ function resolveAdminUsername(env, sys) {
       : 'admin';
 }
 
-function checkLoginRateLimit(ip, now = Date.now()) {
-  const key = ip || 'unknown';
-  const entry = oauthLoginFailures.get(key);
-  if (!entry) return true;
-  if (now - entry.windowStart > OAUTH_LOGIN_WINDOW_MS) {
-    oauthLoginFailures.delete(key);
-    return true;
-  }
-  return entry.count < OAUTH_LOGIN_MAX_FAILURES;
-}
-
-function recordLoginFailure(ip, now = Date.now()) {
-  const key = ip || 'unknown';
-  const entry = oauthLoginFailures.get(key);
-  if (!entry || now - entry.windowStart > OAUTH_LOGIN_WINDOW_MS) {
-    oauthLoginFailures.set(key, { count: 1, windowStart: now });
-  } else {
-    entry.count += 1;
-  }
-  if (oauthLoginFailures.size > 500) {
-    for (const [k, v] of oauthLoginFailures.entries()) {
-      if (now - v.windowStart > OAUTH_LOGIN_WINDOW_MS) {
-        oauthLoginFailures.delete(k);
-      }
-    }
-  }
-}
-
-function clearLoginFailures(ip) {
-  if (ip) oauthLoginFailures.delete(ip);
-}
-
 function redirectWithParams(redirectUri, params) {
   const target = new URL(redirectUri);
   for (const [k, v] of Object.entries(params)) {
@@ -410,7 +377,7 @@ function renderHtmlPage(html, status = 200, extraHeaders = {}) {
       // Omit form-action intentionally: CSP3 enforces form-action across the entire
       // post-submission 302 redirect chain (e.g. -> oauth-redirect.googleusercontent.com -> gemini.google.com),
       // which would silently block OAuth callbacks in Chromium/Safari.
-      'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+      'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; script-src https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; frame-ancestors 'none'",
       ...extraHeaders
     }
   });
@@ -443,7 +410,7 @@ function renderConsentHtml({
   siteTitle,
   clientName,
   redirectHost,
-  defaultUsername,
+  turnstileKey,
   selectedScope,
   params,
   csrfToken,
@@ -508,12 +475,14 @@ function renderConsentHtml({
       <input type="hidden" name="csrf_token" value="${escapeHtml(csrfToken)}">
       <div class="field">
         <label for="username">管理员用户名</label>
-        <input id="username" name="username" type="text" value="${escapeHtml(defaultUsername)}" autocomplete="username" required>
+        <input id="username" name="username" type="text" placeholder="请输入管理员用户名" autocomplete="username" required>
       </div>
       <div class="field">
         <label for="password">管理员密码</label>
         <input id="password" name="password" type="password" placeholder="请输入后台管理员密码" autocomplete="current-password" autofocus>
       </div>
+      ${turnstileKey ? `<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+      <div class="cf-turnstile" data-sitekey="${escapeHtml(turnstileKey)}"></div>` : ''}
       <div class="field">
         <label>授予权限范围</label>
         <div class="scopes">
@@ -628,8 +597,9 @@ async function handleDynamicClientRegister(request, env, sys) {
 
   let body;
   try {
-    body = await request.json();
-  } catch (_) {
+    body = await readBoundedJson(request);
+  } catch (e) {
+    if (e.code === 413) throw e;
     return oauthErrorJson('invalid_client_metadata', 'Request body must be valid JSON', 400);
   }
 
@@ -688,7 +658,7 @@ async function handleDynamicClientRegister(request, env, sys) {
 
 async function parseFormOrJsonBody(request) {
   const ct = String(request.headers.get('Content-Type') || '').toLowerCase();
-  const raw = await request.text();
+  const raw = await readBoundedText(request);
   if (ct.includes('application/json')) {
     try {
       const parsed = JSON.parse(raw || '{}');
@@ -749,7 +719,8 @@ async function handleAuthorizeEndpoint(request, env, sys) {
   const origin = getCanonicalOrigin(request);
   const secret = getOAuthSigningSecret(env, sys);
   const siteTitle = (sys?.site_title && String(sys.site_title).trim()) || 'CF Server Monitor';
-  const defaultUsername = resolveAdminUsername(env, sys);
+  const requireTurnstile = [sys?.turnstile_enabled, sys?.turnstile_login_enabled].some(v => v === 'true' || v === true);
+  const turnstileKey = requireTurnstile ? sys.turnstile_site_key : '';
 
   let rawParams;
   if (method === 'GET') {
@@ -849,7 +820,7 @@ async function handleAuthorizeEndpoint(request, env, sys) {
       siteTitle,
       clientName: client.n,
       redirectHost,
-      defaultUsername,
+      turnstileKey,
       selectedScope: defaultScope,
       params: preservedParams,
       csrfToken
@@ -874,7 +845,7 @@ async function handleAuthorizeEndpoint(request, env, sys) {
       siteTitle,
       clientName: client.n,
       redirectHost,
-      defaultUsername,
+      turnstileKey,
       selectedScope: rawParams.granted_scope === 'read' ? 'read' : defaultScope,
       params: preservedParams,
       csrfToken: freshCsrf,
@@ -894,8 +865,13 @@ async function handleAuthorizeEndpoint(request, env, sys) {
     return resp;
   }
 
-  const clientIp = extractClientIp(request);
-  if (!checkLoginRateLimit(clientIp)) {
+  if (requireTurnstile && !await verifyTurnstileToken(
+    rawParams['cf-turnstile-response'] || request.headers.get('X-Turnstile-Token'), sys.turnstile_secret_key
+  )) {
+    return renderErrorHtml('验证失败', '请返回授权页并重新完成人机验证。', 403);
+  }
+  const resetFailures = reserveLogin(request);
+  if (!resetFailures) {
     return renderErrorHtml('请求过于频繁 (429)', '管理员密码错误次数过多，请 15 分钟后再试。', 429);
   }
 
@@ -905,7 +881,6 @@ async function handleAuthorizeEndpoint(request, env, sys) {
   const grantedScope = rawParams.granted_scope === 'read' ? 'read' : 'full';
 
   if (!credResult?.valid) {
-    recordLoginFailure(clientIp);
     const freshCsrf = await signTaggedToken(OAUTH_CSRF_PREFIX, {
       n: crypto.randomUUID(),
       exp: Math.floor((Date.now() + CSRF_TTL_MS) / 1000)
@@ -914,7 +889,7 @@ async function handleAuthorizeEndpoint(request, env, sys) {
       siteTitle,
       clientName: client.n,
       redirectHost,
-      defaultUsername: username || defaultUsername,
+      turnstileKey,
       selectedScope: grantedScope,
       params: preservedParams,
       csrfToken: freshCsrf,
@@ -924,7 +899,7 @@ async function handleAuthorizeEndpoint(request, env, sys) {
     });
   }
 
-  clearLoginFailures(clientIp);
+  resetFailures();
 
   const nowMs = Date.now();
   const codeExpiresAt = nowMs + AUTH_CODE_TTL_MS;
@@ -1186,6 +1161,15 @@ async function handleRevokeEndpoint(request, env, sys) {
 }
 
 export async function handleOAuthRequest(request, env, sys = null) {
+  try {
+    return await dispatchOAuth(request, env, sys);
+  } catch (e) {
+    if (e.code === 413) return oauthErrorJson('invalid_request', 'Payload too large', 413);
+    throw e;
+  }
+}
+
+async function dispatchOAuth(request, env, sys) {
   const url = new URL(request.url);
   const path = url.pathname;
 

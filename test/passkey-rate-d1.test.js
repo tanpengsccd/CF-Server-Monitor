@@ -1,3 +1,4 @@
+import { seedPasskey } from './passkey-d1.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Miniflare } from 'miniflare';
@@ -13,6 +14,7 @@ test('Miniflare D1 enforces the rate limit atomically and restores access in the
   let now = 1800000000000;
   try {
     const db = await miniflare.getD1Database('DB');
+    await seedPasskey(db);
     const env = { DB: db, API_SECRET: 'test-secret-with-sufficient-entropy' };
     const invoke = () => handlePasskeyAction({
       request: new Request('https://example.com/admin/api', {

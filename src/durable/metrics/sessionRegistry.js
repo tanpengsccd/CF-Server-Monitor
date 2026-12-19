@@ -21,6 +21,8 @@ function subscription(a) {
 
 export class SessionRegistry {
   agents = new Set();
+  unauthenticated = new Set();
+  deadlines = new Map();
   waiting = new Set();
   byServer = new Map();
   frontends = new Map();
@@ -46,31 +48,23 @@ export class SessionRegistry {
           } else owner._restoreCheckpoint(a);
         }
       } else if (a.idsKey) {
-        this.pending ??= [];
-        this.pending.push([ws, a]);
+        // Retire pre-upgrade, disk-backed subscriptions without touching storage.
+        ws.close(1013, 'resubscribe');
       } else {
         this.replace(ws, a);
+        if (a.expiresAt) this.armDeadline(ws, a.expiresAt);
       }
     }
   }
 
-  async ready(storage) {
+  async ready() {
     if (!this.pending?.length) return;
     if (!this.loading) {
       this.loading = (async () => {
-        const restore = async ([ws, a]) => {
-          if (isAgent(a)) {
-            await this.owner._loadDisconnectedHistory(a.serverId, a.revision);
-            const state = this.owner.agentHistoryWrites.get(a.serverId);
-            if (state) state.onDisk = true;
-            return;
-          }
-          const serverIds = await storage.get(a.idsKey);
-          if (!Array.isArray(serverIds)) {
-            ws.close(1013, 'resubscribe');
-            return;
-          }
-          this.replace(ws, { ...a, serverIds });
+        const restore = async ([, a]) => {
+          await this.owner._loadDisconnectedHistory(a.serverId, a.revision);
+          const state = this.owner.agentHistoryWrites.get(a.serverId);
+          if (state) state.onDisk = true;
         };
         for (let i = 0; i < this.pending.length; i += 8) {
           await Promise.all(this.pending.slice(i, i + 8).map(restore));
@@ -81,14 +75,49 @@ export class SessionRegistry {
     await this.loading;
   }
 
+  cancelDeadline(ws) {
+    clearTimeout(this.deadlines.get(ws));
+    this.deadlines.delete(ws);
+  }
+
+  armDeadline(ws, expiresAt, agent = false) {
+    this.cancelDeadline(ws);
+    const timer = setTimeout(() => {
+      this.deadlines.delete(ws);
+      try {
+        if (agent && this.unauthenticated.has(ws)) ws.close(4001, 'auth timeout');
+        if (!agent && this.frontends.has(ws)) ws.close(4002, 'session timeout');
+      } catch { /* Already closed. */ }
+    }, Math.max(0, expiresAt - Date.now()));
+    timer.unref?.();
+    this.deadlines.set(ws, timer);
+  }
+
+  canAcceptFrontend(ip) {
+    if (this.frontends.size >= 120) return false;
+    let count = 0;
+    for (const sub of this.frontends.values()) {
+      if ((sub.ip || 'unknown') === ip && ++count >= 6) return false;
+    }
+    return true;
+  }
+
   trackAgent(ws, a) {
     this.agents.add(ws);
-    if (!a.authenticated || !a.serverId) return;
+    if (!a.authenticated || !a.serverId) {
+      this.unauthenticated.add(ws);
+      this.armDeadline(ws, a.authDeadline || Date.now() + 10_000, true);
+      return;
+    }
+    this.unauthenticated.delete(ws);
+    this.cancelDeadline(ws);
     if (!this.byServer.has(a.serverId)) this.byServer.set(a.serverId, new Set());
     this.byServer.get(a.serverId).add(ws);
   }
 
   forgetAgent(ws, id) {
+    this.cancelDeadline(ws);
+    this.unauthenticated.delete(ws);
     this.agents.delete(ws);
     const group = this.byServer.get(id);
     if (group?.delete(ws) && !group.size) this.byServer.delete(id);
@@ -124,7 +153,10 @@ export class SessionRegistry {
     if (next?.pending) this.waiting.add(ws);
     else this.waiting.delete(ws);
     if (next) this.frontends.set(ws, next);
-    else this.frontends.delete(ws);
+    else {
+      this.cancelDeadline(ws);
+      this.frontends.delete(ws);
+    }
     this.count(next, 1);
     return [...before.keys()].filter(id => before.get(id) !== this.hasDemand(id));
   }
@@ -151,20 +183,24 @@ export class SessionRegistry {
   }
 }
 
-export async function storeSubscription(ws, storage, a) {
-  const value = { v: 1, role: 'frontend', scope: a.scope, view: a.view,
-    visible: a.visible !== false, serverIds: a.serverIds };
-  // All IDs are validated ASCII. Leave room for structured-clone overhead.
-  if (JSON.stringify(value).length > 1500) {
-    value.idsKey = 'subscription:' + crypto.randomUUID();
-    await storage.put(value.idsKey, value.serverIds);
-    delete value.serverIds;
+// IDs have already passed the ASCII alphabet and length checks. An empty
+// result must never turn a rejected filter into demand for every server.
+export function storeSubscription(ws, current, scope, ids, known, visible, now = Date.now()) {
+  if (current.lastSubscribe !== undefined && now - current.lastSubscribe < 1000) return null;
+  const value = {
+    v: 1, role: 'frontend', view: current.view, ip: current.ip, expiresAt: current.expiresAt,
+    lastSubscribe: now, scope: scope === 'all' || known(scope) ? scope : 'all',
+    visible: false, serverIds: []
+  };
+  let bytes = new TextEncoder().encode(JSON.stringify(value)).length;
+  const candidates = scope === 'all' ? ids : [scope];
+  for (const id of candidates) {
+    if (!known(id)) continue;
+    bytes += id.length + 3;
+    if (bytes > 1400) break;
+    value.serverIds.push(id);
   }
-  try {
-    ws.serializeAttachment(value);
-  } catch (error) {
-    if (value.idsKey) await storage.delete(value.idsKey);
-    throw error;
-  }
-  return { ...value, serverIds: a.serverIds };
+  value.visible = !!visible && value.serverIds.length > 0;
+  ws.serializeAttachment(value);
+  return value;
 }

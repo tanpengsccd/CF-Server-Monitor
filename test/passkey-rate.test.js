@@ -1,3 +1,4 @@
+import { seedPasskey } from './passkey-d1.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { handlePasskeyAction, LOGIN_CHALLENGE_IP_RATE_LIMIT, LOGIN_CHALLENGE_CAPACITY, LOGIN_CHALLENGE_WINDOW_MS } from '../src/handlers/passkey.js';
@@ -8,6 +9,7 @@ const sqliteAvailable = major > 22 || (major === 22 && minor >= 5);
 
 async function setup(t) {
   const db = await createPasskeyTestDb();
+  await seedPasskey(db);
   t.after(() => db.close());
   const env = { DB: db, API_SECRET: 'test-secret-with-sufficient-entropy' };
   const invoke = (action, data = {}, ip = null, extraHeaders = {}) => handlePasskeyAction({

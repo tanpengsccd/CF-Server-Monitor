@@ -12,7 +12,7 @@
 const TURNSTILE_VERIFY_TIMEOUT_MS = 5000;
 
 export async function verifyTurnstileToken(token, secretKey) {
-  if (!token || !secretKey) {
+  if (!secretKey || typeof token !== 'string' || !/^[A-Za-z0-9_.=+\/-]{20,2048}$/.test(token)) {
     return false;
   }
 

@@ -219,17 +219,17 @@ test('Passkey registration and authentication enforce WebAuthn security', { skip
     sys.turnstile_secret_key = 'test-secret';
     globalThis.fetch = async (url, options) => {
       assert.equal(url, 'https://challenges.cloudflare.com/turnstile/v0/siteverify');
-      assert.equal(JSON.parse(options.body).response, 'test-token');
+      assert.equal(JSON.parse(options.body).response, 'example-turnstile-token');
       calls++;
       return Response.json({ success: true });
     };
     try {
-      const begin = await request('passkey_login_options', {}, { headers: { 'X-Turnstile-Token': 'test-token' } });
+      const begin = await request('passkey_login_options', {}, { headers: { 'CF-Connecting-IP': '::1', 'X-Turnstile-Token': 'example-turnstile-token' } });
       assert.equal(begin.status, 200, JSON.stringify(begin));
       const { challengeId, options } = begin.body;
       const login = await request('passkey_login_verify', {
         challengeId, credential: auth.assertion({ challenge: options.challenge, counter: 2 })
-      });
+      }, { headers: { 'CF-Connecting-IP': '::1' } });
       assert.equal(login.status, 200, JSON.stringify(login));
       assert.equal(calls, 1);
     } finally {
