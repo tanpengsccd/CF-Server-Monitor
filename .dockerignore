@@ -1,0 +1,28 @@
+# Git 与本地元数据
+.git
+.github
+.gitignore
+.DS_Store
+Thumbs.db
+
+# 依赖与构建产物（在镜像 Builder 阶段重新生成）
+node_modules
+dist
+docker/dist
+.wrangler
+
+# 本地数据卷、密钥与日志
+data
+.env
+.env.*
+!.env.example
+*.log
+npm-debug.log*
+
+# 文档、测试与非运行期目录
+docs
+test
+donate
+theme
+*.md
+LICENSE

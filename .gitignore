@@ -37,6 +37,8 @@ yarn-error.log*
 .DS_Store
 Thumbs.db
 
-# Cloudflare Workers
+# Cloudflare Workers & Docker 本地运行产物
 .wrangler/
 dist/
+docker/dist/
+data/

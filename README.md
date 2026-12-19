@@ -7,8 +7,13 @@
 <p><a href="README.md">简体中文</a> · <a href="README-en.md">English</a></p>
 
 <p>
+  <a href="https://deploy.workers.cloudflare.com/?url=https://github.com/tanpengsccd/CFSMX"><img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare"></a>
+</p>
+
+<p>
   <a href="version.json"><img src="https://img.shields.io/badge/Workers-2.8.8%20Beta3-F38020?style=flat-square&logo=cloudflare&logoColor=white" alt="Cloudflare Workers"></a>
   <img src="https://img.shields.io/badge/Stack-D1%20%2B%20DO-059669?style=flat-square&logo=cloudflareworkers&logoColor=white" alt="D1 + Durable Objects">
+  <a href="docs/DEPLOY.md#方式二推荐--自托管-vpsnas1paneldocker-compose-一条命令部署"><img src="https://img.shields.io/badge/Docker-amd64%20%7C%20arm64-2496ED?style=flat-square&logo=docker&logoColor=white" alt="Docker Multi-Arch"></a>
   <a href="API.md"><img src="https://img.shields.io/badge/REST%20API%20v1-28%20Endpoints-0284C7?style=flat-square" alt="REST API v1"></a>
   <a href="docs/AI-MCP.md"><img src="https://img.shields.io/badge/MCP%20%2B%20OAuth%202.1-22%20Tools-7C3AED?style=flat-square" alt="MCP + OAuth 2.1"></a>
   <a href="https://github.com/tanpengsccd/cfsm-utools-plugin"><img src="https://img.shields.io/badge/Desktop-uTools%20Suite-0F766E?style=flat-square" alt="uTools Suite"></a>
@@ -47,18 +52,19 @@
 
 ```mermaid
 flowchart LR
-  User["浏览器 / AI MCP / uTools"] -- "HTTPS / 按需 WSS" --> CF["你的 Cloudflare Worker + D1 + DO"]
+  User["浏览器 / AI MCP / uTools"] -- "HTTPS / 按需 WSS" --> CF["你的 Cloudflare Worker / Docker 容器"]
   VPS["被监控小鸡 (~12MB Go 探针)"] -- "单向外发 HTTPS POST（免开入站口）" --> CF
 ```
 
-- **部署在哪里**：控制端全托管在**你的 Cloudflare Workers + D1 + Durable Objects**，无需额外中控机；小鸡只跑 ~12 MB Go 探针。
-- **流量经过谁**：访客与探针只连**你自己的 Cloudflare 边缘 Worker**，零作者/第三方中转；仅安装更新时从 GitHub Release 拉包并做 SHA-256 校验。
+- **部署在哪里**：控制端可零服务器托管在**你的 Cloudflare Workers + D1 + Durable Objects**，或用 **Docker（`workerd` 原生引擎 + `/data` SQLite 卷）**自托管在任意 VPS/NAS；小鸡只跑 ~12 MB Go 探针。
+- **流量经过谁**：访客与探针只连**你自己的控制端实例**，零作者/第三方中转；仅安装更新时从 GitHub Release 拉包并做 SHA-256 校验。
 - **怎么发数据**：探针**纯单向外发**，无需开放入站端口；平时 30–60s 节能上报，有人看页时按需切 WSS 秒推，关页自动降频。
 - **安全与共存**：无 WebSSH 远控、支持 `cfsm` 非 root 运行、私有 CMDB 旁表对访客零泄露、API 令牌禁改密；内置多面板引导脚本支持单机共存多个面板。[完整架构与多面板共存说明 →](docs/ARCHITECTURE.md)
 
 ## 30 秒极速上手
 
-- **Web 部署**：Fork 本仓 → Cloudflare Workers 导入（Build: `npm run build:frontend` / Deploy: `npx wrangler deploy`）→ 配置 `API_SECRET` 与 D1（[完整部署与环境变量 →](docs/DEPLOY.md)）
+- **免费云一键部署（推荐）**：[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/tanpengsccd/CFSMX) 点击按钮自动建 D1 / DO 并上线，填入 `API_SECRET` 即可使用；前往新建 GitHub 仓库的 **Actions** 启用一次 `Upstream Sync` 即可每日自动追新（[详细步骤 →](docs/DEPLOY.md)）
+- **Docker 一条命令自托管**：`cp .env.example .env` 填入 `API_SECRET` 后执行 `docker compose up -d`（默认映射 `:8787`，数据持久化在 `./data`）；如需每日自动升级镜像，改用 `docker compose --profile auto-update up -d`（[反代与备份指南 →](docs/DEPLOY.md)）
 - **AI Web 直连**：在 Claude Web / Gemini Web 填入 `https://panel.example.com/mcp`，自动走 OAuth 2.1 授权（[完整 AI / MCP 指南 →](docs/AI-MCP.md)）
 - **uTools 套件**：安装 [cfsm-utools-plugin](https://github.com/tanpengsccd/cfsm-utools-plugin)，填面板地址一键跳签 Token，主框敲 `sm` / `vps` 秒搜、一键 SSH 与 10 秒防误删
 
@@ -77,13 +83,7 @@ flowchart LR
 </details>
 
 <details>
-<summary>📦 本地 CLI 部署与核心环境变量</summary>
-
-```bash
-git clone https://github.com/tanpengsccd/CFSMX.git && cd CFSMX && npm ci
-npx wrangler d1 create server-monitor-db    # 将 database_id 填入 wrangler.toml
-npx wrangler secret put API_SECRET && npm run deploy
-```
+<summary>⚙️ 核心环境变量速查</summary>
 
 | 变量名 | 必填 | 说明 |
 | :--- | :---: | :--- |
@@ -91,7 +91,7 @@ npx wrangler secret put API_SECRET && npm run deploy
 | `MCP_API_KEY` | 否 | `/mcp` 与 `/api/v1/*` 兜底密钥（≥16 位，推荐后台签发可吊销 Token） |
 | `CORS_ALLOWED_ORIGINS` | 否 | 独立前台或多站点跨域白名单（英文逗号分隔） |
 
-GitHub Actions、静态前台、完整变量与安全加固见 [docs/DEPLOY.md](docs/DEPLOY.md)。
+进阶 Fork 导入、Wrangler CLI、GitHub Actions、静态前台、完整变量与安全加固见 [docs/DEPLOY.md](docs/DEPLOY.md)。
 
 </details>
 
@@ -100,7 +100,7 @@ GitHub Actions、静态前台、完整变量与安全加固见 [docs/DEPLOY.md](
 | 资源 | 说明 |
 | :--- | :--- |
 | [架构原理与多面板共存](docs/ARCHITECTURE.md) | 零基础看懂 Workers/D1/DO 与探针单向上报、四层安全隔离及单机多面板共存指南 |
-| [部署与环境指南](docs/DEPLOY.md) | Workers / CLI / GitHub Actions / 静态前台部署、环境变量、安全加固与 Free Plan 护航 |
+| [部署与环境指南](docs/DEPLOY.md) | Cloudflare 一键部署+自动追新、Docker Compose 自托管、反代/备份与进阶 CLI 部署 |
 | [AI & MCP 接入指南](docs/AI-MCP.md) | Claude Web / Gemini Web OAuth 2.1 零密钥直连、IDE 配置、多站点 `stdio` 桥接与 OpenAPI 3.1 |
 | [完整 API 手册](API.md) | 28 个 REST API v1 端点、22 个 MCP 工具、WebSocket、探针上报与完整数据结构 |
 | [cfsm-utools-plugin](https://github.com/tanpengsccd/cfsm-utools-plugin) · [emerald-light](https://github.com/tanpengsccd/cf-server-monitor-theme-emerald-light) | uTools 桌面速查插件套件 & 官方验证配套 Gen-2 翡翠浅色 / 双态主题 |

@@ -1,0 +1,32 @@
+services:
+  cfsmx:
+    image: ghcr.io/tanpengsccd/cfsmx:latest
+    # 如需基于本地源码自行构建镜像，可取消下一行注释并运行 docker compose up -d --build
+    # build: .
+    container_name: cfsmx
+    restart: unless-stopped
+    ports:
+      - "${CFSMX_PORT:-8787}:8787"
+    volumes:
+      - ./data:/data
+    environment:
+      API_SECRET: ${API_SECRET:?请在 .env 中设置 API_SECRET}
+      API_USER_NAME: ${API_USER_NAME:-}
+      CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:-}
+      MCP_API_KEY: ${MCP_API_KEY:-}
+      API_BASE: ${API_BASE:-}
+      TZ: ${TZ:-UTC}
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
+
+  # 可选自动更新服务：使用 `docker compose --profile auto-update up -d` 启用
+  # 说明：原 containrrr/watchtower 已归档停更，此处使用社区活跃维护的 nicholas-fedor/watchtower
+  watchtower:
+    image: ghcr.io/nicholas-fedor/watchtower:latest
+    container_name: cfsmx-watchtower
+    restart: unless-stopped
+    profiles:
+      - auto-update
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    command: --label-enable --cleanup --interval 86400

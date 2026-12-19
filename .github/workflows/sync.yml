@@ -5,36 +5,64 @@ permissions:
 
 on:
   schedule:
-    - cron: "0 0 * * *" # every day
+    - cron: "0 0 * * *" # 每日 UTC 00:00 自动检查上游更新
   workflow_dispatch:
 
 jobs:
   sync_latest_from_upstream:
-    name: Sync latest commits from upstream repo
+    name: Sync latest commits from tanpengsccd/CFSMX
     runs-on: ubuntu-latest
-    if: ${{ github.event.repository.fork }}
+    # 兼容 Cloudflare Deploy Button 独立克隆仓与 GitHub Fork 仓，同时排除源主仓自身
+    if: ${{ github.repository != 'tanpengsccd/CFSMX' }}
 
     steps:
-      # Step 1: run a standard checkout action
-      - name: Checkout target repo
-        uses: actions/checkout@v3
-
-      # Step 2: run the sync action
-      - name: Sync upstream changes
-        id: sync
-        uses: aormsby/Fork-Sync-With-Upstream-action@v3.4
+      - name: Checkout repository
+        uses: actions/checkout@v4
         with:
-          upstream_sync_repo: huilang-me/CF-Server-Monitor
-          upstream_sync_branch: main
-          target_sync_branch: main
-          target_repo_token: ${{ secrets.GITHUB_TOKEN }} # automatically generated, no need to set
+          fetch-depth: 0
+          ref: main
 
-          # Set test_mode true to run tests instead of the true action!!
-          test_mode: false
-
-      - name: Sync check
-        if: failure()
+      - name: Sync with upstream main
+        env:
+          UPSTREAM_REPO: https://github.com/tanpengsccd/CFSMX.git
+          UPSTREAM_BRANCH: main
+          TARGET_BRANCH: main
         run: |
-          echo "[Error] 由于上游仓库的 workflow 文件变更，导致 GitHub 自动暂停了本次自动更新，请前往仓库页面手动执行 Sync Fork 操作。"
-          echo "[Error] Due to a change in the workflow file of the upstream repository, GitHub has automatically suspended the scheduled automatic update. You need to manually sync your fork."
-          exit 1
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          echo "正在拉取上游仓库 ${UPSTREAM_REPO} (${UPSTREAM_BRANCH})..."
+          git fetch --no-tags "${UPSTREAM_REPO}" "${UPSTREAM_BRANCH}"
+
+          LOCAL_SHA="$(git rev-parse HEAD)"
+          UPSTREAM_SHA="$(git rev-parse FETCH_HEAD)"
+
+          if [ "${LOCAL_SHA}" = "${UPSTREAM_SHA}" ]; then
+            echo "✅ 已是最新版本，无需同步 (${LOCAL_SHA})"
+            exit 0
+          fi
+
+          if ! git merge --ff-only FETCH_HEAD; then
+            echo "::warning::检测到本地分支包含未合并的自定义改动，已跳过自动同步以避免覆盖你的修改。"
+            echo "如需更新，请在本地或 GitHub 页面手动合并上游 ${UPSTREAM_REPO} 的 ${UPSTREAM_BRANCH} 分支。"
+            exit 0
+          fi
+
+          PUSH_LOG="$(mktemp)"
+          if ! git push origin "HEAD:${TARGET_BRANCH}" 2>&1 | tee "${PUSH_LOG}"; then
+            if grep -qiE "workflow|refusing to allow.*create or update workflow" "${PUSH_LOG}"; then
+              echo "::error::上游本次包含 .github/workflows/ 文件变更，GitHub 默认 GITHUB_TOKEN 无 workflows 写入权限，推送被拒绝。"
+              echo "恢复方法（二选一）："
+              echo "1. 前往当前仓库页面手动同步一次上游提交（Fork 仓点击 Sync fork，独立克隆仓本地 pull && push 一次），之后每日自动同步会自动恢复；"
+              echo "2. 或在仓库 Settings -> Secrets 中配置具备 workflow 权限的 PAT 供本工作流使用。"
+            else
+              echo "::error::推送同步提交至 ${TARGET_BRANCH} 失败，请检查上方 git 输出与仓库分支保护设置。"
+            fi
+            rm -f "${PUSH_LOG}"
+            exit 1
+          fi
+
+          rm -f "${PUSH_LOG}"
+          echo "✅ 已成功快进同步至上游最新提交 (${UPSTREAM_SHA})，Cloudflare Workers Builds 将自动构建并部署最新版本。"
