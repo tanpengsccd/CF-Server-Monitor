@@ -19,10 +19,9 @@ data
 *.log
 npm-debug.log*
 
-# 文档、测试与非运行期目录
+# 文档、测试与非运行期目录（保留 donate/ 供 Vite 构建 DonationPanel.vue 静态资源）
 docs
 test
-donate
 theme
 *.md
 LICENSE
